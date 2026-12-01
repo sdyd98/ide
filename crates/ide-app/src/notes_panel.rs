@@ -104,6 +104,11 @@ impl NotesPanel {
         }
     }
 
+    /// 현재 선택된 전송 대상 에이전트 패인 ID (자동 선택 포함).
+    pub fn selected_pane_id(&self) -> Option<&str> {
+        self.selected_pane_id.as_deref()
+    }
+
     /// LLM이 수정해 다시 확인해야 하는(`Changed`) 지시 수.
     pub fn changed_count(&self) -> usize {
         self.notes

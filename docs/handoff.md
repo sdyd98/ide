@@ -4,6 +4,54 @@
 
 ---
 
+## 2026-12-02 · Antigravity · 5단계 빌드 화면 (`stage5-ui` 브랜치, `stage5-engine` 합침)
+
+### 한 일 (`docs/stage5-contract.md` 4장 전체 반영, `crates/ide-app`만 수정)
+- `main`(`d2352a1`)에서 `stage5-ui` 브랜치를 만들고 `stage5-engine`(`afc24cb` = `317ac1c` 기반 충돌 정리 커밋)을 빨리감기로 합친 뒤 화면을 연결함.
+- **4-1. 빌드 실행·멈춤·명령 (`main.rs`, `quick_open.rs`, `keymap.rs`)**:
+  - 제목 줄 빌드 구성 고르기 옆 빌드(`Hammer`) 버튼을 활성화하고, 빌드 작업 드롭다운(`솔루션 빌드`, `현재 프로젝트 빌드`, `솔루션 다시 빌드`, `솔루션 정리`, `빌드 설정 열기 (.ide/build.json)`, 도구 집합 지정 해제)을 추가. 빌드 중에는 빨간 멈춤(`Square`) 버튼으로 바뀌며 누르면 백그라운드에서 `BuildHandle::cancel()`을 호출.
+  - 어디서나 검색(`QuickOpen`) 명령 목록에도 `솔루션 빌드`, `현재 프로젝트 빌드`, `솔루션 다시 빌드`, `솔루션 정리`, `빌드 멈춤`, `빌드 설정 열기` 6종 추가.
+  - `"현재 프로젝트 빌드"`(`⌘B`/`Ctrl+B`)는 활성 파일이 속한 솔루션 프로젝트 → 제목 줄 선택 대상 → 첫 로드 프로젝트 순으로 고르고 `build::project_target`으로 MSBuild `/t:` 대상명을 생성.
+  - 빌드 구성 선택 시 `.ide/build.json`에도 저장하고, `.ide/build.json`을 편집기로 열어 저장하면 즉시 다시 읽음.
+- **4-2. 도구 집합 없음 / Visual Studio 없음 안내 (`build_panel.rs`, `main.rs`)**:
+  - 앱 시작 시 백그라운드에서 `build::find_visual_studio()`를 돌리고, 솔루션 로드 시 `BuildSettings::load`·`build::required_toolsets`를 함께 읽음.
+  - Visual Studio가 없으면 `"Visual Studio(또는 Build Tools)를 찾지 못했어요"` 배너 표시(재시도 시 백그라운드에서 한 번 더 재탐색).
+  - `toolset_override`가 없고 `missing_toolsets`가 있으면 `"프로젝트는 v143을(를) 쓰는데 이 PC에는 v145만 있어요."` + `[v145로 빌드]`(최신 도구 집합 우선) + `[설치 방법]` 토글 안내 표시. 선택하면 `BuildSettings.toolset_override`를 `.ide/build.json`에 저장하고 보류된 빌드를 즉시 실행하며, 헤더 칩 `×`나 제목 줄 메뉴·설정 파일에서 언제든 되돌릴 수 있음.
+- **4-3. 빌드 창 (`build_panel.rs`, `BottomTool::Build`)**:
+  - 상단 요약(진행 중 경과 시간·실시간 오류/경고 수 / 성공·실패·취소·걸린 시간), 도구 집합 칩, `"문제"` / `"출력"` 둥근 탭, `[멈춤]`/`[빌드]`/`[설정]` 버튼.
+  - `"문제"` 탭: 파일별로 묶어 오류 있는 파일·오류 항목(`Error → Warning → Note`, 줄·열 순)을 먼저 표시. 항목 클릭 또는 `↑↓`+`Enter`로 해당 파일·줄·열로 이동하며 `NavHistory`에 기록. `Space` 또는 체크박스로 다중 선택 지원.
+  - `"출력"` 탭: `uniform_list`로 가상 스크롤 렌더링(최대 30,000줄 상한, 오류·경고 줄 색 구분, `자동 스크롤` 토글, `출력 복사` 버튼).
+- **4-4. 편집기 오류·경고 표시 (`build_diagnostics.rs`, `editor.rs`)**:
+  - `BuildDiagLineDecorations`(`LineDecorationProvider`)로 거터에 오류(빨강 `CircleAlert`)·경고(노랑 `TriangleAlert`) 아이콘과 은은한 줄 강조 표시.
+  - `EditorState::diagnostics_mut()`(`SumTree` 오름차순 정렬·같은 범위 병합·C++ 기호 마크다운 이스케이프)로 빨강·노랑 물결 밑줄과 마우스 올림 팝업(`DiagnosticPopover`) 표시.
+  - 각 `OpenTab`이 `Vec<TrackedDiagnostic>`을 유지하며 `InputEditsEvent`로 줄 삽입·삭제에 맞춰 줄 번호를 정확히 이동시킨 뒤 다시 적용(파일 편집·저장·리로드·큰 파일 강조 켜기 뒤에도 다음 빌드 전까지 유지).
+- **4-5. 상태바 (`main.rs`, `build_panel.rs`)**:
+  - 빌드 중 1초 타이머로 `"빌드 중… N초"`를 실시간 갱신하고, 끝나면 `"빌드 성공 12초"` / `"오류 3 · 경고 5"` / `"빌드 취소됨"` 표시(클릭하면 빌드 창 열기). 왼쪽 아래 막대 빌드 버튼도 진행 중·오류 배지와 단축키 툴팁 표시.
+- **4-6. 오류를 에이전트에게 지시로 보내기 (`build_panel.rs`, `notes_panel.rs`, `main.rs`)**:
+  - `"문제"` 탭에서 체크박스로 오류 여러 개를 고르거나 `"오류 전체 선택"` → `"에이전트에게 고치라고 보내기"`를 누르면 오류 위치·코드·메시지를 3단계 `NoteStore`에 저장하고 오른쪽 지시 창을 엶. 대상 에이전트가 이미 선택돼 있으면 즉시 전송(작업 중이면 대기열), 아니면 안내 문구 표시.
+- **4-7 & 4-8. 빌드 전 자동 저장 · 논블로킹 50ms 묶음 처리 (`editor.rs`, `watch_bridge.rs`, `main.rs`)**:
+  - 빌드 시작 전 `collect_dirty_save_jobs`로 수정된(손실 없는) 모든 열린 탭을 백그라운드에서 저장한 뒤 MSBuild를 시작(저장 실패 시 빌드 중단 및 안내).
+  - `find_visual_studio`, `BuildSettings::load/save`, `required_toolsets`, `build::start`, `BuildHandle::cancel` 모두 백그라운드 실행기에서 처리하고, `EventReceiver::drain()`으로 `BuildEvent`를 50ms 묶음 처리.
+- **단축키 (`keymap.rs`)**:
+  - 솔루션 빌드 `Ctrl+Shift+B` / `⇧⌘B`, 현재 프로젝트 빌드 `Ctrl+B` / `⌘B`, 빌드 창 `Alt+0` / `⌥0`, 문제 창 `Alt+6` / `⌥6`, 다음/이전 빌드 오류 `Alt+PageDown`·`Alt+PageUp` / `⌥PageDown`·`⌥PageUp` 추가(기존 단축키와 충돌 없음 검증).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 80개, `ide-core` 87개 + ignored 6개, `herdr-client` 14개 + live 2개)
+  - 신규 단위 테스트: `build_diagnostics`(밑줄 범위·줄 이동·정렬/병합/C++ 이스케이프·거터), `build_panel`(파일 그룹/오류 우선 정렬·실제 `fixtures/build-logs/msbuild-ko-v145.log` 파싱), `main`(VS/도구 집합/현재 프로젝트/설정 경로/명령 미리보기), `keymap`(5단계 단축키 macOS·Windows 파싱 및 중복 없음).
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `cargo run -p ide-app -- samples/game-server`로 macOS 실제 앱 기동 확인(패닉·아이콘 누락 없음, 솔루션·herdr·파일/심볼 색인 정상).
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- Windows(winbox)에서 실제 MSVC 컴파일 및 `samples/game-server` 복사본으로 end-to-end 빌드 흐름(VS 자동 인식 → v143 없음 안내 → `[v145로 빌드]` → 한글 오류/경고·편집기 거터/물결 밑줄/호버·줄 이동·빌드 중 멈춤·오류 지시 전송) 육안 확인.
+
+### 다음 할 일
+- Claude / winbox: `stage5-ui` 체크아웃 후 Windows 빌드·테스트 및 `docs/stage5-contract.md` 6장 완료 기준(샘플 솔루션 복사본 빌드, 멈춤 시 MSBuild/cl.exe 잔류 없음, 오류를 지시로 보내기→수정→재빌드 성공) 검증.
+
+---
+
 ## 2026-12-02 · Claude · Rider 화면 맞추기 확인, main에 합침
 
 - 1~3차(`9313ad9`, `8df0925`, `6fe3738`)를 맥 실제 창에서 맥 Rider 화면과 같은 1920×1080·1배로 나란히 재서 확인: 둥근 섬(반지름 약 6~8)·틈 5·제목 줄 42·탭 줄 40, 회색 막대 버튼, "솔루션 ▾" 머리글, 제목 줄 순서와 프로젝트 색, 아래 도구 창 전체 폭, 합자 꺼짐. 색은 Rider와 같은 값.

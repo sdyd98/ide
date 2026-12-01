@@ -5,6 +5,8 @@
 //! 위 툴바 / 왼쪽·오른쪽 도구 창 막대 / 크기 조절 가능한 도구 창 / 가운데 에디터 / 아래 도구 창 / 상태바.
 
 mod agents;
+mod build_diagnostics;
+mod build_panel;
 mod changes_panel;
 mod editor;
 mod editor_folding;
@@ -36,11 +38,15 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::{prelude::*, *};
 use herdr_client::Client as HerdrClient;
+use ide_core::build::{
+    self, BuildAction, BuildEvent, BuildHandle, BuildOutcome, BuildRequest, BuildSettings,
+    Diagnostic as BuildDiagnostic, VsInstall,
+};
 use ide_core::buildfiles::{self, BuildFileIssue};
 use ide_core::notes::{Note, NoteStatus, NoteStore, PreparedSend};
 use ide_core::project::{FileIndex, Project};
 use ide_core::review::{ChangeSet, DiffOptions, FileChange, ReviewRepo};
-use ide_core::solution::{self, Solution};
+use ide_core::solution::{self, Solution, SolutionProject};
 use ide_core::symbols::{
     self, MacroRules, OutlineItem, Symbol, SymbolIndex, SymbolKind, UsageScope,
 };
@@ -48,14 +54,17 @@ use ide_core::text;
 use ide_core::watch::{FileEvent, ProjectWatcher};
 
 use agents::{AgentsPanel, AgentsPanelEvent};
+use build_panel::{BuildPanel, BuildPanelEvent, BuildSetupBanner, format_diagnostic_note_text};
 use changes_panel::{ChangesPanel, ChangesPanelEvent, default_diff_options};
 use editor::{ActiveTabStatus, EditorWorkspace, EditorWorkspaceEvent};
 use find_panel::{FindPanel, FindPanelEvent, FindViewMode};
 use keymap::{
-    AddNote, CloseTab, DoubleShiftTracker, FileStructurePopup, FindUsages, FocusEditor, GoToClass,
-    GoToDefinition, GoToFile, GoToSymbol, LocateCurrentFile, NavigateBack, NavigateForward,
-    OpenMacroRules, OpenProject, RecentFiles, SaveFile, SearchEverywhere, ShortcutId,
-    ShowIncomingCalls, ShowUsages, SwitchHeaderSource, ToggleFindPanel, ToggleProjectPanel,
+    AddNote, BuildCurrentProject, BuildSolution, CancelBuild, CleanSolution, CloseTab,
+    DoubleShiftTracker, FileStructurePopup, FindUsages, FocusEditor, GoToClass, GoToDefinition,
+    GoToFile, GoToSymbol, LocateCurrentFile, NavigateBack, NavigateForward, NextBuildError,
+    OpenMacroRules, OpenProject, PrevBuildError, RebuildSolution, RecentFiles, SaveFile,
+    SearchEverywhere, ShortcutId, ShowIncomingCalls, ShowUsages, SwitchHeaderSource,
+    ToggleBuildPanel, ToggleFindPanel, ToggleProblemsPanel, ToggleProjectPanel,
     ToggleStructurePanel,
 };
 use nav_history::{NavHistory, NavLocation};
@@ -164,6 +173,14 @@ enum RightTool {
 enum ToolbarDropdown {
     BuildConfig,
     RunTarget,
+    BuildActions,
+}
+
+/// Visual Studio 확인이나 도구 집합 선택을 마친 뒤 바로 이어서 실행할 빌드 요청.
+#[derive(Clone, Copy, Debug)]
+struct PendingBuild {
+    action: BuildAction,
+    only_current_project: bool,
 }
 
 /// 상태바 왼쪽 위치 경로 한 조각을 눌렀을 때 이동할 대상.
@@ -212,6 +229,7 @@ struct Workbench {
     changes_panel: Entity<ChangesPanel>,
     structure_panel: Entity<StructurePanel>,
     find_panel: Entity<FindPanel>,
+    build_panel: Entity<BuildPanel>,
     problems_panel: Entity<ProblemsPanel>,
     notes_panel: Entity<NotesPanel>,
     editor: Entity<EditorWorkspace>,
@@ -228,12 +246,29 @@ struct Workbench {
     solution_reload_pending: bool,
     /// 현재 git 브랜치(또는 분리된 HEAD 짧은 해시). 없으면 제목 줄에서 숨긴다.
     git_branch: Option<String>,
-    /// 제목 줄에서 선택한 빌드 구성 (예: `"Release|x64"`). 5단계 빌드 전까지는 선택만 유지.
+    /// 제목 줄에서 선택한 빌드 구성 (예: `"Release|x64"`). `.ide/build.json`에도 저장된다.
     selected_configuration: Option<String>,
-    /// 제목 줄에서 선택한 실행 대상 프로젝트 이름.
+    /// 제목 줄에서 선택한 실행·프로젝트 빌드 대상 프로젝트 이름.
     selected_run_target: Option<String>,
-    /// 제목 줄 드롭다운(빌드 구성 / 실행 대상) 열림 상태.
+    /// 제목 줄 드롭다운(빌드 구성 / 실행 대상 / 빌드 작업) 열림 상태.
     toolbar_dropdown: Option<ToolbarDropdown>,
+    /// 이 PC에서 찾은 Visual Studio / Build Tools 설치 목록 (최신순).
+    vs_installs: Vec<VsInstall>,
+    vs_scanned: bool,
+    vs_scanning: bool,
+    /// 프로젝트별 빌드 설정 (`.ide/build.json`).
+    build_settings: BuildSettings,
+    /// 솔루션 안 `.vcxproj`들이 요구하는 플랫폼 도구 집합 목록 (예: `["v143"]`).
+    required_toolsets: Vec<String>,
+    /// 현재 실행 중인 빌드 핸들 (멈춤·프로젝트 전환 시 취소용).
+    active_build: Option<BuildHandle>,
+    build_generation: u64,
+    /// 도구 집합 확인 또는 VS 탐색이 끝나면 바로 실행할 보류 빌드 요청.
+    pending_build: Option<PendingBuild>,
+    /// 최근 빌드의 모든 진단 (열린 편집기 표시 동기화용).
+    build_diagnostics: Vec<BuildDiagnostic>,
+    _build_task: Option<Task<()>>,
+    _build_tick_task: Option<Task<()>>,
     file_index: Option<Arc<FileIndex>>,
     indexing: bool,
     rescan_pending: bool,
@@ -300,6 +335,7 @@ impl Workbench {
         let changes_panel = cx.new(|_| ChangesPanel::new());
         let structure_panel = cx.new(|_| StructurePanel::new());
         let find_panel = cx.new(|_| FindPanel::new());
+        let build_panel = cx.new(BuildPanel::new);
         let problems_panel = cx.new(|_| ProblemsPanel::new());
         let notes_panel = cx.new(|_| NotesPanel::new());
         let editor = cx.new(EditorWorkspace::new);
@@ -539,6 +575,34 @@ impl Workbench {
                 }
             },
         ));
+        // 빌드 도구 창 이벤트 처리 (5단계).
+        subscriptions.push(cx.subscribe_in(
+            &build_panel,
+            window,
+            |this, _, event: &BuildPanelEvent, window, cx| match event {
+                BuildPanelEvent::JumpTo { path, line, col } => {
+                    this.navigate_to_location(path.clone(), *line, *col, true, window, cx);
+                }
+                BuildPanelEvent::AcceptToolsetOverride(toolset) => {
+                    this.accept_toolset_override(toolset.clone(), cx);
+                }
+                BuildPanelEvent::ClearToolsetOverride => {
+                    this.clear_toolset_override(cx);
+                }
+                BuildPanelEvent::TriggerBuild => {
+                    this.trigger_build(BuildAction::Build, false, cx);
+                }
+                BuildPanelEvent::CancelBuild => {
+                    this.cancel_active_build(cx);
+                }
+                BuildPanelEvent::SendDiagnosticsToAgent(diags) => {
+                    this.send_build_diagnostics_to_agent(diags.clone(), cx);
+                }
+                BuildPanelEvent::OpenBuildSettings => {
+                    this.open_build_settings(window, cx);
+                }
+            },
+        ));
         // 문제 도구 창 이벤트 처리.
         subscriptions.push(cx.subscribe_in(
             &problems_panel,
@@ -574,6 +638,7 @@ impl Workbench {
             changes_panel,
             structure_panel,
             find_panel,
+            build_panel,
             problems_panel,
             notes_panel,
             editor,
@@ -591,6 +656,17 @@ impl Workbench {
             selected_configuration: None,
             selected_run_target: None,
             toolbar_dropdown: None,
+            vs_installs: Vec::new(),
+            vs_scanned: false,
+            vs_scanning: false,
+            build_settings: BuildSettings::default(),
+            required_toolsets: Vec::new(),
+            active_build: None,
+            build_generation: 0,
+            pending_build: None,
+            build_diagnostics: Vec::new(),
+            _build_task: None,
+            _build_tick_task: None,
             file_index: None,
             indexing: false,
             rescan_pending: false,
@@ -627,6 +703,7 @@ impl Workbench {
             _subscriptions: subscriptions,
         };
 
+        wb.start_vs_discovery(false, cx);
         if let Some(dir) = initial_dir {
             wb.open_project_path(dir, window, cx);
         }
@@ -686,6 +763,19 @@ impl Workbench {
         self.selected_configuration = None;
         self.selected_run_target = None;
         self.toolbar_dropdown = None;
+        // 이전 프로젝트에서 돌고 있던 빌드가 있으면 백그라운드에서 멈춘다.
+        if let Some(handle) = self.active_build.take() {
+            cx.background_executor()
+                .spawn(async move { handle.cancel() })
+                .detach();
+        }
+        self.build_generation = self.build_generation.wrapping_add(1);
+        self.build_settings = BuildSettings::default();
+        self.required_toolsets.clear();
+        self.pending_build = None;
+        self.build_diagnostics.clear();
+        self._build_task = None;
+        self._build_tick_task = None;
         self.file_index = None;
         self.indexing = false;
         self.rescan_pending = false;
@@ -731,6 +821,9 @@ impl Workbench {
         self.find_panel.update(cx, |panel, cx| {
             panel.reset_for_project(true, cx);
         });
+        self.build_panel.update(cx, |panel, cx| {
+            panel.reset_for_project(true, cx);
+        });
         self.problems_panel.update(cx, |panel, cx| {
             panel.reset_for_project(true, cx);
         });
@@ -770,18 +863,20 @@ impl Workbench {
                 .background_executor()
                 .spawn(async move {
                     let branch = solution::current_branch(&root);
+                    let settings = BuildSettings::load(&root).unwrap_or_default();
                     let sln_bundle = (|| {
                         let slns = solution::find_solutions(&root);
                         let first = slns.into_iter().next()?;
                         let sln = solution::load(&root, &first).ok()?;
                         let nodes = sln.tree();
                         let missing = project_tree::collect_missing_solution_files(&root, &sln);
-                        Some((sln, nodes, missing))
+                        let req_toolsets = build::required_toolsets(&root, &sln);
+                        Some((sln, nodes, missing, req_toolsets))
                     })();
                     if let Some(index) = &symbol_index {
-                        index.set_solution(sln_bundle.as_ref().map(|(sln, _, _)| sln));
+                        index.set_solution(sln_bundle.as_ref().map(|(sln, _, _, _)| sln));
                     }
-                    (branch, sln_bundle)
+                    (branch, settings, sln_bundle)
                 })
                 .await;
 
@@ -789,9 +884,22 @@ impl Workbench {
                 if wb.project_generation != project_gen || wb.solution_generation != sln_gen {
                     return;
                 }
-                let (branch, sln_bundle) = loaded;
+                let (branch, settings, sln_bundle) = loaded;
                 wb.git_branch = branch;
-                if let Some((sln, nodes, missing)) = sln_bundle {
+                let saved_config = settings.configuration.clone();
+                let saved_toolset = settings.toolset_override.clone();
+                wb.build_settings = settings;
+                wb.build_panel.update(cx, |panel, cx| {
+                    panel.set_toolset_override(saved_toolset, cx);
+                });
+                if let Some((sln, nodes, missing, req_toolsets)) = sln_bundle {
+                    wb.required_toolsets = req_toolsets;
+                    if initial_load
+                        && let Some(cfg) = saved_config
+                        && sln.configurations.contains(&cfg)
+                    {
+                        wb.selected_configuration = Some(cfg);
+                    }
                     // 기존 선택이 새 구성/프로젝트 목록에 없으면 기본값으로 채운다.
                     if wb
                         .selected_configuration
@@ -823,6 +931,7 @@ impl Workbench {
                     });
                 } else {
                     wb.solution = None;
+                    wb.required_toolsets.clear();
                     wb.selected_configuration = None;
                     wb.selected_run_target = None;
                     wb.project_panel.update(cx, |panel, cx| {
@@ -2155,6 +2264,10 @@ impl Workbench {
             self.reload_macro_rules_and_rebuild(cx);
             return;
         }
+        if is_build_settings_path(&saved_abs_path, project.root()) {
+            self.reload_build_settings(cx);
+            return;
+        }
         if let Ok(rel) = saved_abs_path.strip_prefix(project.root())
             && symbols::is_cpp_file(rel)
         {
@@ -2201,6 +2314,784 @@ impl Workbench {
         let project_gen = self.project_generation;
         self.set_transient_notice("매크로 규칙을 반영해 심볼을 다시 색인해요…", cx);
         self.start_symbol_index(project, project_gen, cx);
+    }
+
+    // ───────────────────────────── 5단계 빌드 ─────────────────────────────
+
+    /// 백그라운드에서 Visual Studio / Build Tools 설치 목록을 찾는다 (`vswhere` 실행).
+    fn start_vs_discovery(&mut self, run_pending_on_done: bool, cx: &mut Context<Self>) {
+        if self.vs_scanning {
+            return;
+        }
+        self.vs_scanning = true;
+        cx.spawn(async move |this, cx| {
+            let installs = cx
+                .background_executor()
+                .spawn(async move { build::find_visual_studio() })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.vs_installs = installs;
+                wb.vs_scanned = true;
+                wb.vs_scanning = false;
+                if run_pending_on_done && let Some(req) = wb.pending_build.take() {
+                    wb.continue_build_after_vs(req, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 빌드 실행 진입점 (제목 줄 버튼, 단축키, 명령 목록, 빌드 창).
+    fn trigger_build(
+        &mut self,
+        action: BuildAction,
+        only_current_project: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.toolbar_dropdown = None;
+        self.bottom = Some(BottomTool::Build);
+        if self.active_build.is_some() {
+            self.build_panel.update(cx, |p, cx| {
+                p.set_notice(
+                    Some((
+                        false,
+                        "이미 빌드가 진행 중이에요. 먼저 멈춘 뒤 다시 시도해 주세요".into(),
+                    )),
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        }
+        if self.project.is_none() {
+            self.build_panel.update(cx, |p, cx| {
+                p.set_notice(Some((true, "먼저 프로젝트 폴더를 열어 주세요".into())), cx);
+            });
+            cx.notify();
+            return;
+        }
+        if self.solution.is_none() {
+            self.build_panel.update(cx, |p, cx| {
+                p.set_notice(
+                    Some((
+                        true,
+                        "프로젝트 폴더에서 솔루션(.sln) 파일을 찾지 못했어요".into(),
+                    )),
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        }
+        let req = PendingBuild {
+            action,
+            only_current_project,
+        };
+        // 아직 찾지 못했거나 이전에 비어 있었다면 백그라운드에서 한 번 더 확인한다.
+        if !self.vs_scanned || self.vs_installs.is_empty() {
+            self.pending_build = Some(req);
+            self.build_panel.update(cx, |p, cx| {
+                p.set_setup_banner(None, cx);
+                p.set_notice(
+                    Some((false, "Visual Studio 설치를 확인하는 중…".into())),
+                    cx,
+                );
+            });
+            self.start_vs_discovery(true, cx);
+            cx.notify();
+            return;
+        }
+        self.continue_build_after_vs(req, cx);
+    }
+
+    /// VS 설치 확인을 마친 뒤 도구 집합 검사 → 수정 파일 저장 → MSBuild 실행을 진행한다.
+    fn continue_build_after_vs(&mut self, req: PendingBuild, cx: &mut Context<Self>) {
+        let (Some(project), Some(sln)) = (self.project.clone(), self.solution.clone()) else {
+            return;
+        };
+        let Some(vs) = select_vs_for_build(
+            &self.vs_installs,
+            &self.required_toolsets,
+            self.build_settings.toolset_override.as_deref(),
+        )
+        .cloned() else {
+            self.pending_build = None;
+            self.build_panel.update(cx, |p, cx| {
+                p.set_notice(None, cx);
+                p.set_setup_banner(Some(BuildSetupBanner::NoVisualStudio), cx);
+            });
+            cx.notify();
+            return;
+        };
+
+        // 도구 집합 지정이 아직 없을 때만 누락 여부를 확인해 안내한다.
+        if self.build_settings.toolset_override.is_none() {
+            let missing = build::missing_toolsets(&self.required_toolsets, &vs);
+            if !missing.is_empty() {
+                let available = collect_available_toolsets(&self.vs_installs);
+                self.pending_build = Some(req);
+                self.build_panel.update(cx, |p, cx| {
+                    p.set_notice(None, cx);
+                    p.set_setup_banner(
+                        Some(BuildSetupBanner::MissingToolsets { missing, available }),
+                        cx,
+                    );
+                });
+                cx.notify();
+                return;
+            }
+        }
+
+        self.pending_build = None;
+        let configuration = self
+            .selected_configuration
+            .clone()
+            .or_else(|| self.build_settings.configuration.clone())
+            .or_else(|| sln.configurations.first().cloned())
+            .unwrap_or_else(|| "Debug|x64".to_string());
+
+        let (project_target_arg, project_display) = if req.only_current_project {
+            let active_rel = self.editor.read(cx).active_relative_path();
+            let chosen = find_current_project_for_build(
+                &sln,
+                active_rel.as_deref(),
+                self.selected_run_target.as_deref(),
+            );
+            let Some(proj) = chosen else {
+                self.build_panel.update(cx, |p, cx| {
+                    p.set_notice(Some((true, "빌드할 프로젝트를 찾지 못했어요".into())), cx);
+                });
+                cx.notify();
+                return;
+            };
+            (Some(build::project_target(proj)), Some(proj.name.clone()))
+        } else {
+            (None, None)
+        };
+
+        let action_label = match req.action {
+            BuildAction::Build => "빌드",
+            BuildAction::Rebuild => "다시 빌드",
+            BuildAction::Clean => "정리",
+        };
+        let target_name = project_display.as_deref().unwrap_or(&sln.name);
+        let run_label = format!("{target_name} {action_label}");
+
+        let request = BuildRequest {
+            solution: sln.path.clone(),
+            configuration,
+            action: req.action,
+            project: project_target_arg,
+            toolset_override: self.build_settings.toolset_override.clone(),
+            extra_args: self.build_settings.extra_args.clone(),
+        };
+        let root = project.root().to_path_buf();
+        let command = build::msbuild_command(&vs, &root, &request);
+        let command_preview = format_command_preview(&command);
+
+        // 빌드 전 수정 파일 자동 저장 (docs/stage5-contract.md 4-7).
+        let save_jobs = self
+            .editor
+            .update(cx, |ed, cx| ed.collect_dirty_save_jobs(cx));
+
+        self.build_generation = self.build_generation.wrapping_add(1);
+        let build_gen = self.build_generation;
+        let project_gen = self.project_generation;
+        self.build_diagnostics.clear();
+        self.build_panel.update(cx, |p, cx| {
+            p.begin_build(run_label, command_preview, cx);
+        });
+        self.editor.update(cx, |ed, cx| {
+            ed.set_build_diagnostics(Vec::new(), cx);
+        });
+        cx.notify();
+
+        let build_task = cx.spawn(async move |this, cx| {
+            // 1. 수정 파일이 있으면 모두 백그라운드에서 저장한 뒤 빌드를 시작한다.
+            if !save_jobs.is_empty() {
+                let save_results = cx
+                    .background_executor()
+                    .spawn(async move {
+                        save_jobs
+                            .into_iter()
+                            .map(|job| {
+                                let res = text::save(&job.path, &job.content, &job.format)
+                                    .map_err(|e| e.to_string());
+                                (job.path, res)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let aborted = this
+                    .update(cx, |wb, cx| {
+                        let errs = wb
+                            .editor
+                            .update(cx, |ed, cx| ed.finish_dirty_save_jobs(save_results, cx));
+                        if wb.project_generation != project_gen || wb.build_generation != build_gen
+                        {
+                            return true;
+                        }
+                        if !errs.is_empty() {
+                            wb.build_panel.update(cx, |p, cx| {
+                                p.finish_build(
+                                    BuildOutcome {
+                                        success: false,
+                                        cancelled: false,
+                                        exit_code: None,
+                                        errors: 0,
+                                        warnings: 0,
+                                        duration: Duration::ZERO,
+                                    },
+                                    cx,
+                                );
+                                p.set_notice(
+                                    Some((
+                                        true,
+                                        format!(
+                                            "빌드 전 저장에 실패해 빌드를 시작하지 않았어요: {}",
+                                            errs.join(", ")
+                                        ),
+                                    )),
+                                    cx,
+                                );
+                            });
+                            cx.notify();
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(true);
+                if aborted {
+                    return;
+                }
+            }
+
+            // 2. MSBuild 프로세스를 백그라운드 실행기에서 시작한다.
+            let (tx, rx) = watch_bridge::channel::<BuildEvent>();
+            let root_for_start = root.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    build::start(&root_for_start, command, move |ev| {
+                        tx.send(ev);
+                    })
+                })
+                .await;
+
+            let started_ok = this
+                .update(cx, |wb, cx| {
+                    if wb.project_generation != project_gen || wb.build_generation != build_gen {
+                        if let Ok(handle) = started {
+                            cx.background_executor()
+                                .spawn(async move { handle.cancel() })
+                                .detach();
+                        }
+                        return false;
+                    }
+                    match started {
+                        Ok(handle) => {
+                            wb.active_build = Some(handle);
+                            wb.start_build_elapsed_ticker(project_gen, build_gen, cx);
+                            cx.notify();
+                            true
+                        }
+                        Err(err) => {
+                            wb.build_panel.update(cx, |p, cx| {
+                                p.finish_build(
+                                    BuildOutcome {
+                                        success: false,
+                                        cancelled: false,
+                                        exit_code: None,
+                                        errors: 0,
+                                        warnings: 0,
+                                        duration: Duration::ZERO,
+                                    },
+                                    cx,
+                                );
+                                p.set_notice(Some((true, format!("MSBuild 실행 실패: {err}"))), cx);
+                            });
+                            cx.notify();
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+
+            if !started_ok {
+                return;
+            }
+
+            // 3. 이벤트를 50ms 묶음으로 받아 빌드 창과 편집기를 한 번에 갱신한다.
+            loop {
+                let Some(first) = rx.recv().await else {
+                    break;
+                };
+                let mut batch = vec![first];
+                if !matches!(batch.last(), Some(BuildEvent::Finished(_))) {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    batch.extend(rx.drain());
+                }
+
+                let mut lines = Vec::new();
+                let mut diags = Vec::new();
+                let mut finished = None;
+                for ev in batch {
+                    match ev {
+                        BuildEvent::Line(line) => lines.push(line),
+                        BuildEvent::Diagnostic(diag) => diags.push(diag),
+                        BuildEvent::Finished(outcome) => finished = Some(outcome),
+                    }
+                }
+
+                let should_stop = this
+                    .update(cx, |wb, cx| {
+                        if wb.project_generation != project_gen || wb.build_generation != build_gen
+                        {
+                            return true;
+                        }
+                        if !lines.is_empty() || !diags.is_empty() {
+                            let had_new_diags = !diags.is_empty();
+                            if had_new_diags {
+                                wb.build_diagnostics.extend(diags.iter().cloned());
+                            }
+                            wb.build_panel
+                                .update(cx, |p, cx| p.push_batch(lines, diags, cx));
+                            if had_new_diags {
+                                let all_diags = wb.build_diagnostics.clone();
+                                wb.editor.update(cx, |ed, cx| {
+                                    ed.set_build_diagnostics(all_diags, cx);
+                                });
+                            }
+                        }
+                        if let Some(outcome) = finished {
+                            wb.active_build = None;
+                            wb._build_tick_task = None;
+                            wb.build_panel
+                                .update(cx, |p, cx| p.finish_build(outcome, cx));
+                            let all_diags = wb.build_diagnostics.clone();
+                            wb.editor.update(cx, |ed, cx| {
+                                ed.set_build_diagnostics(all_diags, cx);
+                            });
+                            cx.notify();
+                            return true;
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(true);
+                if should_stop {
+                    break;
+                }
+            }
+        });
+        self._build_task = Some(build_task);
+    }
+
+    /// 빌드 진행 중 상태바·빌드 창 헤더의 경과 시간이 1초마다 갱신되도록 알린다.
+    fn start_build_elapsed_ticker(
+        &mut self,
+        project_gen: u64,
+        build_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = this
+                    .update(cx, |wb, cx| {
+                        if wb.project_generation != project_gen
+                            || wb.build_generation != build_gen
+                            || wb.active_build.is_none()
+                        {
+                            return false;
+                        }
+                        wb.build_panel.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self._build_tick_task = Some(task);
+    }
+
+    /// 실행 중인 빌드를 백그라운드에서 멈춘다 (`taskkill`/`kill` 호출).
+    fn cancel_active_build(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.active_build.clone() else {
+            return;
+        };
+        self.build_panel.update(cx, |p, cx| {
+            p.set_notice(Some((false, "빌드를 멈추는 중…".into())), cx);
+        });
+        cx.background_executor()
+            .spawn(async move {
+                handle.cancel();
+            })
+            .detach();
+        cx.notify();
+    }
+
+    /// `[v145로 빌드]` 선택 시 `.ide/build.json`에 기억하고 보류한 빌드를 즉시 실행한다.
+    fn accept_toolset_override(&mut self, toolset: String, cx: &mut Context<Self>) {
+        self.build_settings.toolset_override = Some(toolset.clone());
+        self.build_panel.update(cx, |p, cx| {
+            p.set_toolset_override(Some(toolset), cx);
+        });
+        self.save_build_settings(cx);
+        let req = self.pending_build.take().unwrap_or(PendingBuild {
+            action: BuildAction::Build,
+            only_current_project: false,
+        });
+        self.continue_build_after_vs(req, cx);
+    }
+
+    /// 저장된 도구 집합 지정을 해제하고 `.ide/build.json`을 갱신한다.
+    fn clear_toolset_override(&mut self, cx: &mut Context<Self>) {
+        if self.build_settings.toolset_override.is_none() {
+            return;
+        }
+        self.build_settings.toolset_override = None;
+        self.build_panel.update(cx, |p, cx| {
+            p.set_toolset_override(None, cx);
+        });
+        self.save_build_settings(cx);
+        self.set_transient_notice("도구 집합 지정을 해제했어요", cx);
+        cx.notify();
+    }
+
+    /// 현재 `BuildSettings`를 백그라운드에서 `.ide/build.json`에 저장한다.
+    fn save_build_settings(&self, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            return;
+        };
+        let settings = self.build_settings.clone();
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { settings.save(&root) })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |wb, cx| {
+                    if wb.project_generation != project_gen {
+                        return;
+                    }
+                    wb.build_panel.update(cx, |p, cx| {
+                        p.set_notice(Some((true, format!("빌드 설정 저장 실패: {err}"))), cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// `.ide/build.json`이 저장됐을 때 백그라운드에서 설정을 다시 읽어 반영한다.
+    fn reload_build_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { BuildSettings::load(&root) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match loaded {
+                    Ok(settings) => {
+                        if let Some(cfg) = &settings.configuration
+                            && wb
+                                .solution
+                                .as_ref()
+                                .is_some_and(|s| s.configurations.contains(cfg))
+                        {
+                            wb.selected_configuration = Some(cfg.clone());
+                        }
+                        let toolset = settings.toolset_override.clone();
+                        wb.build_settings = settings;
+                        wb.build_panel.update(cx, |p, cx| {
+                            p.set_toolset_override(toolset, cx);
+                        });
+                        wb.set_transient_notice("빌드 설정(.ide/build.json)을 다시 읽었어요", cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        wb.set_transient_notice(format!(".ide/build.json 읽기 실패: {err}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `.ide/build.json`을 편집기로 연다 (파일이 없으면 현재 설정으로 먼저 만든다).
+    fn open_build_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            self.set_transient_notice("먼저 프로젝트 폴더를 열어 주세요", cx);
+            return;
+        };
+        let mut settings = self.build_settings.clone();
+        if settings.configuration.is_none() {
+            settings.configuration = self.selected_configuration.clone();
+        }
+        let project_gen = self.project_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let abs = root.join(build::SETTINGS_FILE);
+                    if !abs.exists() {
+                        settings.save(&root)?;
+                    }
+                    Ok::<_, std::io::Error>(abs)
+                })
+                .await;
+            let _ = this.update_in(cx, |wb, window, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match res {
+                    Ok(abs_path) => wb.open_file_in_editor(abs_path, window, cx),
+                    Err(err) => {
+                        wb.set_transient_notice(format!("빌드 설정 파일 열기 실패: {err}"), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 빌드 창에서 고른 오류들을 3단계 지시 형식으로 `NoteStore`에 넣고,
+    /// 에이전트가 선택돼 있으면 바로 전송한다 (docs/stage5-contract.md 4-6).
+    fn send_build_diagnostics_to_agent(
+        &mut self,
+        diags: Vec<BuildDiagnostic>,
+        cx: &mut Context<Self>,
+    ) {
+        if diags.is_empty() {
+            return;
+        }
+        let (Some(store), Some(project)) = (self.note_store.clone(), self.project.clone()) else {
+            self.build_panel.update(cx, |p, cx| {
+                p.set_notice(
+                    Some((true, "지시 저장소가 아직 준비되지 않았어요".into())),
+                    cx,
+                );
+            });
+            return;
+        };
+        let root = project.root().to_path_buf();
+        let fallback_rel = self
+            .solution
+            .as_ref()
+            .map(|s| s.path.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        // 열린 편집 탭이 있으면 디스크 대신 최신 버퍼 내용으로 앵커를 잡는다.
+        let mut prepared_items: Vec<(PathBuf, u32, String, Option<String>)> =
+            Vec::with_capacity(diags.len());
+        for diag in &diags {
+            let rel_path = match &diag.path {
+                Some(p) => p
+                    .strip_prefix(&root)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| p.clone()),
+                None => fallback_rel.clone(),
+            };
+            let line = diag.line.unwrap_or(1).max(1);
+            let note_text = format_diagnostic_note_text(diag);
+            let open_text = self.editor.read(cx).open_buffer_text(&rel_path, cx);
+            prepared_items.push((rel_path, line, note_text, open_text));
+        }
+
+        let project_gen = self.project_generation;
+        let count = prepared_items.len();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut added_ids = Vec::with_capacity(prepared_items.len());
+                    for (rel_path, line, note_text, open_text) in prepared_items {
+                        let content = match open_text {
+                            Some(t) => t,
+                            None => text::load(&root.join(&rel_path))
+                                .map(|d| d.text)
+                                .unwrap_or_default(),
+                        };
+                        let note_id = guard.add(&rel_path, line, line, &content, &note_text);
+                        added_ids.push(note_id);
+                    }
+                    guard.save()?;
+                    Ok::<_, std::io::Error>((added_ids, guard.notes().to_vec()))
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match outcome {
+                    Ok((added_ids, notes)) => {
+                        wb.sync_notes_to_views(notes, cx);
+                        wb.right = Some(RightTool::Notes);
+                        let selected_pane = wb
+                            .notes_panel
+                            .read(cx)
+                            .selected_pane_id()
+                            .map(str::to_string);
+                        if let Some(pane_id) = selected_pane {
+                            wb.send_notes(added_ids, pane_id, cx);
+                            wb.build_panel.update(cx, |p, cx| {
+                                p.set_notice(
+                                    Some((
+                                        false,
+                                        format!("빌드 오류 {count}건을 에이전트 지시로 보냈어요"),
+                                    )),
+                                    cx,
+                                );
+                            });
+                        } else {
+                            let msg = format!(
+                                "빌드 오류 {count}건을 지시 기록에 담았어요. 에이전트를 고른 뒤 보내기를 눌러 주세요"
+                            );
+                            wb.notes_panel.update(cx, |p, cx| {
+                                p.set_notice(Some((false, msg.clone())), cx);
+                            });
+                            wb.build_panel.update(cx, |p, cx| {
+                                p.set_notice(Some((false, msg)), cx);
+                            });
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        wb.build_panel.update(cx, |p, cx| {
+                            p.set_notice(Some((true, format!("지시 기록 추가 실패: {err}"))), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `⌥PageDown` / `⌥PageUp`으로 다음/이전 빌드 오류로 이동한다.
+    fn step_build_error(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self
+            .build_panel
+            .update(cx, |p, cx| p.step_error(forward, cx));
+        let Some(diag) = next else {
+            self.set_transient_notice("이동할 빌드 오류가 없어요", cx);
+            return;
+        };
+        let Some(path) = diag.path else {
+            self.bottom = Some(BottomTool::Build);
+            cx.notify();
+            return;
+        };
+        let line = diag.line.unwrap_or(1).max(1);
+        let col = diag.col.unwrap_or(1).saturating_sub(1);
+        self.navigate_to_location(path, line, col, true, window, cx);
+        if self.bottom != Some(BottomTool::Build) {
+            let prefix = match &diag.code {
+                Some(code) => format!("[{code}] "),
+                None => String::new(),
+            };
+            self.set_transient_notice(format!("{prefix}{}", diag.message), cx);
+        }
+    }
+
+    fn on_build_solution(
+        &mut self,
+        _: &BuildSolution,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_build(BuildAction::Build, false, cx);
+    }
+
+    fn on_build_current_project(
+        &mut self,
+        _: &BuildCurrentProject,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_build(BuildAction::Build, true, cx);
+    }
+
+    fn on_rebuild_solution(
+        &mut self,
+        _: &RebuildSolution,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_build(BuildAction::Rebuild, false, cx);
+    }
+
+    fn on_clean_solution(
+        &mut self,
+        _: &CleanSolution,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_build(BuildAction::Clean, false, cx);
+    }
+
+    fn on_cancel_build(&mut self, _: &CancelBuild, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_active_build(cx);
+    }
+
+    fn on_toggle_build_panel(
+        &mut self,
+        _: &ToggleBuildPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bottom = toggle(self.bottom, BottomTool::Build);
+        if self.bottom == Some(BottomTool::Build) {
+            let handle = self.build_panel.read(cx).focus_handle();
+            window.focus(&handle, cx);
+        } else if let Some(handle) = self.editor.read(cx).active_focus_handle(cx) {
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_problems_panel(
+        &mut self,
+        _: &ToggleProblemsPanel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bottom = toggle(self.bottom, BottomTool::Problems);
+        cx.notify();
+    }
+
+    fn on_next_build_error(
+        &mut self,
+        _: &NextBuildError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_build_error(true, window, cx);
+    }
+
+    fn on_prev_build_error(
+        &mut self,
+        _: &PrevBuildError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_build_error(false, window, cx);
     }
 
     /// 구조 도구 창이나 파일 멤버 팝업(`⌥\`)이 열려 있어 `outline`을 유지해야 하는지 확인한다.
@@ -3122,6 +4013,24 @@ impl Workbench {
                     let cmd = *cmd;
                     this.close_quick_open(window, cx);
                     match cmd {
+                        QuickCommand::BuildSolution => {
+                            this.trigger_build(BuildAction::Build, false, cx);
+                        }
+                        QuickCommand::BuildCurrentProject => {
+                            this.trigger_build(BuildAction::Build, true, cx);
+                        }
+                        QuickCommand::RebuildSolution => {
+                            this.trigger_build(BuildAction::Rebuild, false, cx);
+                        }
+                        QuickCommand::CleanSolution => {
+                            this.trigger_build(BuildAction::Clean, false, cx);
+                        }
+                        QuickCommand::CancelBuild => {
+                            this.cancel_active_build(cx);
+                        }
+                        QuickCommand::OpenBuildSettings => {
+                            this.open_build_settings(window, cx);
+                        }
                         QuickCommand::OpenMacroRules => this.open_macro_rules(window, cx),
                         QuickCommand::RebuildSymbols => this.reload_macro_rules_and_rebuild(cx),
                         QuickCommand::SwitchHeaderSource => {
@@ -3484,6 +4393,9 @@ impl Workbench {
         let target_label = self.selected_run_target.clone();
         let config_open = self.toolbar_dropdown == Some(ToolbarDropdown::BuildConfig);
         let target_open = self.toolbar_dropdown == Some(ToolbarDropdown::RunTarget);
+        let build_menu_open = self.toolbar_dropdown == Some(ToolbarDropdown::BuildActions);
+        let build_running = self.active_build.is_some() || self.build_panel.read(cx).is_running();
+        let can_build = self.project.is_some() && self.solution.is_some();
 
         // Islands Dark 제목 줄: OS별 높이(맥 42px / Windows 34px), 프로젝트가 열려 있으면
         // 왼쪽 약 1/3 폭에 프로젝트 칩 색으로 은은한 그라데이션을 깐다.
@@ -3808,8 +4720,7 @@ impl Workbench {
                                     })
                                     .when(!has_configs, |d| d.text_color(rgb(SUBTLE)))
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("빌드 구성 선택 (실제 빌드는 5단계 예정)")
-                                            .build(window, cx)
+                                        Tooltip::new("빌드 구성 선택").build(window, cx)
                                     })
                                     .child(config_label)
                                     .child(
@@ -3818,7 +4729,7 @@ impl Workbench {
                                         )),
                                     ),
                             )
-                            // 실행 대상 프로젝트 선택기
+                            // 실행·현재 프로젝트 빌드 대상 선택기
                             .when_some(target_label.filter(|_| has_targets), |d, target| {
                                 d.child(
                                     div()
@@ -3835,10 +4746,8 @@ impl Workbench {
                                         .when(target_open, |b| b.bg(rgb(SELECTED_INACTIVE_BG)))
                                         .when(!target_open, |b| b.hover(|s| s.bg(hover_overlay())))
                                         .tooltip(|window, cx| {
-                                            Tooltip::new(
-                                                "실행 대상 프로젝트 선택 (실행은 5단계 예정)",
-                                            )
-                                            .build(window, cx)
+                                            Tooltip::new("현재 프로젝트 빌드·실행 대상 선택")
+                                                .build(window, cx)
                                         })
                                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                             window.prevent_default();
@@ -3864,16 +4773,122 @@ impl Workbench {
                                         ),
                                 )
                             })
-                            // 빌드 / 실행 버튼 (5단계 예정 — 비활성)
-                            .child(disabled_toolbar_icon(
-                                "toolbar-build-disabled",
-                                IconName::Hammer,
-                                "빌드 (5단계 예정)",
-                            ))
+                            // 빌드 / 멈춤 버튼 + 빌드 작업 메뉴 (5단계)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(if build_running {
+                                        div()
+                                            .id("toolbar-build-stop")
+                                            .size(px(26.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(CONTROL_RADIUS))
+                                            .bg(rgb(BUILD_ERROR_BG))
+                                            .text_color(rgb(BUILD_ERROR))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0x4f2a30)))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("빌드 멈춤").build(window, cx)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_active_build(cx);
+                                            }))
+                                            .child(Icon::new(IconName::Square).size_3p5())
+                                    } else {
+                                        div()
+                                            .id("toolbar-build")
+                                            .size(px(26.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(CONTROL_RADIUS))
+                                            .text_color(rgb(if can_build { TEXT } else { SUBTLE }))
+                                            .when(can_build, |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|s| s.bg(hover_overlay()))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, cx| {
+                                                            window.prevent_default();
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.trigger_build(
+                                                            BuildAction::Build,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }))
+                                            })
+                                            .tooltip(move |window, cx| {
+                                                let tip = if can_build {
+                                                    keymap::tooltip_with_shortcut(
+                                                        "솔루션 빌드",
+                                                        ShortcutId::BuildSolution,
+                                                    )
+                                                } else {
+                                                    "솔루션(.sln)을 열면 빌드할 수 있어요"
+                                                        .to_string()
+                                                };
+                                                Tooltip::new(tip).build(window, cx)
+                                            })
+                                            .child(Icon::new(IconName::Hammer).size_4())
+                                    })
+                                    .when(can_build && !build_running, |d| {
+                                        d.child(
+                                            div()
+                                                .id("toolbar-build-menu")
+                                                .w(px(16.))
+                                                .h(px(26.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(CONTROL_RADIUS))
+                                                .cursor_pointer()
+                                                .text_color(rgb(MUTED))
+                                                .when(build_menu_open, |b| {
+                                                    b.bg(rgb(SELECTED_INACTIVE_BG))
+                                                        .text_color(rgb(TEXT))
+                                                })
+                                                .when(!build_menu_open, |b| {
+                                                    b.hover(|s| {
+                                                        s.bg(hover_overlay()).text_color(rgb(TEXT))
+                                                    })
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("빌드 작업 더 보기")
+                                                        .build(window, cx)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    |_, window, cx| {
+                                                        window.prevent_default();
+                                                        cx.stop_propagation();
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toolbar_dropdown = toggle(
+                                                        this.toolbar_dropdown,
+                                                        ToolbarDropdown::BuildActions,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(Icon::new(IconName::ChevronDown).size_3()),
+                                        )
+                                    }),
+                            )
                             .child(disabled_toolbar_icon(
                                 "toolbar-run-disabled",
                                 IconName::Play,
-                                "실행 (5단계 예정)",
+                                "실행 (추후 예정)",
                             ))
                             .child(
                                 div()
@@ -3907,9 +4922,142 @@ impl Workbench {
             )
     }
 
-    /// 제목 줄의 빌드 구성·실행 대상 드롭다운 오버레이.
+    /// 제목 줄의 빌드 구성·실행 대상·빌드 작업 드롭다운 오버레이.
     fn toolbar_dropdown_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let kind = self.toolbar_dropdown?;
+        if kind == ToolbarDropdown::BuildActions {
+            let mut items: Vec<(&'static str, String, Option<&'static str>)> = vec![
+                (
+                    "build-solution",
+                    "솔루션 빌드".into(),
+                    Some(keymap::display(ShortcutId::BuildSolution)),
+                ),
+                (
+                    "build-project",
+                    "현재 프로젝트 빌드".into(),
+                    Some(keymap::display(ShortcutId::BuildCurrentProject)),
+                ),
+                ("rebuild-solution", "솔루션 다시 빌드".into(), None),
+                ("clean-solution", "솔루션 정리".into(), None),
+                (
+                    "open-settings",
+                    "빌드 설정 열기 (.ide/build.json)".into(),
+                    None,
+                ),
+            ];
+            if let Some(ts) = &self.build_settings.toolset_override {
+                items.push(("clear-toolset", format!("도구 집합 지정 해제 ({ts})"), None));
+            }
+            return Some(
+                div()
+                    .id("toolbar-dropdown-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.toolbar_dropdown = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-build-actions-menu")
+                            .absolute()
+                            .top(px(TITLE_BAR_H + 2.))
+                            .right(px(58.))
+                            .min_w(px(230.))
+                            .p_1p5()
+                            .rounded(px(CONTROL_RADIUS))
+                            .bg(rgb(SURFACE_BG))
+                            .border_1()
+                            .border_color(rgb(SEAM))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child("빌드 작업"),
+                            )
+                            .children(items.into_iter().enumerate().map(
+                                |(ix, (key, label, hint))| {
+                                    div()
+                                        .id(("toolbar-build-action-item", ix))
+                                        .h(px(26.))
+                                        .px_2()
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .cursor_pointer()
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(TEXT))
+                                        .hover(|s| s.bg(hover_overlay()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.toolbar_dropdown = None;
+                                            match key {
+                                                "build-solution" => {
+                                                    this.trigger_build(
+                                                        BuildAction::Build,
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                                "build-project" => {
+                                                    this.trigger_build(
+                                                        BuildAction::Build,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                                "rebuild-solution" => {
+                                                    this.trigger_build(
+                                                        BuildAction::Rebuild,
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                                "clean-solution" => {
+                                                    this.trigger_build(
+                                                        BuildAction::Clean,
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                                "open-settings" => {
+                                                    this.open_build_settings(window, cx);
+                                                }
+                                                "clear-toolset" => {
+                                                    this.clear_toolset_override(cx);
+                                                }
+                                                _ => {}
+                                            }
+                                        }))
+                                        .child(label)
+                                        .when_some(hint, |d, k| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(MUTED))
+                                                    .child(k),
+                                            )
+                                        })
+                                },
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         let sln = self.solution.as_ref()?;
         let (title, right_offset, rows): (&'static str, Pixels, Vec<(String, String, bool)>) =
             match kind {
@@ -3920,7 +5068,7 @@ impl Workbench {
                         .iter()
                         .map(|c| (c.clone(), format_build_config(c), cur == Some(c.as_str())))
                         .collect();
-                    ("빌드 구성", px(170.), list)
+                    ("빌드 구성", px(190.), list)
                 }
                 ToolbarDropdown::RunTarget => {
                     let cur = self.selected_run_target.as_deref();
@@ -3936,8 +5084,9 @@ impl Workbench {
                             (p.name.clone(), label, cur == Some(p.name.as_str()))
                         })
                         .collect();
-                    ("실행 대상", px(96.), list)
+                    ("실행 대상", px(112.), list)
                 }
+                ToolbarDropdown::BuildActions => unreachable!(),
             };
         if rows.is_empty() {
             return None;
@@ -4006,10 +5155,14 @@ impl Workbench {
                                         match kind {
                                             ToolbarDropdown::BuildConfig => {
                                                 this.selected_configuration = Some(value.clone());
+                                                this.build_settings.configuration =
+                                                    Some(value.clone());
+                                                this.save_build_settings(cx);
                                             }
                                             ToolbarDropdown::RunTarget => {
                                                 this.selected_run_target = Some(value.clone());
                                             }
+                                            ToolbarDropdown::BuildActions => {}
                                         }
                                         this.toolbar_dropdown = None;
                                         cx.notify();
@@ -4050,10 +5203,29 @@ impl Workbench {
         } else {
             keymap::tooltip_with_shortcut("찾기", ShortcutId::ToggleFindPanel)
         };
-        let problems_tip = if issue_count > 0 {
-            format!("문제 ({issue_count})")
+        let build_read = self.build_panel.read(cx);
+        let build_running = build_read.is_running();
+        let build_errors = build_read.error_count();
+        let build_tip = if build_running {
+            format!(
+                "빌드 (진행 중) ({})",
+                keymap::display(ShortcutId::ToggleBuildPanel)
+            )
+        } else if build_errors > 0 {
+            format!(
+                "빌드 (오류 {build_errors}) ({})",
+                keymap::display(ShortcutId::ToggleBuildPanel)
+            )
         } else {
-            "문제".to_string()
+            keymap::tooltip_with_shortcut("빌드", ShortcutId::ToggleBuildPanel)
+        };
+        let problems_tip = if issue_count > 0 {
+            format!(
+                "문제 ({issue_count}) ({})",
+                keymap::display(ShortcutId::ToggleProblemsPanel)
+            )
+        } else {
+            keymap::tooltip_with_shortcut("문제", ShortcutId::ToggleProblemsPanel)
         };
 
         let top = [
@@ -4091,8 +5263,8 @@ impl Workbench {
                 BottomTool::Build,
                 IconName::Hammer,
                 "bottom-build",
-                "빌드".to_string(),
-                false,
+                build_tip,
+                build_running || build_errors > 0,
             ),
             (
                 BottomTool::Problems,
@@ -4187,15 +5359,7 @@ impl Workbench {
         };
         match tool {
             BottomTool::Find => self.find_panel.clone().into_any_element(),
-            BottomTool::Build => tool_window(
-                "빌드",
-                None,
-                placeholder(
-                    "빌드 출력과 오류",
-                    "5단계에서 만들어요 (Windows: Visual Studio, macOS: Linux 서버 원격 빌드)",
-                ),
-            )
-            .into_any_element(),
+            BottomTool::Build => self.build_panel.clone().into_any_element(),
             BottomTool::Problems => self.problems_panel.clone().into_any_element(),
         }
     }
@@ -4341,6 +5505,9 @@ impl Workbench {
                 "심볼 색인 중…".to_string()
             }
         });
+        let build_read = self.build_panel.read(cx);
+        let build_running = build_read.is_running();
+        let build_summary = build_read.status_bar_summary();
 
         let outline_slice = active_meta.as_ref().and_then(|meta| {
             self.active_outline
@@ -4433,6 +5600,45 @@ impl Workbench {
                         )
                     }),
             )
+            .when_some(build_summary, |d, (color, text)| {
+                let icon = if build_running {
+                    IconName::LoaderCircle
+                } else if color == SUCCESS {
+                    IconName::CircleCheck
+                } else if color == BUILD_ERROR {
+                    IconName::CircleAlert
+                } else {
+                    IconName::Hammer
+                };
+                d.child(
+                    div()
+                        .id("status-build-summary")
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .text_color(rgb(color))
+                        .hover(|s| s.bg(hover_overlay()))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(keymap::tooltip_with_shortcut(
+                                "빌드 도구 창 열기",
+                                ShortcutId::ToggleBuildPanel,
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.bottom = Some(BottomTool::Build);
+                            cx.notify();
+                        }))
+                        .child(Icon::new(icon).size_3())
+                        .child(text),
+                )
+                .child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|"))
+            })
             .when_some(symbol_progress, |d, text| {
                 d.child(
                     div()
@@ -4614,6 +5820,15 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::on_navigate_forward))
             .on_action(cx.listener(Self::on_toggle_find_panel))
             .on_action(cx.listener(Self::on_open_macro_rules))
+            .on_action(cx.listener(Self::on_build_solution))
+            .on_action(cx.listener(Self::on_build_current_project))
+            .on_action(cx.listener(Self::on_rebuild_solution))
+            .on_action(cx.listener(Self::on_clean_solution))
+            .on_action(cx.listener(Self::on_cancel_build))
+            .on_action(cx.listener(Self::on_toggle_build_panel))
+            .on_action(cx.listener(Self::on_toggle_problems_panel))
+            .on_action(cx.listener(Self::on_next_build_error))
+            .on_action(cx.listener(Self::on_prev_build_error))
             .size_full()
             .flex()
             .flex_col()
@@ -5054,50 +6269,104 @@ fn find_enclosing_breadcrumbs(
     out
 }
 
-/// Rider 도구 창: 위에 제목 줄, 아래 스크롤 가능한 내용.
-pub(crate) fn tool_window(title: &'static str, badge: Option<String>, body: Div) -> Div {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .bg(rgb(ISLAND_BG))
-        .child(
-            div()
-                .flex_shrink_0()
-                .h(px(PANEL_HEADER_H))
-                .px_3()
-                .border_b_1()
-                .border_color(rgb(SEAM))
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .when_some(badge, |d, b| d.child(div().text_color(rgb(MUTED)).child(b))),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("tool-body-{title}")))
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(body),
-        )
+/// 빌드 설정 파일(`.ide/build.json`) 경로인지 판정한다.
+fn is_build_settings_path(saved: &Path, project_root: &Path) -> bool {
+    let expected = project_root.join(build::SETTINGS_FILE);
+    paths_match(saved, &expected)
 }
 
-/// 아직 만들지 않은 도구 창의 안내.
-pub(crate) fn placeholder(what: &'static str, when: &'static str) -> Div {
-    div()
-        .p_3()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_color(rgb(MUTED)).child(what))
-        .child(
-            div()
-                .text_size(px(FONT_SMALL))
-                .text_color(rgb(SUBTLE))
-                .child(when),
-        )
+/// 빌드에 쓸 Visual Studio 설치를 고른다.
+/// 도구 집합 지정이 있으면 그 도구 집합을 가진 설치를, 없으면 요구 도구 집합을 모두 갖춘 설치를 우선하고,
+/// 둘 다 없으면 최신 설치(`installs[0]`)를 돌려준다.
+fn select_vs_for_build<'a>(
+    installs: &'a [VsInstall],
+    required_toolsets: &[String],
+    toolset_override: Option<&str>,
+) -> Option<&'a VsInstall> {
+    if let Some(ts) = toolset_override
+        && let Some(found) = installs
+            .iter()
+            .find(|v| v.toolsets.iter().any(|t| t.eq_ignore_ascii_case(ts)))
+    {
+        return Some(found);
+    }
+    if toolset_override.is_none()
+        && !required_toolsets.is_empty()
+        && let Some(found) = installs
+            .iter()
+            .find(|v| build::missing_toolsets(required_toolsets, v).is_empty())
+    {
+        return Some(found);
+    }
+    installs.first()
+}
+
+/// 설치된 모든 Visual Studio에서 사용 가능한 플랫폼 도구 집합 목록을 최신순·중복 제거해 모은다.
+fn collect_available_toolsets(installs: &[VsInstall]) -> Vec<String> {
+    let mut out = Vec::new();
+    for vs in installs {
+        for ts in &vs.toolsets {
+            if !out.iter().any(|e: &String| e.eq_ignore_ascii_case(ts)) {
+                out.push(ts.clone());
+            }
+        }
+    }
+    // 숫자 버전(예: v145 > v143 > v142)이 높은 도구 집합이 먼저 오게 정렬한다.
+    out.sort_by(|a, b| {
+        let ver = |s: &str| s.trim_start_matches(['v', 'V']).parse::<u32>().unwrap_or(0);
+        ver(b).cmp(&ver(a)).then_with(|| a.cmp(b))
+    });
+    out
+}
+
+/// `"현재 프로젝트 빌드"`(`⌘B`/`Ctrl+B`) 대상 프로젝트를 고른다.
+/// 1) 현재 편집 중인 파일이 속한 프로젝트, 2) 제목 줄에서 고른 대상 프로젝트, 3) 첫 번째 로드된 프로젝트.
+fn find_current_project_for_build<'a>(
+    solution: &'a Solution,
+    active_rel_path: Option<&Path>,
+    selected_target: Option<&str>,
+) -> Option<&'a SolutionProject> {
+    if let Some(active_rel) = active_rel_path {
+        let active_key = changes_panel::normalize_rel_path(active_rel);
+        if let Some(proj) = solution.projects.iter().find(|p| {
+            p.items.iter().any(|item| {
+                let item_key = changes_panel::normalize_rel_path(&item.path);
+                if cfg!(windows) {
+                    item_key.eq_ignore_ascii_case(&active_key)
+                } else {
+                    item_key == active_key
+                }
+            })
+        }) {
+            return Some(proj);
+        }
+    }
+    if let Some(name) = selected_target
+        && let Some(proj) = solution.projects.iter().find(|p| p.name == name)
+    {
+        return Some(proj);
+    }
+    solution
+        .projects
+        .iter()
+        .find(|p| p.loaded)
+        .or_else(|| solution.projects.first())
+}
+
+/// 빌드 출력 첫 줄에 보여 줄 MSBuild 명령 문자열을 보기 좋게 합친다.
+fn format_command_preview(command: &[std::ffi::OsString]) -> String {
+    command
+        .iter()
+        .map(|arg| {
+            let s = arg.to_string_lossy();
+            if s.contains(' ') {
+                format!("\"{s}\"")
+            } else {
+                s.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn main() {
@@ -5474,5 +6743,92 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn selects_vs_toolset_and_current_project_for_stage5_build() {
+        use ide_core::build::{self, VsInstall};
+        use ide_core::solution;
+
+        use super::{
+            collect_available_toolsets, find_current_project_for_build, format_command_preview,
+            is_build_settings_path, select_vs_for_build,
+        };
+
+        let vs2026 = VsInstall {
+            name: "Visual Studio Community 2026".into(),
+            version: "18.0".into(),
+            path: PathBuf::from(r"C:\VS2026"),
+            msbuild: PathBuf::from(r"C:\VS2026\MSBuild.exe"),
+            toolsets: vec!["v145".into()],
+            prerelease: true,
+        };
+        let vs2022 = VsInstall {
+            name: "Visual Studio Community 2022".into(),
+            version: "17.12".into(),
+            path: PathBuf::from(r"C:\VS2022"),
+            msbuild: PathBuf::from(r"C:\VS2022\MSBuild.exe"),
+            toolsets: vec!["v143".into(), "v142".into()],
+            prerelease: false,
+        };
+        let installs = vec![vs2026.clone(), vs2022.clone()];
+
+        // 도구 집합 지정 없으면 요구 도구 집합(v143)을 갖춘 VS 2022를 우선 선택
+        let chosen = select_vs_for_build(&installs, &["v143".into()], None).unwrap();
+        assert_eq!(chosen.name, vs2022.name);
+
+        // v145를 지정하면 v145를 가진 VS 2026을 선택
+        let chosen_override =
+            select_vs_for_build(&installs, &["v143".into()], Some("v145")).unwrap();
+        assert_eq!(chosen_override.name, vs2026.name);
+
+        // 사용 가능한 도구 집합은 최신 버전 순(v145 → v143 → v142)으로 정렬
+        assert_eq!(
+            collect_available_toolsets(&installs),
+            vec!["v145", "v143", "v142"]
+        );
+
+        // fixtures/solution-multi에서 활성 파일 기준으로 현재 프로젝트 결정
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("저장소 루트")
+            .to_path_buf();
+        let multi_root = repo_root.join("fixtures/solution-multi");
+        let multi_sln = solution::load(&multi_root, Path::new("Multi.sln")).expect("Multi.sln");
+        let from_file = find_current_project_for_build(
+            &multi_sln,
+            Some(Path::new("Server/src/net/Session.cpp")),
+            Some("Core"),
+        )
+        .expect("Server 프로젝트");
+        assert_eq!(from_file.name, "Server");
+        assert_eq!(build::project_target(from_file), "Server");
+
+        // 활성 파일이 솔루션 밖이면 제목 줄 선택 대상(Core)을 fallback으로 쓰고 솔루션 폴더 포함 대상명을 만든다
+        let from_dropdown =
+            find_current_project_for_build(&multi_sln, Some(Path::new("README.md")), Some("Core"))
+                .expect("Core 프로젝트");
+        assert_eq!(from_dropdown.name, "Core");
+        assert_eq!(build::project_target(from_dropdown), r"Libs\Engine\Core");
+
+        assert!(is_build_settings_path(
+            Path::new("/proj/.ide/build.json"),
+            Path::new("/proj")
+        ));
+        assert!(!is_build_settings_path(
+            Path::new("/proj/build.json"),
+            Path::new("/proj")
+        ));
+
+        let preview = format_command_preview(&[
+            std::ffi::OsString::from(r"C:\Program Files\MSBuild.exe"),
+            std::ffi::OsString::from("GameServer.sln"),
+            std::ffi::OsString::from("/p:PlatformToolset=v145"),
+        ]);
+        assert_eq!(
+            preview,
+            "\"C:\\Program Files\\MSBuild.exe\" GameServer.sln /p:PlatformToolset=v145"
+        );
     }
 }
