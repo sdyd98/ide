@@ -39,8 +39,10 @@ impl Client {
 /// 에이전트 상태 감시. 바뀔 때마다 전체 목록을 넘긴다. drop하면 멈춘다.
 pub struct AgentWatcher { .. }
 impl AgentWatcher {
-    /// `on_change`는 감시 스레드에서 불린다. 연결이 끊기면 다시 찾아 붙는다.
-    pub fn start(on_change: impl Fn(Result<Vec<AgentInfo>, String>) + Send + 'static) -> AgentWatcher;
+    /// `on_change`는 감시 스레드에서 불린다. 연결이 끊기면 다시 찾아 붙는다. 목록이 같으면 다시 부르지 않는다.
+    pub fn start(on_change: impl Fn(Result<Vec<AgentInfo>, String>) + Send + Sync + 'static) -> AgentWatcher;
+    /// (엔진 구현 때 추가) 연결 대상을 고정해서 시작 (테스트용).
+    pub fn start_at(endpoint: Endpoint, on_change: ...) -> AgentWatcher;
 }
 
 impl AgentStatus { pub fn is_ready(self) -> bool }   // idle 또는 done: 지금 보내도 됨
@@ -92,6 +94,13 @@ impl NoteStore {
     /// (실제 보내기는 화면이 `Client::prompt`로 한다. 실패하면 `set_status(Draft)`로 되돌린다.)
     pub fn prepare_send(&mut self, ids: &[u64], pane_id: &str) -> io::Result<PreparedSend>;
 }
+
+// (엔진 구현 때 추가) 화면에서 직접 쓸 수 있는 것
+impl NoteStore { pub fn get(&self, id: u64) -> Option<&Note>; }
+pub fn make_anchor(file_text: &str, start_line: u32, end_line: u32) -> Anchor;
+pub fn enclosing_symbol(file_text: &str, line: u32) -> Option<String>;   // 예: "PacketHandler::OnLogin"
+pub enum Located { Same { start, end }, Changed { start, end }, Lost }
+pub fn locate(anchor: &Anchor, file_text: &str, hint_line: u32) -> Located;
 
 pub struct PreparedSend {
     pub review_file: PathBuf,     // 절대 경로

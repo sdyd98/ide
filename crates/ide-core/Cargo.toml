@@ -21,3 +21,9 @@ notify-debouncer-full = "0.8"
 similar = "3"
 # 저장할 때 임시 파일에 쓰고 바꿔치기
 tempfile = "3"
+# 지시 기록 저장 (.ide/notes.json)
+serde.workspace = true
+serde_json.workspace = true
+# 지시가 속한 함수·클래스 이름 찾기 (화면 쪽 gpui-component와 같은 버전대)
+tree-sitter = "0.26"
+tree-sitter-cpp = "0.23"
