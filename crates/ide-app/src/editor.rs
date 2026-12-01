@@ -356,8 +356,8 @@ impl EditorWorkspace {
     /// 열린 지시 입력창(비교 탭 인라인 입력·수정, 편집 탭 팝업)을 닫는다 (`Esc` 처리).
     pub fn dismiss_note_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let dismissed = self.diff_composer.take().is_some()
-            || self.diff_editing.take().is_some()
-            || self.editor_popup.take().is_some();
+            | self.diff_editing.take().is_some()
+            | self.editor_popup.take().is_some();
         if dismissed {
             if let Some(handle) = self.active_focus_handle(cx) {
                 window.focus(&handle, cx);
@@ -479,6 +479,7 @@ impl EditorWorkspace {
             .iter()
             .position(|t| t.as_file().is_some_and(|f| f.path == path))
         {
+            self.editor_popup = None;
             self.activate_tab(ix, window, cx);
             if let Some(target_line) = line
                 && let Some(tab) = self.tabs[ix].as_file()
@@ -885,6 +886,12 @@ impl EditorWorkspace {
         if ix >= self.tabs.len() {
             return;
         }
+        if self.active != Some(ix) {
+            // 다른 탭으로 옮길 때 이전 탭의 떠 있는 지시 입력·수정 상태가 남지 않게 닫는다.
+            self.diff_composer = None;
+            self.diff_editing = None;
+            self.editor_popup = None;
+        }
         self.active = Some(ix);
         if let Some(file_tab) = self.tabs[ix].as_file() {
             let path = file_tab.path.clone();
@@ -907,7 +914,34 @@ impl EditorWorkspace {
         if ix >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(ix);
+        let closed_active = self.active == Some(ix);
+        let removed = self.tabs.remove(ix);
+        if closed_active {
+            self.diff_composer = None;
+            self.diff_editing = None;
+            self.editor_popup = None;
+        } else {
+            match removed {
+                WorkspaceTab::File(tab) => {
+                    if self
+                        .editor_popup
+                        .as_ref()
+                        .is_some_and(|p| p.file_path == tab.path)
+                    {
+                        self.editor_popup = None;
+                    }
+                }
+                WorkspaceTab::Diff(tab) => {
+                    if self
+                        .diff_composer
+                        .as_ref()
+                        .is_some_and(|c| c.display_path == tab.display_path)
+                    {
+                        self.diff_composer = None;
+                    }
+                }
+            }
+        }
         if self.tabs.is_empty() {
             self.active = None;
         } else {
@@ -1411,6 +1445,7 @@ impl EditorWorkspace {
         });
         let handle = input.focus_handle(cx);
         window.focus(&handle, cx);
+        self.editor_popup = None;
         self.diff_composer = None;
         self.diff_editing = Some(DiffNoteEditor { note_id, input });
         cx.notify();
@@ -2145,10 +2180,6 @@ impl EditorWorkspace {
             return None;
         }
         let editor = tab.editor.clone();
-        let file_path = tab.path.clone();
-        let rel_path = tab.rel_path_buf.clone();
-        let display_path = tab.relative_path.clone();
-        let file_name = tab.name.clone();
 
         Some(
             div()
@@ -2185,19 +2216,10 @@ impl EditorWorkspace {
                         .children(file_notes.iter().take(6).map(|note| {
                             let color = note_status_color(note.status);
                             let line = note.start_line as usize;
-                            let end = note.end_line;
-                            let start = note.start_line;
-                            let label = format!(
-                                "{} · {}",
-                                format_line_range(start, end),
-                                note.status.label()
-                            );
-                            let tip = note.text.clone();
+                            let range_label = format_line_range(note.start_line, note.end_line);
+                            let label = format!("{range_label} · {}", note.status.label());
+                            let tip = format!("{} (누르면 {range_label}로 이동)", note.text);
                             let ed_for_jump = editor.clone();
-                            let fp = file_path.clone();
-                            let rp = rel_path.clone();
-                            let dp = display_path.clone();
-                            let fn_name = file_name.clone();
                             div()
                                 .id(("file-note-chip", note.id as usize))
                                 .flex_shrink_0()
@@ -2219,17 +2241,12 @@ impl EditorWorkspace {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.editor_popup.take().is_some() {
+                                        cx.notify();
+                                    }
+                                    let handle = ed_for_jump.focus_handle(cx);
+                                    window.focus(&handle, cx);
                                     jump_to_line(&ed_for_jump, line, window, cx);
-                                    this.open_editor_note_popup(
-                                        fp.clone(),
-                                        rp.clone(),
-                                        dp.clone(),
-                                        fn_name.clone(),
-                                        start,
-                                        end,
-                                        window,
-                                        cx,
-                                    );
                                 }))
                                 .child(div().size(px(5.)).rounded_full().bg(rgb(color)))
                                 .child(label)
@@ -2300,6 +2317,7 @@ impl EditorWorkspace {
                 .border_1()
                 .border_color(rgb(ACCENT))
                 .shadow_lg()
+                .occlude()
                 .p_3()
                 .flex()
                 .flex_col()
@@ -2307,6 +2325,11 @@ impl EditorWorkspace {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.editor_popup.take().is_some() {
+                        cx.notify();
+                    }
+                }))
                 .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     if input_for_keys.read(cx).is_composing() {
                         return;

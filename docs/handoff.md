@@ -4,6 +4,37 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 3단계 화면 검토 반영 (`stage3-ui` 브랜치)
+
+### 한 일 (`docs/review-stage3-ui-claude.md` 반영 및 함께 커밋)
+- **1. [중요] 보낼 에이전트 안전한 기본 선택·경고·표시 (`crates/ide-app/src/notes_panel.rs`, `crates/ide-app/src/main.rs`)**:
+  - `pick_default_agent`: 작업 폴더(`cwd`)가 현재 프로젝트 폴더(또는 그 하위 폴더)인 에이전트가 **정확히 1개**일 때만 기본 선택하도록 변경. 0개이거나 2개 이상이면 `None`을 돌려주고, `effective_target_agent`도 임의 fallback 없이 `selected_pane_id`만 조회해 다른 프로젝트 에이전트로 오발송되지 않도록 차단.
+  - 선택 에이전트 종료 처리(`reconcile_selected_agent`, `auto_pick_blocked`): 고른 에이전트가 목록에서 사라지면 선택을 비우고(`None`) 다른 프로젝트나 다른 에이전트로 자동 전환하지 않음. 선택이 비어 있으면 `"보낼 에이전트를 고르세요"` 안내와 함께 보내기 버튼을 비활성화.
+  - 에이전트 목록 정렬·강조·경고(`ordered_agents`, `is_project_agent`): 프로젝트 폴더 에이전트를 위로 올려 `"이 프로젝트"` 배지·강조 스타일로 구분하고, 다른 폴더 에이전트는 `{이름} · {폴더}`로 표시. 다른 폴더 에이전트를 직접 고르면 `"다른 폴더에서 일하는 에이전트예요 ({폴더})"` 주황 경고 배너와 `"선택 해제"` 버튼을 표시.
+  - 전송 안내 문구(`agent_display_label`, `main.rs`): 전송 완료·대기열 안내에 패인 ID(`w15:p3`) 대신 에이전트 이름과 폴더(`claude · game-server`)를 표시하고, `prepare_send` 도중 선택한 에이전트가 종료된 경우에도 `Draft`로 안전하게 되돌리도록 보강.
+- **2. [작은 것] 편집 탭 `"지시 작성"` 떠 있는 입력칸 수명주기 점검 및 정리 (`crates/ide-app/src/editor.rs`)**:
+  - 원인 확인: (a) 편집 탭 상단 지시 요약 막대의 `L44 · 작성 중` 칩 클릭이 해당 줄 이동과 동시에 `open_editor_note_popup`을 열어 떠 있는 입력창을 띄웠고, (b) 탭 전환(`activate_tab`)·탭 닫기(`close_tab`)·줄 이동(`open_file_at_line`)·팝업 바깥 클릭 시 `editor_popup`이 닫히지 않아 다른 탭을 다녀오면 그대로 남아 있을 수 있었음.
+  - 수정: 상단 지시 칩 클릭은 해당 줄 이동·포커스만 수행하도록 변경(지시 추가는 `[+ 지시 추가]`·오른쪽 클릭·`⇧⌘M`/`Ctrl+Shift+M`으로 명시적 진입), `editor_note_popup_overlay`에 `.occlude()`와 `.on_mouse_down_out`을 추가해 팝업 바깥을 누르면 즉시 닫히게 하고, `activate_tab`·`close_tab`·`open_file_at_line`·`start_diff_note_edit`·`dismiss_note_composer`에서 입력/수정 상태를 빠짐없이 정리.
+- `docs/review-stage3-ui-claude.md`를 함께 커밋.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 47개 전체 통과
+- `cargo test -p ide-app` 39개 전체 통과 (신규/확장 단위 테스트 5개: `picks_default_only_when_exactly_one_project_agent_exists`, `project_agent_matching_rejects_sibling_prefix_and_handles_private_prefix`, `reconcile_clears_selection_when_chosen_agent_disappears`, `orders_project_agents_before_other_folders`, `formats_agent_display_label_with_folder_or_pane_fallback`)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- GPUI `observe*`/`subscribe*` 콜백 규칙 전수 확인, `crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 실 herdr 패인 종료·재선택 확인(샌드박스 Metal·Unix 소켓 제한).
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `stage3-ui`에서 실제 창을 다시 띄워 (1) 프로젝트 폴더 에이전트가 없을 때 기본 미선택·보내기 차단, (2) 프로젝트 폴더 에이전트 1개일 때 자동 선택 및 상단 강조, (3) 다른 폴더 에이전트 선택 시 경고 배너·선택 해제, (4) 고른 에이전트 종료 시 선택 비워짐, (5) 전송 완료 문구에 이름·폴더 표시, (6) 편집 탭 상단 지시 칩 클릭·팝업 바깥 클릭·탭 전환 시 떠 있는 입력칸이 남지 않는지 확인.
+
+---
+
 ## 2026-12-01 · Antigravity · 3단계 엔진 병합 및 화면 통합 (`stage3-ui` 브랜치)
 
 ### 한 일

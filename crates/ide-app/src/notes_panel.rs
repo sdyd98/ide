@@ -1,7 +1,7 @@
 //! 오른쪽 막대 "지시 기록" 도구 창 (`Entity<NotesPanel>`).
 //!
 //! - 상태별(바뀜 · 다시 볼 것 / 작성 중 / 전송됨 / 확인 완료)로 지시 목록을 보여 준다.
-//! - 작성 중 지시를 체크해서 고르고, 보낼 에이전트(기본값: 작업 폴더가 프로젝트 폴더인 에이전트)를 골라
+//! - 작성 중 지시를 체크해서 고르고, 보낼 에이전트(프로젝트 폴더 에이전트가 정확히 1개일 때만 기본 선택)를 골라
 //!   "보내기" 버튼으로 전송하거나, 에이전트가 바쁘면 대기열에 넣어 자동 전송한다.
 //! - 항목을 누르면 해당 파일과 줄로 이동하며, 확인 완료 / 고치기 / 지우기를 지원한다.
 
@@ -72,8 +72,10 @@ pub struct NotesPanel {
     /// 이미 한 번 목록에 등장한 지시 ID (새 `Draft`를 자동으로 체크하기 위해 기억).
     known_ids: HashSet<u64>,
     agents: Vec<AgentInfo>,
-    /// 사용자가 직접 고른 에이전트 패인 ID. 없으면 프로젝트 폴더 일치 기본값 사용.
+    /// 보낼 대상 에이전트 패인 ID. 프로젝트 폴더 에이전트가 정확히 1개일 때만 기본 선택된다.
     selected_pane_id: Option<String>,
+    /// 고른 에이전트가 사라졌거나 사용자가 직접 선택을 해제한 뒤에는 다른 에이전트로 자동 교체하지 않는다.
+    auto_pick_blocked: bool,
     /// 현재 IDE 대기열에서 전송 대기 중인 지시 ID 집합.
     queued_note_ids: HashSet<u64>,
     sending: bool,
@@ -94,6 +96,7 @@ impl NotesPanel {
             known_ids: HashSet::new(),
             agents: Vec::new(),
             selected_pane_id: None,
+            auto_pick_blocked: false,
             queued_note_ids: HashSet::new(),
             sending: false,
             notice: None,
@@ -130,6 +133,7 @@ impl NotesPanel {
         self.notes.clear();
         self.selected_ids.clear();
         self.known_ids.clear();
+        self.auto_pick_blocked = false;
         self.selected_pane_id = pick_default_agent(&self.agents, self.project_root.as_deref());
         self.queued_note_ids.clear();
         self.sending = false;
@@ -162,13 +166,14 @@ impl NotesPanel {
 
     pub fn set_agents(&mut self, agents: Vec<AgentInfo>, cx: &mut Context<Self>) {
         self.agents = agents;
-        let still_exists = self
-            .selected_pane_id
-            .as_ref()
-            .is_some_and(|id| self.agents.iter().any(|a| &a.pane_id == id));
-        if !still_exists {
-            self.selected_pane_id = pick_default_agent(&self.agents, self.project_root.as_deref());
-        }
+        let (next_selected, next_blocked) = reconcile_selected_agent(
+            self.selected_pane_id.as_deref(),
+            self.auto_pick_blocked,
+            &self.agents,
+            self.project_root.as_deref(),
+        );
+        self.selected_pane_id = next_selected;
+        self.auto_pick_blocked = next_blocked;
         cx.notify();
     }
 
@@ -194,13 +199,8 @@ impl NotesPanel {
     }
 
     fn effective_target_agent(&self) -> Option<&AgentInfo> {
-        if let Some(id) = &self.selected_pane_id
-            && let Some(agent) = self.agents.iter().find(|a| &a.pane_id == id)
-        {
-            return Some(agent);
-        }
-        let default_id = pick_default_agent(&self.agents, self.project_root.as_deref())?;
-        self.agents.iter().find(|a| a.pane_id == default_id)
+        let id = self.selected_pane_id.as_deref()?;
+        self.agents.iter().find(|a| a.pane_id == id)
     }
 
     fn selected_draft_ids(&self) -> Vec<u64> {
@@ -289,9 +289,28 @@ impl NotesPanel {
     }
 
     fn send_bar(&self, cx: &mut Context<Self>) -> Div {
+        let project_root = self.project_root.as_deref();
+        let ordered = ordered_agents(&self.agents, project_root);
+        let project_agent_count = ordered
+            .iter()
+            .filter(|a| is_project_agent(a, project_root))
+            .count();
         let target = self.effective_target_agent();
         let target_pane = target.map(|a| a.pane_id.clone());
         let target_ready = target.is_some_and(|a| a.agent_status.is_ready());
+        let target_other_folder = target.and_then(|agent| {
+            (!is_project_agent(agent, project_root)).then(|| {
+                agent
+                    .cwd
+                    .as_deref()
+                    .map(last_folder)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "폴더 정보 없음".to_string())
+            })
+        });
+        let target_other_cwd = target
+            .filter(|agent| !is_project_agent(agent, project_root))
+            .and_then(|agent| agent.cwd.clone());
         let draft_total = self
             .notes
             .iter()
@@ -309,10 +328,14 @@ impl NotesPanel {
         } else {
             format!("보내기 ({selected_count})")
         };
-        let send_tip = if target_pane.is_none() {
+        let send_tip = if self.agents.is_empty() {
             "실행 중인 herdr 에이전트가 없어요"
+        } else if target_pane.is_none() {
+            "보낼 에이전트를 고르세요"
         } else if !target_ready {
             "대상 에이전트가 작업 중이에요. 대기열에 두었다가 준비되면 자동으로 보내요"
+        } else if target_other_folder.is_some() {
+            "다른 폴더에서 일하는 에이전트예요. 선택한 지시를 이 에이전트에 보내요"
         } else {
             "선택한 지시를 검토 파일로 저장하고 에이전트에 한 줄 지시를 보내요"
         };
@@ -334,11 +357,22 @@ impl NotesPanel {
                     .gap_1()
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
                             .text_size(px(11.))
-                            .text_color(rgb(SUBTLE))
-                            .child("보낼 에이전트"),
+                            .child(div().text_color(rgb(SUBTLE)).child("보낼 에이전트"))
+                            .when(!self.agents.is_empty() && target_pane.is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .text_color(rgb(WARNING))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("보낼 에이전트를 고르세요"),
+                                )
+                            }),
                     )
-                    .child(if self.agents.is_empty() {
+                    .child(if ordered.is_empty() {
                         div()
                             .px_2()
                             .py_1()
@@ -350,22 +384,22 @@ impl NotesPanel {
                     } else {
                         let active_pane = target_pane.clone();
                         div().flex().flex_wrap().gap_1().children(
-                            self.agents.iter().enumerate().map(|(ix, agent)| {
+                            ordered.into_iter().enumerate().map(|(ix, agent)| {
                                 let is_picked =
                                     active_pane.as_deref() == Some(agent.pane_id.as_str());
+                                let is_proj = is_project_agent(agent, project_root);
                                 let dot = agent_status_color(agent.agent_status);
-                                let kind = agent.agent.as_deref().unwrap_or("agent");
-                                let folder = agent
-                                    .cwd
-                                    .as_deref()
-                                    .map(last_folder)
-                                    .unwrap_or_else(|| agent.pane_id.clone());
-                                let label = format!("{kind} · {folder}");
+                                let label = agent_display_label(agent);
                                 let tip = format!(
-                                    "{} ({}) · {}",
+                                    "{} ({}) · {}{}",
                                     agent.pane_id,
                                     agent_status_label(agent.agent_status),
-                                    agent.cwd.as_deref().unwrap_or("폴더 정보 없음")
+                                    agent.cwd.as_deref().unwrap_or("폴더 정보 없음"),
+                                    if is_proj {
+                                        " · 이 프로젝트"
+                                    } else {
+                                        " · 다른 폴더"
+                                    }
                                 );
                                 let pane_id = agent.pane_id.clone();
                                 div()
@@ -378,13 +412,29 @@ impl NotesPanel {
                                     .items_center()
                                     .gap_1()
                                     .text_size(px(11.))
-                                    .when(is_picked, |d| {
+                                    .when(is_picked && is_proj, |d| {
                                         d.bg(rgb(TOGGLE_ACTIVE_BG))
                                             .border_1()
                                             .border_color(rgb(ACCENT))
                                             .text_color(rgb(TEXT))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                     })
-                                    .when(!is_picked, |d| {
+                                    .when(is_picked && !is_proj, |d| {
+                                        d.bg(rgb(WARNING_BG))
+                                            .border_1()
+                                            .border_color(rgb(WARNING))
+                                            .text_color(rgb(TEXT))
+                                            .font_weight(FontWeight::MEDIUM)
+                                    })
+                                    .when(!is_picked && is_proj, |d| {
+                                        d.bg(rgb(SELECTED_BG))
+                                            .border_1()
+                                            .border_color(rgb(INFO))
+                                            .text_color(rgb(TEXT))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .hover(|s| s.bg(rgb(TOGGLE_ACTIVE_BG)))
+                                    })
+                                    .when(!is_picked && !is_proj, |d| {
                                         d.bg(rgb(EDITOR_BG))
                                             .border_1()
                                             .border_color(rgb(SEAM))
@@ -396,11 +446,102 @@ impl NotesPanel {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_pane_id = Some(pane_id.clone());
+                                        this.auto_pick_blocked = false;
                                         cx.notify();
                                     }))
                                     .child(div().size(px(6.)).rounded_full().bg(rgb(dot)))
                                     .child(label)
+                                    .when(is_proj, |d| {
+                                        d.child(
+                                            div()
+                                                .px_1()
+                                                .rounded(px(3.))
+                                                .bg(rgb(if is_picked { ACCENT } else { HOVER_BG }))
+                                                .text_size(px(10.))
+                                                .text_color(rgb(if is_picked {
+                                                    0xffffff
+                                                } else {
+                                                    INFO
+                                                }))
+                                                .child("이 프로젝트"),
+                                        )
+                                    })
                             }),
+                        )
+                    })
+                    .when(!self.agents.is_empty() && target_pane.is_none(), |d| {
+                        let msg = if project_agent_count > 1 {
+                            "이 프로젝트 에이전트가 여러 개 있어요. 위에서 보낼 에이전트를 고르세요"
+                        } else {
+                            "이 프로젝트 폴더의 에이전트가 없어요. 위에서 보낼 에이전트를 직접 고르세요"
+                        };
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.))
+                                .bg(rgb(EDITOR_BG))
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(msg),
+                        )
+                    })
+                    .when_some(target_other_folder, |d, folder| {
+                        let full_tip = target_other_cwd
+                            .clone()
+                            .unwrap_or_else(|| folder.clone());
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.))
+                                .bg(rgb(WARNING_BG))
+                                .border_1()
+                                .border_color(rgb(WARNING))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .text_size(px(11.))
+                                .text_color(rgb(WARNING))
+                                .child(
+                                    div()
+                                        .id("notes-other-folder-warning")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(full_tip.clone()).build(window, cx)
+                                        })
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .size_3()
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(format!(
+                                            "다른 폴더에서 일하는 에이전트예요 ({folder})"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("notes-clear-target-agent")
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(3.))
+                                        .bg(rgb(HOVER_BG))
+                                        .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                        .cursor_pointer()
+                                        .text_color(rgb(TEXT))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_pane_id = None;
+                                            this.auto_pick_blocked = true;
+                                            cx.notify();
+                                        }))
+                                        .child("선택 해제"),
+                                ),
                         )
                     }),
             )
@@ -989,45 +1130,84 @@ impl Render for NotesPanel {
     }
 }
 
-/// 기본 대상 에이전트 선택 (docs/stage3-contract.md 4-3):
-/// 1) 작업 폴더(`cwd`)가 프로젝트 폴더와 같은 에이전트 (준비된 에이전트 우선)
-/// 2) 작업 폴더가 프로젝트 하위/상위 폴더인 에이전트
-/// 3) 준비된 첫 에이전트 → 그 외 첫 에이전트.
+/// 에이전트의 작업 폴더(`cwd`)가 현재 프로젝트 폴더(또는 그 하위 폴더)인지 확인한다.
+pub fn is_project_agent(agent: &AgentInfo, project_root: Option<&Path>) -> bool {
+    let (Some(root), Some(cwd)) = (project_root, agent.cwd.as_deref()) else {
+        return false;
+    };
+    let root_norm = normalize_dir_for_compare(root);
+    let cwd_norm = normalize_dir_for_compare(Path::new(cwd));
+    if root_norm == "/" {
+        cwd_norm == "/"
+    } else {
+        cwd_norm == root_norm || cwd_norm.starts_with(&format!("{root_norm}/"))
+    }
+}
+
+/// 화면과 안내 문구에 표시할 에이전트 이름과 폴더 (`예: claude · game-server`).
+pub fn agent_display_label(agent: &AgentInfo) -> String {
+    let kind = agent.agent.as_deref().unwrap_or("agent");
+    match agent
+        .cwd
+        .as_deref()
+        .map(last_folder)
+        .filter(|s| !s.is_empty())
+    {
+        Some(folder) => format!("{kind} · {folder}"),
+        None => format!("{kind} ({})", agent.pane_id),
+    }
+}
+
+/// 프로젝트 폴더 에이전트를 앞으로 올리고, 나머지는 뒤로 정렬한다 (원래 상대 순서 유지).
+pub fn ordered_agents<'a>(
+    agents: &'a [AgentInfo],
+    project_root: Option<&Path>,
+) -> Vec<&'a AgentInfo> {
+    let mut in_project = Vec::new();
+    let mut others = Vec::new();
+    for agent in agents {
+        if is_project_agent(agent, project_root) {
+            in_project.push(agent);
+        } else {
+            others.push(agent);
+        }
+    }
+    in_project.extend(others);
+    in_project
+}
+
+/// 기본 대상 에이전트 선택 (docs/review-stage3-ui-claude.md 1장):
+/// 작업 폴더(`cwd`)가 프로젝트 폴더(또는 그 안)인 에이전트가 **정확히 1개**일 때만 기본 선택한다.
+/// 0개이거나 2개 이상이면 다른 프로젝트로 오발송되거나 모호하므로 `None`을 돌려준다.
 pub fn pick_default_agent(agents: &[AgentInfo], project_root: Option<&Path>) -> Option<String> {
-    if agents.is_empty() {
+    let mut matching = agents.iter().filter(|a| is_project_agent(a, project_root));
+    let first = matching.next()?;
+    if matching.next().is_some() {
         return None;
     }
-    if let Some(root) = project_root {
-        let root_norm = normalize_dir_for_compare(root);
-        let exact = agents
-            .iter()
-            .filter(|a| {
-                a.cwd
-                    .as_deref()
-                    .is_some_and(|c| normalize_dir_for_compare(Path::new(c)) == root_norm)
-            })
-            .max_by_key(|a| a.agent_status.is_ready());
-        if let Some(a) = exact {
-            return Some(a.pane_id.clone());
+    Some(first.pane_id.clone())
+}
+
+/// 에이전트 목록이 갱신됐을 때 선택 상태를 안전하게 조정한다.
+/// - 이미 고른 에이전트가 아직 살아 있으면 그대로 유지한다.
+/// - 이미 고른 에이전트가 사라지면 선택을 비우고(`None`), 다른 에이전트로 자동 전환하지 않는다.
+/// - 아직 고른 에이전트가 없고 자동 선택이 막히지 않았을 때만 프로젝트 폴더 에이전트 1개 기본 선택을 적용한다.
+pub fn reconcile_selected_agent(
+    current: Option<&str>,
+    auto_pick_blocked: bool,
+    agents: &[AgentInfo],
+    project_root: Option<&Path>,
+) -> (Option<String>, bool) {
+    if let Some(id) = current {
+        if agents.iter().any(|a| a.pane_id == id) {
+            return (Some(id.to_string()), auto_pick_blocked);
         }
-        let nested = agents
-            .iter()
-            .filter(|a| {
-                a.cwd.as_deref().is_some_and(|c| {
-                    let cwd_norm = normalize_dir_for_compare(Path::new(c));
-                    cwd_norm.starts_with(&format!("{root_norm}/"))
-                })
-            })
-            .max_by_key(|a| a.agent_status.is_ready());
-        if let Some(a) = nested {
-            return Some(a.pane_id.clone());
-        }
+        return (None, true);
     }
-    agents
-        .iter()
-        .find(|a| a.agent_status.is_ready())
-        .or_else(|| agents.first())
-        .map(|a| a.pane_id.clone())
+    if auto_pick_blocked {
+        return (None, true);
+    }
+    (pick_default_agent(agents, project_root), false)
 }
 
 fn normalize_dir_for_compare(path: &Path) -> String {
@@ -1051,7 +1231,10 @@ mod tests {
 
     use herdr_client::{AgentInfo, AgentStatus};
 
-    use super::{format_line_range, pick_default_agent};
+    use super::{
+        agent_display_label, format_line_range, is_project_agent, ordered_agents,
+        pick_default_agent, reconcile_selected_agent,
+    };
 
     fn fake_agent(pane_id: &str, status: AgentStatus, cwd: Option<&str>) -> AgentInfo {
         AgentInfo {
@@ -1067,21 +1250,133 @@ mod tests {
     }
 
     #[test]
-    fn picks_agent_matching_project_cwd_first() {
-        let agents = vec![
-            fake_agent("w1:p1", AgentStatus::Idle, Some("/work/other")),
-            fake_agent("w1:p2", AgentStatus::Working, Some("/work/game-server")),
-            fake_agent("w1:p3", AgentStatus::Idle, Some("/work/game-server/")),
+    fn picks_default_only_when_exactly_one_project_agent_exists() {
+        let root = Some(Path::new("/work/game-server"));
+
+        // 다른 프로젝트 에이전트만 있으면 절대 자동 선택하지 않는다.
+        let only_other = vec![fake_agent(
+            "w1:p1",
+            AgentStatus::Idle,
+            Some("/work/media-mcp"),
+        )];
+        assert_eq!(pick_default_agent(&only_other, root), None);
+
+        // 프로젝트 폴더 에이전트가 정확히 1개면 기본 선택한다.
+        let exact_one = vec![
+            fake_agent("w1:p1", AgentStatus::Idle, Some("/work/media-mcp")),
+            fake_agent("w1:p2", AgentStatus::Working, Some("/work/game-server/")),
         ];
         assert_eq!(
-            pick_default_agent(&agents, Some(Path::new("/work/game-server"))).as_deref(),
-            Some("w1:p3")
+            pick_default_agent(&exact_one, root).as_deref(),
+            Some("w1:p2")
         );
-        // 일치하는 에이전트가 없으면 준비된(Idle/Done) 첫 에이전트
+
+        // 프로젝트 하위 폴더 에이전트도 정확히 1개면 기본 선택한다.
+        let nested_one = vec![
+            fake_agent("w1:p1", AgentStatus::Idle, Some("/work/media-mcp")),
+            fake_agent("w1:p2", AgentStatus::Idle, Some("/work/game-server/Server")),
+        ];
         assert_eq!(
-            pick_default_agent(&agents, Some(Path::new("/work/unknown"))).as_deref(),
-            Some("w1:p1")
+            pick_default_agent(&nested_one, root).as_deref(),
+            Some("w1:p2")
         );
+
+        // 프로젝트 폴더 에이전트가 2개 이상이면 모호하므로 기본 선택하지 않는다.
+        let two_in_project = vec![
+            fake_agent("w1:p1", AgentStatus::Idle, Some("/work/media-mcp")),
+            fake_agent("w1:p2", AgentStatus::Working, Some("/work/game-server")),
+            fake_agent("w1:p3", AgentStatus::Idle, Some("/work/game-server/Server")),
+        ];
+        assert_eq!(pick_default_agent(&two_in_project, root), None);
+    }
+
+    #[test]
+    fn project_agent_matching_rejects_sibling_prefix_and_handles_private_prefix() {
+        let root = Some(Path::new("/tmp/game-server"));
+        assert!(is_project_agent(
+            &fake_agent("p1", AgentStatus::Idle, Some("/private/tmp/game-server")),
+            root
+        ));
+        assert!(is_project_agent(
+            &fake_agent("p2", AgentStatus::Idle, Some("/tmp/game-server/Server")),
+            root
+        ));
+        // 이름 앞부분만 같은 형제 폴더는 일치하면 안 된다.
+        assert!(!is_project_agent(
+            &fake_agent("p3", AgentStatus::Idle, Some("/tmp/game-server-2")),
+            root
+        ));
+        assert!(!is_project_agent(
+            &fake_agent("p4", AgentStatus::Idle, None),
+            root
+        ));
+    }
+
+    #[test]
+    fn reconcile_clears_selection_when_chosen_agent_disappears() {
+        let root = Some(Path::new("/work/game-server"));
+        let other = fake_agent("w1:p1", AgentStatus::Idle, Some("/work/media-mcp"));
+        let proj_a = fake_agent("w1:p2", AgentStatus::Idle, Some("/work/game-server"));
+        let proj_b = fake_agent("w1:p3", AgentStatus::Idle, Some("/work/game-server/Server"));
+
+        // 1) 처음에 다른 폴더 에이전트만 있으면 아무것도 선택하지 않는다.
+        let (sel, blocked) =
+            reconcile_selected_agent(None, false, std::slice::from_ref(&other), root);
+        assert_eq!(sel, None);
+        assert!(!blocked);
+
+        // 2) 프로젝트 에이전트가 1개 생기면 그때 기본 선택된다.
+        let (sel, blocked) = reconcile_selected_agent(
+            sel.as_deref(),
+            blocked,
+            &[other.clone(), proj_a.clone()],
+            root,
+        );
+        assert_eq!(sel.as_deref(), Some("w1:p2"));
+        assert!(!blocked);
+
+        // 3) 고른 에이전트가 사라지면 선택을 비우고 media-mcp로 돌아가지 않는다.
+        let (sel, blocked) =
+            reconcile_selected_agent(sel.as_deref(), blocked, std::slice::from_ref(&other), root);
+        assert_eq!(sel, None);
+        assert!(blocked);
+
+        // 4) 고른 프로젝트 에이전트가 사라졌을 때 다른 프로젝트 에이전트가 남아 있어도 자동 전환하지 않는다.
+        let (sel2, blocked2) =
+            reconcile_selected_agent(Some("w1:p2"), false, &[other.clone(), proj_b.clone()], root);
+        assert_eq!(sel2, None);
+        assert!(blocked2);
+
+        // 5) 이미 고른 에이전트가 그대로 있으면 유지한다.
+        let (sel3, blocked3) =
+            reconcile_selected_agent(Some("w1:p1"), false, &[other, proj_a], root);
+        assert_eq!(sel3.as_deref(), Some("w1:p1"));
+        assert!(!blocked3);
+    }
+
+    #[test]
+    fn orders_project_agents_before_other_folders() {
+        let root = Some(Path::new("/work/game-server"));
+        let agents = vec![
+            fake_agent("w1:p1", AgentStatus::Idle, Some("/work/media-mcp")),
+            fake_agent("w1:p2", AgentStatus::Working, Some("/work/game-server")),
+            fake_agent("w1:p3", AgentStatus::Idle, Some("/work/other")),
+            fake_agent("w1:p4", AgentStatus::Idle, Some("/work/game-server/Server")),
+        ];
+        let ids: Vec<&str> = ordered_agents(&agents, root)
+            .into_iter()
+            .map(|a| a.pane_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["w1:p2", "w1:p4", "w1:p1", "w1:p3"]);
+    }
+
+    #[test]
+    fn formats_agent_display_label_with_folder_or_pane_fallback() {
+        let with_cwd = fake_agent("w15:p3", AgentStatus::Idle, Some("/work/game-server"));
+        assert_eq!(agent_display_label(&with_cwd), "claude · game-server");
+
+        let without_cwd = fake_agent("w15:p3", AgentStatus::Idle, None);
+        assert_eq!(agent_display_label(&without_cwd), "claude (w15:p3)");
     }
 
     #[test]

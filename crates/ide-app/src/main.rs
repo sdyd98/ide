@@ -121,6 +121,7 @@ enum RightTool {
 /// 에이전트가 작업 중일 때 IDE 안에 잠시 담아 두는 전송 대기 항목.
 struct QueuedSend {
     pane_id: String,
+    agent_label: String,
     prepared: PreparedSend,
 }
 
@@ -696,30 +697,48 @@ impl Workbench {
                 match prepared_res {
                     Ok((prepared, notes)) => {
                         wb.sync_notes_to_views(notes, cx);
-                        let is_ready = wb
+                        let target_agent = wb
                             .agents
                             .read(cx)
                             .agents()
                             .iter()
                             .find(|a| a.pane_id == pane_id)
-                            .is_some_and(|a| a.agent_status.is_ready());
-                        if is_ready {
-                            wb.dispatch_prompt(pane_id, prepared, cx);
-                        } else {
-                            let count = prepared.note_ids.len();
-                            wb.send_queue.push(QueuedSend { pane_id, prepared });
-                            wb.sync_queue_to_notes_panel(cx);
-                            wb.notes_panel.update(cx, |p, cx| {
-                                p.set_notice(
-                                    Some((
-                                        false,
-                                        format!(
-                                            "에이전트가 작업 중이라 지시 {count}건을 대기열에 넣었어요"
-                                        ),
-                                    )),
+                            .cloned();
+                        match target_agent {
+                            Some(agent) if agent.agent_status.is_ready() => {
+                                let label = notes_panel::agent_display_label(&agent);
+                                wb.dispatch_prompt(pane_id, label, prepared, cx);
+                            }
+                            Some(agent) => {
+                                let label = notes_panel::agent_display_label(&agent);
+                                let count = prepared.note_ids.len();
+                                wb.send_queue.push(QueuedSend {
+                                    pane_id,
+                                    agent_label: label.clone(),
+                                    prepared,
+                                });
+                                wb.sync_queue_to_notes_panel(cx);
+                                wb.notes_panel.update(cx, |p, cx| {
+                                    p.set_notice(
+                                        Some((
+                                            false,
+                                            format!(
+                                                "{label} 에이전트가 작업 중이라 지시 {count}건을 대기열에 넣었어요"
+                                            ),
+                                        )),
+                                        cx,
+                                    );
+                                });
+                            }
+                            None => {
+                                wb.revert_notes_to_draft(
+                                    prepared.note_ids,
+                                    "선택한 에이전트가 종료되어 보내지 못했어요 (상태를 '작성 중'으로 되돌렸어요)"
+                                        .into(),
+                                    true,
                                     cx,
                                 );
-                            });
+                            }
                         }
                     }
                     Err(e) => {
@@ -762,12 +781,18 @@ impl Workbench {
         self.send_queue = remaining;
         self.sync_queue_to_notes_panel(cx);
         for item in to_send {
-            self.dispatch_prompt(item.pane_id, item.prepared, cx);
+            self.dispatch_prompt(item.pane_id, item.agent_label, item.prepared, cx);
         }
     }
 
     /// 준비된 한 줄 지시를 herdr `agent.prompt`로 전송한다. 실패하면 지시들을 "작성 중"으로 되돌린다.
-    fn dispatch_prompt(&mut self, pane_id: String, prepared: PreparedSend, cx: &mut Context<Self>) {
+    fn dispatch_prompt(
+        &mut self,
+        pane_id: String,
+        agent_label: String,
+        prepared: PreparedSend,
+        cx: &mut Context<Self>,
+    ) {
         let project_gen = self.project_generation;
         let count = prepared.note_ids.len();
         let prompt = prepared.prompt.clone();
@@ -792,19 +817,19 @@ impl Workbench {
                 match outcome {
                     Ok(()) => {
                         eprintln!(
-                            "[ide] 지시 {count}건 전송 완료 → {pane_id} ({}ms, {})",
+                            "[ide] 지시 {count}건 전송 완료 → {agent_label} ({pane_id}, {}ms, {})",
                             started.elapsed().as_millis(),
                             review_file.display()
                         );
                         wb.notes_panel.update(cx, |p, cx| {
                             p.set_notice(
-                                Some((false, format!("지시 {count}건을 {pane_id}에 보냈어요"))),
+                                Some((false, format!("지시 {count}건을 {agent_label}에 보냈어요"))),
                                 cx,
                             );
                         });
                     }
                     Err(e) => {
-                        eprintln!("[ide] 지시 전송 실패({pane_id}): {e}");
+                        eprintln!("[ide] 지시 전송 실패({agent_label} / {pane_id}): {e}");
                         wb.revert_notes_to_draft(
                             note_ids,
                             format!("전송 실패: {e} (상태를 '작성 중'으로 되돌렸어요)"),
