@@ -21,7 +21,7 @@
 | 작업 방식 | 코딩은 LLM, 사용자는 가볍게 검토하고 지시 |
 | LLM 실행 | herdr에서 실행(macOS, Windows 모두), IDE는 herdr API로 연결 |
 | 쓰는 곳 | macOS, Windows 둘 다 |
-| 빌드 | Windows: 그 자리에서 Visual Studio / macOS: Linux 서버에 SSH로 원격 CMake |
+| 빌드 | Windows: 그 자리에서 Visual Studio / macOS: 코드와 LLM은 맥 안, 빌드만 Linux 서버에 SSH로 원격 CMake |
 
 ---
 
@@ -107,18 +107,20 @@
 | 단축키: Rider 키맵 | 아래 표. 기능이 생기는 단계에서 함께 붙인다 |
 | 검색·이동: Search Everywhere, Recent Files, File Structure | 같음. 파일은 1단계, 심볼은 4단계 |
 
-단축키: **Rider의 Visual Studio 키맵을 따른다** (사용자 결정). 아래는 JetBrains 문서로 확인한 Windows 값이다.
-macOS 값과 빠진 항목은 1단계 시작 전에 사용자의 Rider(설정 > Keymap)에서 직접 확인해 이 표를 확정한다.
-출처: [Rider Visual Studio Keymap PDF](https://resources.jetbrains.com/storage/products/rider/docs/Rider_VS_win_shortcuts.pdf), [Keymaps comparison (Windows)](https://www.jetbrains.com/help/rider/Keymaps_Comparison_Windows.html), [Keymaps comparison (macOS)](https://www.jetbrains.com/help/rider/Keymaps_Comparison_Mac.html)
+단축키: **Rider의 Visual Studio 키맵을 따른다. macOS도 Windows와 똑같이 하고 Ctrl → ⌘, Alt → ⌥로만 바꾼다** (사용자 결정).
+아래 Windows 값은 JetBrains 문서로 확인한 것이다. 빠진 항목은 해당 단계에서 같은 문서로 채운다.
+출처: [Rider Visual Studio Keymap PDF](https://resources.jetbrains.com/storage/products/rider/docs/Rider_VS_win_shortcuts.pdf), [Keymaps comparison (Windows)](https://www.jetbrains.com/help/rider/Keymaps_Comparison_Windows.html)
 
 | 동작 | Windows (VS 키맵) | macOS | 단계 |
 | :-- | :-- | :-- | :-- |
 | 어디서나 검색 | Shift 두 번 | ⇧ 두 번 | 1 |
-| 파일로 이동 | Ctrl+Shift+T | 확인 필요 | 1 |
-| 최근 파일 | Ctrl+, (문서끼리 다름, 확인 필요) | 확인 필요 | 1 |
-| 프로젝트(탐색기) 창 | Ctrl+Alt+L | 확인 필요 | 1 |
-| 탐색기에서 현재 파일 찾기 | Alt+Shift+L | 확인 필요 | 1 |
-| 파일 구조, 정의로 이동, 참조 찾기 | 확인 필요 | 확인 필요 | 4 |
+| 파일로 이동 | Ctrl+Shift+T | ⇧⌘T | 1 |
+| 최근 파일 | Ctrl+, (문서끼리 다름, 1단계에서 확정) | ⌘, | 1 |
+| 탐색기 창 | Ctrl+Alt+L | ⌥⌘L | 1 |
+| 탐색기에서 현재 파일 찾기 | Alt+Shift+L | ⌥⇧L | 1 |
+| 파일 구조, 정의로 이동, 참조 찾기 | 4단계에서 문서로 확인 | Ctrl→⌘, Alt→⌥ | 4 |
+
+주의: macOS에서 ⌘,는 보통 "설정 열기"다. 이 IDE에서는 사용자 결정대로 최근 파일에 쓰고, 설정은 다른 키로 둔다.
 
 ---
 
@@ -185,7 +187,7 @@ macOS 값과 빠진 항목은 1단계 시작 전에 사용자의 Rider(설정 > 
 
 - 공유 파일: `docs/plan.md`(이 문서), `docs/decisions.md`(결정 기록), `docs/handoff.md`(한 일 / 다음 할 일 / 질문), `AGENTS.md`(공용 코딩 규칙, 각 에이전트 설정 파일에서 참조).
 - 0~0.5단계: 한쪽이 만들고 다른 쪽이 검토한다.
-- 1단계부터(제안, 사용자 확정 필요): Antigravity = `app`(화면), Claude = `core` + `herdr-client`. 서로 상대 영역을 검토한다. 시작 전에 `core`의 공개 타입과 `fixtures/`를 먼저 합의한다.
+- **1단계부터 (사용자 확정): Antigravity = `ide-app`(화면), Claude = `ide-core` + `herdr-client`(엔진).** 동시에 진행하고 서로 상대 영역을 검토한다. 시작 전에 `ide-core`의 공개 타입과 `fixtures/`를 먼저 합의한다.
 - 각자 브랜치에서 일하고, 같은 크레이트를 동시에 고치지 않는다. 테스트를 통과해야 넘긴다.
 - 에이전트끼리의 직접 메시지는 사용자가 원할 때만 보낸다. 평소에는 `docs/handoff.md`로 주고받는다.
 - 에이전트별 git worktree는 기본으로 쓰지 않는다. LLM 여러 개를 동시에 돌릴 때만 쓴다(Windows C++ 빌드 비용 때문).
@@ -197,7 +199,5 @@ macOS 값과 빠진 항목은 1단계 시작 전에 사용자의 Rider(설정 > 
 | 질문 | 필요한 시점 |
 | :-- | :-- |
 | 게임 서버 코드가 macOS·Windows 각각 어디에 있는지, 규모(파일 수, 가장 큰 파일) | 0.5단계 |
-| macOS에서 코드와 LLM이 맥 안에 있는지, 아니면 Linux 서버에서 LLM을 돌리는지(`herdr --remote`). 후자면 1단계부터 파일 읽기 구조가 달라진다 | 0.5단계 |
 | 프로젝트 이름 | 0단계 (가칭으로 시작 가능) |
-| 역할 분담 확정 | 1단계 |
-| macOS → Linux 서버 동기화 방식 (기본값 rsync, 위 질문 답에 따라) | 5단계 |
+| macOS → Linux 서버 동기화 방식 (기본값 rsync) | 5단계 |

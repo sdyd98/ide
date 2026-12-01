@@ -305,14 +305,14 @@ impl Workbench {
     }
 
     fn editor_area(&self) -> impl IntoElement {
-        // Rider의 Visual Studio 키맵 기준 (docs/plan.md 3-8). macOS 값은 아직 확인 전이라 비워 둔다.
+        // Rider의 Visual Studio 키맵 기준, macOS는 Ctrl → ⌘, Alt → ⌥ (docs/plan.md 3-8).
         // 1단계에서 keymap.rs 한 곳으로 옮겨 안내 문구와 실제 단축키를 같이 만든다.
         let mac = cfg!(target_os = "macos");
         let hints = [
             ("어디서나 검색", if mac { "⇧ 두 번" } else { "Shift 두 번" }),
-            ("파일로 이동", if mac { "확인 중" } else { "Ctrl+Shift+T" }),
-            ("최근 파일", if mac { "확인 중" } else { "Ctrl+," }),
-            ("탐색기 창", if mac { "확인 중" } else { "Ctrl+Alt+L" }),
+            ("파일로 이동", if mac { "⇧⌘T" } else { "Ctrl+Shift+T" }),
+            ("최근 파일", if mac { "⌘," } else { "Ctrl+," }),
+            ("탐색기 창", if mac { "⌥⌘L" } else { "Ctrl+Alt+L" }),
         ];
         div()
             .flex_1()
