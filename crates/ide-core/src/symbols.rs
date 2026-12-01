@@ -26,6 +26,8 @@ pub enum SymbolKind {
     Variable,
     TypeAlias,
     Macro,
+    /// 지역 변수·매개변수. 색인에는 없고 `lookup`이 그 파일에서 찾아 준다.
+    Local,
 }
 
 impl SymbolKind {
@@ -43,6 +45,7 @@ impl SymbolKind {
             SymbolKind::Variable => "변수",
             SymbolKind::TypeAlias => "타입 별칭",
             SymbolKind::Macro => "매크로",
+            SymbolKind::Local => "지역 변수",
         }
     }
 }
@@ -51,7 +54,7 @@ impl SymbolKind {
 pub struct Symbol {
     /// 예: "OnLogin".
     pub name: String,
-    /// 예: "PacketHandler", "game::Player" (네임스페이스::클래스).
+    /// 예: "PacketHandler", "game::Player" (네임스페이스::클래스). `Local`이면 속한 함수.
     pub scope: Option<String>,
     pub kind: SymbolKind,
     /// 프로젝트 기준 상대 경로.
@@ -60,7 +63,7 @@ pub struct Symbol {
     pub line: u32,
     /// 이름 시작 (0부터, UTF-8 바이트).
     pub col: u32,
-    /// 본문 끝 줄. 본문이 없으면 `line`과 같다.
+    /// 본문 끝 줄. 본문이 없으면 `line`과 같다. `Local`이면 속한 함수의 끝 줄.
     pub end_line: u32,
     /// 함수 본문·클래스 본문이 있음.
     pub is_definition: bool,
@@ -147,6 +150,8 @@ pub struct Lookup {
     pub targets: Vec<Symbol>,
     /// 커서가 정의나 선언 그 자체 위에 있음.
     pub on_declaration: bool,
+    /// 커서가 선언·정의 위일 때 그 심볼. `targets`가 비었을 때 참조 찾기 대상.
+    pub here: Option<Symbol>,
     /// 같은 이름이 여러 클래스에 있어 좁히지 못함.
     pub ambiguous: bool,
 }

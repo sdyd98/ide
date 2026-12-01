@@ -52,17 +52,18 @@
 pub enum SymbolKind {
     Namespace, Class, Struct, Union, Enum, EnumMember,
     Function, Method, Field, Variable, TypeAlias, Macro,
+    Local,   // 지역 변수·매개변수 (색인에는 없고 lookup이 그 파일에서 찾아 줌)
 }
 impl SymbolKind { pub fn label(self) -> &'static str }   // "클래스", "멤버 함수", "매크로" …
 
 pub struct Symbol {
     pub name: String,            // "OnLogin"
-    pub scope: Option<String>,   // "PacketHandler", "game::Player" (네임스페이스::클래스)
+    pub scope: Option<String>,   // "PacketHandler", "game::Player" (네임스페이스::클래스). Local이면 속한 함수
     pub kind: SymbolKind,
     pub path: PathBuf,           // 프로젝트 기준 상대 경로
     pub line: u32,               // 이름이 있는 줄 (1부터)
     pub col: u32,                // 이름 시작 (0부터, UTF-8 바이트)
-    pub end_line: u32,           // 본문 끝 줄 (본문이 없으면 line과 같음)
+    pub end_line: u32,           // 본문 끝 줄 (본문이 없으면 line과 같음). Local이면 속한 함수의 끝 줄
     pub is_definition: bool,     // 함수 본문·클래스 본문이 있음
     pub from_macro: bool,        // `.ide/macros.txt` 규칙으로 찾음
 }
@@ -99,7 +100,7 @@ impl SymbolIndex {
     pub fn search(&self, query: &str, filter: SymbolFilter, limit: usize) -> Vec<SymbolMatch>;
     /// 커서 아래 이름의 정의·선언 후보. 이름 위가 아니면 None.
     pub fn lookup(&self, path: &Path, file_text: &str, line: u32, col: u32) -> Option<Lookup>;
-    /// 참조 찾기. 파일을 읽으므로 느릴 수 있다.
+    /// 참조 찾기. 파일을 읽으므로 느릴 수 있다. Local은 그 함수 안에서만 찾는다.
     pub fn usages_of(&self, target: &Symbol) -> Usages;
     /// 바뀐 줄 범위(1부터, 포함)에 걸친 함수·클래스 (비교 탭의 "바뀐 함수"). 안쪽 것만 (클래스 안 함수가 바뀌면 함수만).
     pub fn symbols_in_lines(&self, path: &Path, file_text: &str, ranges: &[(u32, u32)]) -> Vec<Symbol>;
@@ -116,6 +117,8 @@ pub struct Lookup {
     pub targets: Vec<Symbol>,
     /// 커서가 정의나 선언 그 자체 위에 있음 (반대쪽이 없으면 화면은 참조 찾기로).
     pub on_declaration: bool,
+    /// 커서가 선언·정의 위일 때 그 심볼. `targets`가 비었을 때 참조 찾기 대상으로 쓴다.
+    pub here: Option<Symbol>,
     /// 같은 이름이 여러 클래스에 있어 좁히지 못함 (참조 찾기 전에 고르게 한다).
     pub ambiguous: bool,
 }
