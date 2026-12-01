@@ -87,10 +87,31 @@ fn walker(dir: &Path, max_depth: Option<usize>) -> ignore::WalkBuilder {
     builder
 }
 
+/// Windows의 `canonicalize`가 붙이는 `\\?\` 접두어를 벗긴다.
+/// `\\?\C:\a` → `C:\a`, `\\?\UNC\서버\공유` → `\\서버\공유`. git 같은 바깥 프로그램은 `\\?\` 경로를
+/// 저장소로 알아보지 못한다. 긴 경로는 Rust 표준 라이브러리가 파일을 열 때 알아서 처리한다.
+/// 다른 꼴(macOS 경로, 드라이브 문자가 없는 `\\?\` 경로)은 그대로 둔다.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 impl Project {
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Project> {
         let root = root.into();
-        let root = std::fs::canonicalize(&root)?;
+        // macOS 경로는 `\\?\`로 시작할 수 없으니 OS 구분 없이 부른다.
+        let root = strip_verbatim_prefix(std::fs::canonicalize(&root)?);
         if !root.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
@@ -275,6 +296,34 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/")
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix() {
+        let strip = |s: &str| strip_verbatim_prefix(PathBuf::from(s));
+        assert_eq!(
+            strip(r"\\?\C:\Users\a\proj"),
+            PathBuf::from(r"C:\Users\a\proj")
+        );
+        assert_eq!(strip(r"\\?\d:\"), PathBuf::from(r"d:\"));
+        assert_eq!(
+            strip(r"\\?\UNC\server\share\proj"),
+            PathBuf::from(r"\\server\share\proj")
+        );
+        // 드라이브 문자가 없는 장치 경로, 이미 보통 꼴인 경로, macOS 경로는 그대로.
+        assert_eq!(
+            strip(r"\\?\Volume{1234}\proj"),
+            PathBuf::from(r"\\?\Volume{1234}\proj")
+        );
+        assert_eq!(strip(r"C:\proj"), PathBuf::from(r"C:\proj"));
+        assert_eq!(strip("/Users/a/proj"), PathBuf::from("/Users/a/proj"));
+    }
+
+    #[test]
+    fn opened_root_has_no_verbatim_prefix() {
+        let (_dir, project) = sample();
+        assert!(!project.root().to_string_lossy().starts_with(r"\\?\"));
+        assert!(project.root().is_absolute());
     }
 
     #[test]

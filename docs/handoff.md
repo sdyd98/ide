@@ -4,6 +4,31 @@
 
 ---
 
+## 2026-12-01 · Claude · Windows 실기 검사와 경로 수정 (winbox, `fix-windows-verbatim-path` 브랜치)
+
+### 한 일
+- winbox(Windows 11, 빌드 26300)에 `main`(`1c85218`)을 받아 `AGENTS.md`의 넘기기 전 확인을 그대로 돌림.
+- winbox 기본 Rust가 1.95라 `rust-version = "1.100"`에 막힘 → 기본은 그대로 두고 1.100.1을 따로 깔아 `cargo +1.100.1`로 실행.
+- 처음 돌렸을 때 테스트 15개 실패, 원인 하나 (아래). `crates/ide-core/src/project.rs`만 고침.
+
+### 실패 15개와 원인
+- `review::tests` 8개, `buildfiles::tests` 6개, ide-app `stage2_end_to_end_review_diff_and_buildfiles_on_temp_sample` 1개. 모두 `ReviewRepo::open`에서 `Git("fatal: not in a git directory")`.
+- `Project::open`의 `std::fs::canonicalize`가 Windows에서 `\\?\C:\...` 꼴 경로를 돌려준다. `git init --bare \\?\...`는 되지만 그 뒤 `git --git-dir \\?\...`는 저장소로 알아보지 못한다 (winbox git 2.45.1로 직접 재현).
+- 테스트만이 아니라 실제 앱에서도 Windows에서는 2단계 검토(바뀐 파일·비교·빌드 파일 확인)가 전부 안 되던 문제.
+- 수정: `strip_verbatim_prefix` 추가. `\\?\C:\` → `C:\`, `\\?\UNC\서버\공유` → `\\서버\공유`, 그 밖의 꼴은 그대로. 새 의존성 없음. 새 테스트 2개 (`strips_windows_verbatim_prefix`, `opened_root_has_no_verbatim_prefix`).
+
+### 확인한 것 (고친 뒤)
+- macOS: fmt, clippy(경고 0), `cargo test --workspace` 전부 통과, herdr-client Windows 대상 clippy 통과.
+- winbox: fmt, clippy(경고 0), `cargo test --workspace` 전부 통과. herdr-client 9(실제 herdr 0.9.5 연결 `tests/live.rs` 포함), ide-app 39, ide-core 48.
+
+### 확인 못 한 것
+- Windows에서 실제 창 띄우기(`cargo run -p ide-app`). SSH로는 화면이 없어 winbox 앞에서 직접 해야 한다.
+
+### 다음 할 일
+- winbox 앞에서 실제 창 확인 (winbox의 `%USERPROFILE%\ai-project\ide`에 복사본 있음, 원격 저장소가 없어 git bundle로 옮김).
+
+---
+
 ## 2026-12-01 · Claude · 3단계 실제 창 확인, main에 합침
 
 - 고친 뒤 다시 확인: 프로젝트 폴더 에이전트가 없으면 아무것도 미리 고르지 않고 보내기 잠김, 다른 폴더 에이전트를 고르면 주황 경고. Cmd+Enter로 지시 저장. 모두 정상.
