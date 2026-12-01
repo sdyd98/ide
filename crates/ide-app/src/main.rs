@@ -357,8 +357,8 @@ impl Workbench {
                         true
                     }
                     Err(e) => {
-                        eprintln!("[ide] 파일 감시 시작 실패: {e:?}");
-                        wb.status_notice = Some("파일 자동 감시를 켜지 못했어요".into());
+                        eprintln!("[ide] {e}");
+                        wb.status_notice = Some(e.to_string());
                         cx.notify();
                         false
                     }
@@ -391,24 +391,45 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut tree_changed = false;
-        for event in &events {
-            match event {
+        let mut tree_events = Vec::new();
+        let mut needs_rescan = false;
+
+        for event in events {
+            match &event {
                 FileEvent::Changed(p) => {
                     let abs = project_tree::resolve_path(root, p);
                     self.editor.update(cx, |ed, cx| {
                         ed.handle_external_change(&abs, window, cx);
                     });
                 }
-                FileEvent::Created(_) | FileEvent::Removed(_) => {
-                    tree_changed = true;
+                FileEvent::Created(p) => {
+                    let abs = project_tree::resolve_path(root, p);
+                    // 임시 파일로 쓰고 바꿔치기하는 저장은 열린 파일에 Changed 대신 Created로 온다.
+                    self.editor.update(cx, |ed, cx| {
+                        ed.handle_external_change(&abs, window, cx);
+                    });
+                    // 이미 색인에 있는 파일의 덮어쓰기 저장이면 전체 재색인을 건너뛴다.
+                    let already_indexed = self.file_index.as_ref().is_some_and(|idx| {
+                        abs.strip_prefix(root)
+                            .is_ok_and(|rel| idx.paths().binary_search(&rel.to_path_buf()).is_ok())
+                    });
+                    if !already_indexed {
+                        needs_rescan = true;
+                        tree_events.push(event);
+                    }
+                }
+                FileEvent::Removed(_) => {
+                    needs_rescan = true;
+                    tree_events.push(event);
                 }
             }
         }
-        if tree_changed {
+        if !tree_events.is_empty() {
             self.project_panel.update(cx, |panel, cx| {
-                panel.handle_file_events(&events, cx);
+                panel.handle_file_events(&tree_events, cx);
             });
+        }
+        if needs_rescan {
             self.schedule_file_rescan(cx);
         }
     }

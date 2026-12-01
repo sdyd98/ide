@@ -16,7 +16,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
-use ide_core::text::{self, EncodeError, SaveError, TextFormat};
+use ide_core::text::{self, TextFormat};
 
 use crate::keymap;
 use crate::theme::*;
@@ -394,8 +394,7 @@ impl EditorWorkspace {
                             tab.notice = None;
                         }
                         Err(err) => {
-                            tab.notice =
-                                Some(format_save_error(&err, tab.format.encoding().label()));
+                            tab.notice = Some(err.to_string());
                         }
                     }
                     workspace.emit_status_if_changed(cx);
@@ -458,6 +457,16 @@ impl EditorWorkspace {
                 }
                 match loaded {
                     Ok(decoded) => {
+                        let same_content = tab.editor.read(cx).value().as_str() == decoded.text;
+                        let same_format = tab.format.encoding() == decoded.format.encoding()
+                            && tab.format.line_ending() == decoded.format.line_ending()
+                            && tab.format.is_lossy() == decoded.format.is_lossy();
+                        if same_content && same_format {
+                            tab.externally_changed = false;
+                            cx.notify();
+                            return;
+                        }
+
                         let prev_pos = tab.editor.read(cx).cursor_position();
                         let prev_scroll = tab.editor.read(cx).scroll_offset();
                         let was_focused = tab.editor.focus_handle(cx).is_focused(window);
@@ -851,21 +860,12 @@ fn relative_display(path: &Path, project_root: Option<&Path>) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn format_save_error(err: &SaveError, encoding_label: &str) -> String {
-    match err {
-        SaveError::Encode(EncodeError::Unmappable { line, ch }) => {
-            format!("저장 실패: {line}번째 줄의 '{ch}' 문자를 {encoding_label}로 저장할 수 없어요.")
-        }
-        SaveError::Encode(EncodeError::LossySource) => {
-            "깨진 글자가 있는 파일은 원본 보호를 위해 저장할 수 없어요.".into()
-        }
-        SaveError::Io(e) => format!("저장 실패: {e}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    use ide_core::project::Project;
+    use ide_core::text::{self, Encoding, LineEnding};
 
     use super::{language_for_path, relative_display};
 
@@ -894,6 +894,44 @@ mod tests {
         assert_eq!(
             relative_display(Path::new("/other/a.cpp"), Some(root)),
             "/other/a.cpp"
+        );
+    }
+
+    #[test]
+    fn opens_sample_game_server_with_engine() {
+        let sample_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("samples")
+            .join("game-server");
+        let project = Project::open(&sample_root).expect("샘플 게임 서버 열기 실패");
+        assert_eq!(project.name(), "game-server");
+
+        let index = project.scan_files();
+        assert!(!index.is_empty());
+        let matches = index.search("olditem", 10);
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.path.ends_with(Path::new("OldItem.cpp")))
+        );
+
+        let cp949 = text::load(&project.root().join("src/legacy/OldItem.cpp")).unwrap();
+        assert_eq!(cp949.format.encoding(), Encoding::Cp949);
+        assert_eq!(cp949.format.line_ending(), LineEnding::Crlf);
+        assert!(!cp949.format.is_lossy());
+        assert!(cp949.text.contains("오래된 아이템 코드"));
+        assert_eq!(
+            language_for_path(&project.root().join("src/legacy/OldItem.cpp")),
+            "cpp"
+        );
+
+        let bom = text::load(&project.root().join("src/legacy/Config.h")).unwrap();
+        assert_eq!(bom.format.encoding(), Encoding::Utf8Bom);
+        assert_eq!(bom.format.line_ending(), LineEnding::Crlf);
+        assert_eq!(
+            language_for_path(&project.root().join("src/legacy/Config.h")),
+            "cpp"
         );
     }
 }

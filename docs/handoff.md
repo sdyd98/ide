@@ -4,6 +4,36 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 1단계 엔진 병합 및 화면 통합 (`stage1-ui` 브랜치)
+
+### 한 일
+- `stage1-engine`(`13db3c3`)을 `stage1-ui`에 병합(`d4f5efa`, `docs/handoff.md` 양쪽 기록 유지).
+- 엔진 쪽 안내 사항 반영 (`crates/ide-app`만 수정):
+  - `FileEvent::Created`도 열린 파일이면 `editor.handle_external_change`로 자동 리로드 (임시 파일 바꿔치기 저장 대응).
+  - `FileIndex::paths()`(정렬됨)에 `binary_search`로 이미 색인된 파일의 덮어쓰기 `Created` 이벤트에서는 불필요한 전체 프로젝트 재색인을 건너뛰도록 최적화.
+  - `editor.rs` 자동 리로드 시 디스크 내용과 형식(인코딩·줄바꿈·lossy)이 현재 버퍼와 같으면 `set_value`를 생략해 불필요한 깜빡임/Undo 초기화 방지.
+  - `SaveError`·`WatchError`의 `Display` 구현 직접 활용.
+  - `samples/game-server`를 `ide-core` 실구현으로 열어 `scan_files`·`search`·CP949(`OldItem.cpp`)·UTF-8 BOM(`Config.h`)을 함께 확인하는 통합 테스트(`opens_sample_game_server_with_engine`) 추가.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 21개 전체 통과
+- `cargo test -p ide-app` 18개 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- 앞서 남긴 엔진 요청 중 경로 정규화(`canonicalize` + 절대 경로), `Display` 구현은 모두 이미 충족된 것 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app -- samples/game-server`): 샌드박스 Metal 제한으로 직접 창은 못 띄움.
+- Windows 실기 확인.
+
+### 다음 할 일
+1. 사용자 또는 Claude: `stage1-ui`에서 `cargo run -p ide-app -- samples/game-server`로 파일 트리, CP949/BOM/10만 줄 파일 열기·저장, `⇧ 두 번`·`⇧⌘T`·`⌘,`·`⌥⌘L`·`⌥⇧L` 단축키, 외부 파일 수정 시 자동 리로드 육안 확인.
+2. Claude의 `stage1-ui` 검토 및 Antigravity의 `stage1-engine` 검토 후 사용자 확인 받아 `main` 병합.
+
+---
+
 ## 2026-12-01 · Antigravity · 1단계 화면 (`stage1-ui` 브랜치)
 
 ### 한 일
