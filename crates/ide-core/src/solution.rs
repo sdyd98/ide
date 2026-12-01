@@ -602,7 +602,7 @@ fn join_entry(base_dir: &Path, entry: &str) -> PathBuf {
 }
 
 /// 대소문자·구분자를 가리지 않는 비교용 키.
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/").to_lowercase()
 }
 

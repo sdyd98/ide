@@ -283,6 +283,90 @@ pub struct Lookup {
     pub ambiguous: bool,
 }
 
+/// 참조 찾기 범위.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UsageScope {
+    /// 내 코드만 (기본). 라이브러리 파일은 빼고 찾는다 ([`SymbolIndex::is_library`]).
+    #[default]
+    Project,
+    /// 라이브러리까지 전부.
+    All,
+}
+
+/// 내 코드로 보는 범위 (솔루션 기준).
+#[derive(Debug, Clone, Default)]
+struct ProjectScope {
+    /// 솔루션 프로젝트에 적힌 파일 (`solution::path_key`).
+    files: HashSet<String>,
+    /// 프로젝트 파일이 있는 폴더 (그 아래 파일은 프로젝트에 안 적혀 있어도 내 코드). 루트는 빼고.
+    dirs: Vec<PathBuf>,
+    /// 루트에 바로 있는 프로젝트가 있음. 그러면 적히지 않은 파일은 폴더 이름으로 가른다.
+    root_project: bool,
+}
+
+/// 솔루션이 없을 때 라이브러리로 보는 폴더 이름 (대소문자 무시, 경로 어느 마디든).
+const LIBRARY_DIRS: &[&str] = &[
+    "thirdparty",
+    "third_party",
+    "third-party",
+    "3rdparty",
+    "external",
+    "externals",
+    "extern",
+    "vendor",
+    "vendors",
+    "deps",
+    "packages",
+    "node_modules",
+];
+
+impl ProjectScope {
+    fn from_solution(solution: &crate::solution::Solution) -> ProjectScope {
+        let mut scope = ProjectScope::default();
+        for project in &solution.projects {
+            match project.path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => scope.dirs.push(dir.to_path_buf()),
+                _ => scope.root_project = true,
+            }
+            for item in &project.items {
+                scope.files.insert(crate::solution::path_key(&item.path));
+            }
+        }
+        scope
+    }
+}
+
+/// 라이브러리 파일인지.
+///
+/// - 솔루션이 있으면: 프로젝트에 적힌 파일이나 (루트가 아닌) 프로젝트 폴더 안이면 내 코드.
+///   그 밖은 라이브러리. 다만 루트에 바로 있는 프로젝트가 있으면 그 밖도 폴더 이름으로 가른다.
+/// - 솔루션이 없으면: 경로에 라이브러리 폴더 이름(`LIBRARY_DIRS`)이 있으면 라이브러리.
+fn is_library_path(scope: Option<&ProjectScope>, path: &Path) -> bool {
+    let in_library_dir = || {
+        path.components().any(|c| match c {
+            std::path::Component::Normal(name) => {
+                let name = name.to_string_lossy().to_ascii_lowercase();
+                LIBRARY_DIRS.contains(&name.as_str())
+            }
+            _ => false,
+        })
+    };
+    match scope {
+        Some(scope) => {
+            if scope.files.contains(&crate::solution::path_key(path))
+                || scope.dirs.iter().any(|d| path.starts_with(d))
+            {
+                false
+            } else if scope.root_project {
+                in_library_dir()
+            } else {
+                true
+            }
+        }
+        None => in_library_dir(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UsageKind {
     Call,
@@ -350,6 +434,8 @@ struct IndexState {
     /// 쓰기 잠금을 잡을 때마다 늘어난다. 캐시가 낡았는지 본다.
     version: u64,
     files: HashMap<PathBuf, FileEntry>,
+    /// 솔루션이 있으면 내 코드 범위. 없으면 라이브러리 폴더 이름으로 가른다.
+    project_scope: Option<ProjectScope>,
 }
 
 /// 파일 하나의 색인 결과.
@@ -375,6 +461,7 @@ impl SymbolIndex {
                 generation: 0,
                 version: 0,
                 files: HashMap::new(),
+                project_scope: None,
             })),
             relations: Arc::new(Mutex::new(None)),
         }
@@ -780,9 +867,47 @@ impl SymbolIndex {
         })
     }
 
-    /// 참조 찾기. 파일을 읽으므로 느릴 수 있다. Local은 그 함수 안에서만 찾는다.
+    /// 참조 찾기 (라이브러리까지 전부). 파일을 읽으므로 느릴 수 있다. Local은 그 함수 안에서만 찾는다.
     pub fn usages_of(&self, target: &Symbol) -> Usages {
         self.usages_filtered(target, |_| true)
+    }
+
+    /// 범위를 정해 참조 찾기. [`UsageScope::Project`]면 라이브러리 파일은 읽지 않는다.
+    pub fn usages_in(&self, target: &Symbol, scope: UsageScope) -> Usages {
+        match scope {
+            UsageScope::All => self.usages_of(target),
+            UsageScope::Project => {
+                let project_scope = self.read().project_scope.clone();
+                self.usages_filtered(target, |p| !is_library_path(project_scope.as_ref(), p))
+            }
+        }
+    }
+
+    /// 내 코드 범위를 솔루션으로 정한다 (프로젝트에 적힌 파일과 프로젝트 폴더 안).
+    /// `None`이면 라이브러리 폴더 이름(ThirdParty, external, vendor 등)으로 가른다. 바로 돌아온다.
+    pub fn set_solution(&self, solution: Option<&crate::solution::Solution>) {
+        self.write().project_scope = solution.map(ProjectScope::from_solution);
+    }
+
+    /// 라이브러리 파일인지 (참조 찾기 기본 범위에서 빠지는 파일).
+    pub fn is_library(&self, path: &Path) -> bool {
+        is_library_path(self.read().project_scope.as_ref(), path)
+    }
+
+    /// 같은 이름이 나오는 라이브러리 파일 수. 찾기 창의 "라이브러리 N개 파일에도 있어요" 안내용.
+    /// 단어 목록만 보므로 바로 돌아온다.
+    pub fn library_files_mentioning(&self, target: &Symbol) -> usize {
+        if target.kind == SymbolKind::Local {
+            return 0;
+        }
+        let st = self.read();
+        st.files
+            .iter()
+            .filter(|(p, e)| {
+                e.words.contains(target.name.as_str())
+                    && is_library_path(st.project_scope.as_ref(), p)
+            })
+            .count()
     }
 
     /// 참조 찾기를 `keep`이 true인 파일에서만 한다.
@@ -3352,57 +3477,44 @@ mod tests {
                     .map(|i| (i.path.clone(), i.line, i.col)),
             );
         }
-        let lib = std::env::var("IDE_PERF_LIB").unwrap_or_else(|_| "ThirdParty".into());
-        let mut project_times = Vec::new();
-        let mut project_counts = Vec::new();
-        for target in targets
-            .iter()
-            .step_by(step)
-            .take(60)
-            .filter(|t| !t.path.starts_with(&lib))
-        {
-            let t = std::time::Instant::now();
-            let u = index.usages_filtered(target, |p| !p.starts_with(&lib));
-            project_times.push(t.elapsed());
-            project_counts.push(u.items.len());
+        // 기본 범위(내 코드만): 솔루션이 있으면 그것으로 가른다.
+        let root_path = project.root().to_path_buf();
+        if let Some(sln) = crate::solution::find_solutions(&root_path).first() {
+            let solution = crate::solution::load(&root_path, sln).unwrap();
+            index.set_solution(Some(&solution));
         }
-        project_counts.sort();
-        println!(
-            "라이브러리({lib}) 뺀 참조 찾기: 프로젝트 쪽 대상 {}개, 결과 건수 중간 {} 최대 {}",
-            project_times.len(),
-            project_counts
-                .get(project_counts.len() / 2)
-                .copied()
-                .unwrap_or(0),
-            project_counts.last().copied().unwrap_or(0)
-        );
-        stats("라이브러리 뺀 참조 찾기", project_times);
-        let project_fns: Vec<&Symbol> = targets
+        let library_files = index
+            .read()
+            .files
+            .keys()
+            .filter(|p| index.is_library(p))
+            .count();
+        println!("라이브러리로 본 파일: {library_files}개");
+        let mut scoped_times = Vec::new();
+        for target in targets.iter().step_by(step).take(60) {
+            let t = std::time::Instant::now();
+            let _ = index.usages_in(target, UsageScope::Project);
+            scoped_times.push(t.elapsed());
+        }
+        stats("참조 찾기 (내 코드만, 같은 대상)", scoped_times);
+        let mine: Vec<&Symbol> = targets
             .iter()
-            .filter(|t| !t.path.starts_with(&lib))
+            .filter(|t| !index.is_library(&t.path))
             .collect();
-        let mut all_scope_times = Vec::new();
-        for target in project_fns
-            .iter()
-            .step_by((project_fns.len() / 60).max(1))
-            .take(60)
-        {
+        let mine_step = (mine.len() / 60).max(1);
+        let mut mine_project = Vec::new();
+        let mut mine_all = Vec::new();
+        for target in mine.iter().step_by(mine_step).take(60) {
+            let t = std::time::Instant::now();
+            let _ = index.usages_in(target, UsageScope::Project);
+            mine_project.push(t.elapsed());
             let t = std::time::Instant::now();
             let _ = index.usages_of(target);
-            all_scope_times.push(t.elapsed());
+            mine_all.push(t.elapsed());
         }
-        stats("프로젝트 함수를 전체에서 참조 찾기", all_scope_times);
-        let mut proj_only_times = Vec::new();
-        for target in project_fns
-            .iter()
-            .step_by((project_fns.len() / 60).max(1))
-            .take(60)
-        {
-            let t = std::time::Instant::now();
-            let _ = index.usages_filtered(target, |p| !p.starts_with(&lib));
-            proj_only_times.push(t.elapsed());
-        }
-        stats("프로젝트 함수를 프로젝트에서만 참조 찾기", proj_only_times);
+        println!("내 코드 함수: {}개 중 {}개", mine.len(), mine_project.len());
+        stats("내 코드 함수 참조 찾기 (내 코드만)", mine_project);
+        stats("내 코드 함수 참조 찾기 (라이브러리 포함)", mine_all);
 
         usage_counts.sort();
         println!(
@@ -3437,6 +3549,99 @@ mod tests {
             lookup_times.len()
         );
         stats("정의로 이동", lookup_times);
+    }
+
+    #[test]
+    fn usage_scope_skips_library_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("App/foo.cpp", "void Foo() {}\n");
+        write(
+            "App/main.cpp",
+            "void Foo();\nint main() { Foo(); return 0; }\n",
+        );
+        write(
+            "ThirdParty/lib/x.cpp",
+            "void Foo();\nvoid Bar() { Foo(); }\n",
+        );
+        write("Tools/t.cpp", "void Foo();\nvoid Tool() { Foo(); }\n");
+        let project = Project::open(root).unwrap();
+        let index = SymbolIndex::new(&project, MacroRules::default());
+        index.build(|_, _| {});
+        let foo = index
+            .search("Foo", SymbolFilter::All, 10)
+            .into_iter()
+            .map(|m| m.symbol)
+            .find(|s| s.name == "Foo" && s.is_definition)
+            .unwrap();
+        let files = |u: &Usages| -> Vec<String> {
+            let mut v: Vec<String> = u
+                .items
+                .iter()
+                .map(|i| i.path.to_string_lossy().replace('\\', "/"))
+                .collect();
+            v.dedup();
+            v
+        };
+
+        // 솔루션 없음: 라이브러리 폴더 이름으로 가른다
+        assert_eq!(
+            files(&index.usages_in(&foo, UsageScope::All)),
+            [
+                "App/foo.cpp",
+                "App/main.cpp",
+                "ThirdParty/lib/x.cpp",
+                "Tools/t.cpp"
+            ]
+        );
+        assert_eq!(
+            files(&index.usages_in(&foo, UsageScope::Project)),
+            ["App/foo.cpp", "App/main.cpp", "Tools/t.cpp"]
+        );
+        assert_eq!(index.library_files_mentioning(&foo), 1);
+        assert!(index.is_library(Path::new("ThirdParty/lib/x.cpp")));
+
+        // 솔루션: 프로젝트(App)에 적힌 파일과 프로젝트 폴더 안만 내 코드
+        write(
+            "App.sln",
+            "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"App\", \"App\\App.vcxproj\", \"{11111111-1111-1111-1111-111111111111}\"\nEndProject\n",
+        );
+        write(
+            "App/App.vcxproj",
+            "<Project><ItemGroup><ClCompile Include=\"main.cpp\" /></ItemGroup></Project>\n",
+        );
+        let solution = crate::solution::load(root, Path::new("App.sln")).unwrap();
+        index.set_solution(Some(&solution));
+        assert_eq!(
+            files(&index.usages_in(&foo, UsageScope::Project)),
+            ["App/foo.cpp", "App/main.cpp"]
+        );
+        assert_eq!(index.library_files_mentioning(&foo), 2);
+        assert!(!index.is_library(Path::new("App/foo.cpp")));
+        assert!(index.is_library(Path::new("Tools/t.cpp")));
+
+        // 루트에 바로 있는 프로젝트: 적히지 않은 파일은 폴더 이름으로
+        write(
+            "Root.sln",
+            "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Root\", \"Root.vcxproj\", \"{22222222-2222-2222-2222-222222222222}\"\nEndProject\n",
+        );
+        write(
+            "Root.vcxproj",
+            "<Project><ItemGroup><ClCompile Include=\"App\\main.cpp\" /></ItemGroup></Project>\n",
+        );
+        let solution = crate::solution::load(root, Path::new("Root.sln")).unwrap();
+        index.set_solution(Some(&solution));
+        assert_eq!(
+            files(&index.usages_in(&foo, UsageScope::Project)),
+            ["App/foo.cpp", "App/main.cpp", "Tools/t.cpp"]
+        );
+        index.set_solution(None);
+        assert!(!index.is_library(Path::new("Tools/t.cpp")));
     }
 
     #[test]
