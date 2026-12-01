@@ -3485,8 +3485,12 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "nucleo-matcher",
+ "serde",
+ "serde_json",
  "similar 3.2.1",
  "tempfile",
+ "tree-sitter",
+ "tree-sitter-cpp",
 ]
 
 [[package]]

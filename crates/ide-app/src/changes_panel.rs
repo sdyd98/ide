@@ -60,6 +60,8 @@ pub struct ChangesPanel {
     loading: bool,
     /// 프로젝트를 처음 열어 전체 검토 기준점을 찍는 중인지 여부.
     initializing_baseline: bool,
+    /// 실수로 "검토 완료"를 누르는 것을 막는 2단계 확인 막대 표시 여부.
+    confirming_review: bool,
     marking_reviewed: bool,
     error: Option<String>,
     changeset: Option<ChangeSet>,
@@ -76,6 +78,7 @@ impl ChangesPanel {
             project_opened: false,
             loading: false,
             initializing_baseline: false,
+            confirming_review: false,
             marking_reviewed: false,
             error: None,
             changeset: None,
@@ -101,6 +104,7 @@ impl ChangesPanel {
         self.project_opened = project_opened;
         self.loading = project_opened;
         self.initializing_baseline = false;
+        self.confirming_review = false;
         self.marking_reviewed = false;
         self.error = None;
         self.changeset = None;
@@ -127,6 +131,9 @@ impl ChangesPanel {
     }
 
     pub fn set_marking_reviewed(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if busy {
+            self.confirming_review = false;
+        }
         if self.marking_reviewed != busy {
             self.marking_reviewed = busy;
             cx.notify();
@@ -142,6 +149,9 @@ impl ChangesPanel {
         self.loading = false;
         self.initializing_baseline = false;
         self.marking_reviewed = false;
+        if changeset.files.is_empty() {
+            self.confirming_review = false;
+        }
         self.error = None;
         self.changeset = Some(changeset);
         self.issues = issues;
@@ -151,6 +161,7 @@ impl ChangesPanel {
     pub fn set_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.loading = false;
         self.initializing_baseline = false;
+        self.confirming_review = false;
         self.marking_reviewed = false;
         self.error = Some(message);
         cx.notify();
@@ -260,8 +271,9 @@ impl ChangesPanel {
                                         .bg(rgb(ACCENT))
                                         .text_color(rgb(0xffffff))
                                         .hover(|s| s.bg(rgb(LINK)))
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(ChangesPanelEvent::MarkReviewed);
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirming_review = !this.confirming_review;
+                                            cx.notify();
                                         }))
                                 })
                                 .when(!can_mark_reviewed, |b| {
@@ -282,6 +294,74 @@ impl ChangesPanel {
                         ),
                 )
             })
+    }
+
+    fn confirm_review_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let count = self.change_count();
+        if !self.confirming_review || self.marking_reviewed || count == 0 {
+            return None;
+        }
+        Some(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_1p5()
+                .bg(rgb(WARNING_BG))
+                .border_b_1()
+                .border_color(rgb(SEAM))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(FONT_SMALL))
+                        .text_color(rgb(WARNING))
+                        .child(format!(
+                            "바뀐 파일 {count}개를 지금 시점으로 검토 완료할까요?"
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("changes-confirm-review-ok")
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(rgb(ACCENT))
+                                .hover(|s| s.bg(rgb(LINK)))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_review = false;
+                                    cx.emit(ChangesPanelEvent::MarkReviewed);
+                                    cx.notify();
+                                }))
+                                .child("확인"),
+                        )
+                        .child(
+                            div()
+                                .id("changes-confirm-review-cancel")
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(rgb(HOVER_BG))
+                                .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(rgb(TEXT))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_review = false;
+                                    cx.notify();
+                                }))
+                                .child("취소"),
+                        ),
+                ),
+        )
     }
 
     fn options_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -569,12 +649,14 @@ impl ChangesPanel {
 
 impl Render for ChangesPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let confirm = self.confirm_review_bar(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(PANEL_BG))
             .child(self.header(cx))
+            .when_some(confirm, |d, bar| d.child(bar))
             .when(self.project_opened, |d| d.child(self.options_bar(cx)))
             .child(
                 div()

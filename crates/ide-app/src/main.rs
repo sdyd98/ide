@@ -8,6 +8,8 @@ mod agents;
 mod changes_panel;
 mod editor;
 mod keymap;
+mod note_decorations;
+mod notes_panel;
 mod problems_panel;
 mod project_tree;
 mod quick_open;
@@ -15,8 +17,9 @@ mod syntax;
 mod theme;
 mod watch_bridge;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
@@ -24,18 +27,22 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::{prelude::*, *};
+use herdr_client::Client as HerdrClient;
 use ide_core::buildfiles::{self, BuildFileIssue};
+use ide_core::notes::{Note, NoteStatus, NoteStore, PreparedSend};
 use ide_core::project::{FileIndex, Project};
 use ide_core::review::{ChangeSet, DiffOptions, FileChange, ReviewRepo};
+use ide_core::text;
 use ide_core::watch::{FileEvent, ProjectWatcher};
 
-use agents::{AgentsPanel, AgentsSummaryChanged};
+use agents::{AgentsPanel, AgentsPanelEvent};
 use changes_panel::{ChangesPanel, ChangesPanelEvent, default_diff_options};
 use editor::{ActiveTabStatus, EditorWorkspace, EditorWorkspaceEvent};
 use keymap::{
-    CloseTab, DoubleShiftTracker, FocusEditor, GoToFile, LocateCurrentFile, OpenProject,
+    AddNote, CloseTab, DoubleShiftTracker, FocusEditor, GoToFile, LocateCurrentFile, OpenProject,
     RecentFiles, SaveFile, SearchEverywhere, ShortcutId, ToggleProjectPanel,
 };
+use notes_panel::{NotesPanel, NotesPanelEvent};
 use problems_panel::{ProblemsPanel, ProblemsPanelEvent};
 use project_tree::{ProjectPanel, ProjectPanelEvent};
 use quick_open::{QuickOpenEvent, QuickOpenModal, QuickOpenMode};
@@ -46,6 +53,7 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         CheckCheck,
+        Clock,
         Columns2,
         Crosshair,
         FileCode,
@@ -58,8 +66,13 @@ gpui_kit::assets::icon_assets!(
         ListTree,
         Lock,
         MessageSquare,
+        MessageSquarePlus,
+        Pencil,
         Rows2,
-        Save
+        Save,
+        Send,
+        SquareCheck,
+        Trash
     ]
 );
 
@@ -105,6 +118,13 @@ enum RightTool {
     Notes,
 }
 
+/// 에이전트가 작업 중일 때 IDE 안에 잠시 담아 두는 전송 대기 항목.
+struct QueuedSend {
+    pane_id: String,
+    agent_label: String,
+    prepared: PreparedSend,
+}
+
 struct Workbench {
     focus_handle: FocusHandle,
     left: Option<LeftTool>,
@@ -115,6 +135,7 @@ struct Workbench {
     project_panel: Entity<ProjectPanel>,
     changes_panel: Entity<ChangesPanel>,
     problems_panel: Entity<ProblemsPanel>,
+    notes_panel: Entity<NotesPanel>,
     editor: Entity<EditorWorkspace>,
     agents: Entity<AgentsPanel>,
     quick_open: Option<Entity<QuickOpenModal>>,
@@ -130,6 +151,13 @@ struct Workbench {
     diff_options: DiffOptions,
     review_refresh_pending: bool,
     review_generation: u64,
+    /// 지시 기록 저장소 (3단계). 모든 읽기·쓰기는 백그라운드에서 직렬화한다.
+    note_store: Option<Arc<Mutex<NoteStore>>>,
+    /// 대상 에이전트가 `Working`/`Blocked`일 때 보류해 두는 전송 대기열.
+    send_queue: Vec<QueuedSend>,
+    /// 300ms 동안 모은 변경 파일 상대 경로(위치 추적용).
+    pending_relocate_paths: HashSet<PathBuf>,
+    relocate_pending: bool,
     /// 감시 중인 프로젝트 핸들. 프로젝트가 바뀌면 이전 핸들이 drop되어 감시가 멈춘다.
     _watcher: Option<ProjectWatcher>,
     _watch_task: Option<Task<()>>,
@@ -152,16 +180,18 @@ impl Workbench {
         let project_panel = cx.new(|_| ProjectPanel::new());
         let changes_panel = cx.new(|_| ChangesPanel::new());
         let problems_panel = cx.new(|_| ProblemsPanel::new());
+        let notes_panel = cx.new(|_| NotesPanel::new());
         let editor = cx.new(|_| EditorWorkspace::new());
         let agents = cx.new(|cx| AgentsPanel::new(launched, cx));
 
         let mut subscriptions = Vec::new();
-        // 에이전트 목록의 상태 요약/확인 필요 배지가 바뀔 때만 워크벤치를 갱신한다.
-        subscriptions.push(
-            cx.subscribe(&agents, |_this, _, _: &AgentsSummaryChanged, cx| {
-                cx.notify();
-            }),
-        );
+        // 에이전트 목록·상태가 바뀌면 지시 창 대상 에이전트와 전송 대기열을 갱신한다.
+        subscriptions.push(cx.subscribe(&agents, |this, _, _: &AgentsPanelEvent, cx| {
+            let list = this.agents.read(cx).agents().to_vec();
+            this.notes_panel.update(cx, |p, cx| p.set_agents(list, cx));
+            this.flush_send_queue(cx);
+            cx.notify();
+        }));
         // 에디터·비교 탭 이벤트 처리.
         subscriptions.push(cx.subscribe_in(
             &editor,
@@ -192,6 +222,61 @@ impl Workbench {
                 }
                 EditorWorkspaceEvent::FileSaved => {
                     this.schedule_review_refresh(cx);
+                }
+                EditorWorkspaceEvent::AddNote {
+                    relative_path,
+                    start_line,
+                    end_line,
+                    text,
+                    file_text,
+                } => {
+                    this.add_note(
+                        relative_path.clone(),
+                        *start_line,
+                        *end_line,
+                        text.clone(),
+                        file_text.clone(),
+                        cx,
+                    );
+                }
+                EditorWorkspaceEvent::EditNote { id, text } => {
+                    this.edit_note(*id, text.clone(), cx);
+                }
+                EditorWorkspaceEvent::SetNoteStatus { id, status } => {
+                    this.set_note_status(*id, *status, cx);
+                }
+                EditorWorkspaceEvent::DeleteNote(id) => {
+                    this.delete_note(*id, cx);
+                }
+            },
+        ));
+        // 지시 기록 도구 창 이벤트 처리.
+        subscriptions.push(cx.subscribe_in(
+            &notes_panel,
+            window,
+            |this, _, event: &NotesPanelEvent, window, cx| match event {
+                NotesPanelEvent::JumpToNote { path, line } => {
+                    this.open_file_at_line_in_editor(
+                        path.clone(),
+                        Some(*line as usize),
+                        window,
+                        cx,
+                    );
+                }
+                NotesPanelEvent::SendNotes { note_ids, pane_id } => {
+                    this.send_notes(note_ids.clone(), pane_id.clone(), cx);
+                }
+                NotesPanelEvent::CancelQueuedSends => {
+                    this.cancel_queued_sends(cx);
+                }
+                NotesPanelEvent::EditNote { id, text } => {
+                    this.edit_note(*id, text.clone(), cx);
+                }
+                NotesPanelEvent::SetStatus { id, status } => {
+                    this.set_note_status(*id, *status, cx);
+                }
+                NotesPanelEvent::DeleteNote(id) => {
+                    this.delete_note(*id, cx);
                 }
             },
         ));
@@ -267,6 +352,7 @@ impl Workbench {
             project_panel,
             changes_panel,
             problems_panel,
+            notes_panel,
             editor,
             agents,
             quick_open: None,
@@ -281,6 +367,10 @@ impl Workbench {
             diff_options: default_diff_options(),
             review_refresh_pending: false,
             review_generation: 0,
+            note_store: None,
+            send_queue: Vec::new(),
+            pending_relocate_paths: HashSet::new(),
+            relocate_pending: false,
             _watcher: None,
             _watch_task: None,
             status_notice: None,
@@ -300,6 +390,7 @@ impl Workbench {
             .as_ref()
             .is_some_and(|m| m.read(cx).is_composing(cx))
             || self.editor.read(cx).is_composing(cx)
+            || self.notes_panel.read(cx).is_composing(cx)
     }
 
     fn open_project_path(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -346,6 +437,10 @@ impl Workbench {
         self.changeset = None;
         self.review_refresh_pending = false;
         self.review_generation = self.review_generation.wrapping_add(1);
+        self.note_store = None;
+        self.send_queue.clear();
+        self.pending_relocate_paths.clear();
+        self.relocate_pending = false;
         self.status_notice = None;
         self.close_quick_open(window, cx);
         self.left = Some(LeftTool::Project);
@@ -360,6 +455,9 @@ impl Workbench {
         self.problems_panel.update(cx, |panel, cx| {
             panel.reset_for_project(true, cx);
         });
+        self.notes_panel.update(cx, |panel, cx| {
+            panel.reset_for_project(Some(project.root().to_path_buf()), cx);
+        });
         self.editor.update(cx, |ed, cx| {
             ed.reset_for_project(cx);
             ed.set_diff_options(self.diff_options, cx);
@@ -367,8 +465,534 @@ impl Workbench {
 
         self.start_file_scan(project.clone(), generation, cx);
         self.start_review_repo(project.clone(), generation, cx);
+        self.start_note_store(project.clone(), generation, cx);
         self.start_watcher(project, generation, window, cx);
         cx.notify();
+    }
+
+    fn start_note_store(&mut self, project: Project, project_gen: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { NoteStore::load(&project) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match loaded {
+                    Ok(store) => {
+                        let notes = store.notes().to_vec();
+                        wb.note_store = Some(Arc::new(Mutex::new(store)));
+                        wb.sync_notes_to_views(notes, cx);
+                    }
+                    Err(e) => {
+                        eprintln!("[ide] 지시 기록 불러오기 실패: {e}");
+                        wb.notes_panel.update(cx, |p, cx| {
+                            p.set_notice(Some((true, format!("지시 기록 불러오기 실패: {e}"))), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_notes_to_views(&mut self, notes: Vec<Note>, cx: &mut Context<Self>) {
+        self.notes_panel
+            .update(cx, |p, cx| p.set_notes(notes.clone(), cx));
+        self.editor.update(cx, |ed, cx| ed.set_notes(notes, cx));
+        self.sync_queue_to_notes_panel(cx);
+        cx.notify();
+    }
+
+    fn sync_queue_to_notes_panel(&self, cx: &mut Context<Self>) {
+        let queued_ids: HashSet<u64> = self
+            .send_queue
+            .iter()
+            .flat_map(|q| q.prepared.note_ids.iter().copied())
+            .collect();
+        self.notes_panel
+            .update(cx, |p, cx| p.set_queued_note_ids(queued_ids, cx));
+    }
+
+    fn add_note(
+        &mut self,
+        relative_path: PathBuf,
+        start_line: u32,
+        end_line: u32,
+        text_body: String,
+        file_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(store), Some(project)) = (self.note_store.clone(), self.project.clone()) else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let content = match file_text {
+                        Some(t) => t,
+                        None => text::load(&project.root().join(&relative_path))
+                            .map(|d| d.text)
+                            .unwrap_or_default(),
+                    };
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.add(&relative_path, start_line, end_line, &content, &text_body);
+                    guard.save()?;
+                    Ok::<_, std::io::Error>(guard.notes().to_vec())
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(notes) => wb.sync_notes_to_views(notes, cx),
+                    Err(e) => {
+                        wb.notes_panel.update(cx, |p, cx| {
+                            p.set_notice(Some((true, format!("지시 저장 실패: {e}"))), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn edit_note(&mut self, id: u64, new_text: String, cx: &mut Context<Self>) {
+        let Some(store) = self.note_store.clone() else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.set_text(id, &new_text);
+                    guard.save()?;
+                    Ok::<_, std::io::Error>(guard.notes().to_vec())
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(notes) => wb.sync_notes_to_views(notes, cx),
+                    Err(e) => {
+                        wb.notes_panel.update(cx, |p, cx| {
+                            p.set_notice(Some((true, format!("지시 수정 저장 실패: {e}"))), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_note_status(&mut self, id: u64, status: NoteStatus, cx: &mut Context<Self>) {
+        let Some(store) = self.note_store.clone() else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.set_status(id, status);
+                    guard.save()?;
+                    Ok::<_, std::io::Error>(guard.notes().to_vec())
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(notes) => wb.sync_notes_to_views(notes, cx),
+                    Err(e) => {
+                        wb.notes_panel.update(cx, |p, cx| {
+                            p.set_notice(Some((true, format!("상태 저장 실패: {e}"))), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn delete_note(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(store) = self.note_store.clone() else {
+            return;
+        };
+        for queued in &mut self.send_queue {
+            queued.prepared.note_ids.retain(|&nid| nid != id);
+        }
+        self.send_queue.retain(|q| !q.prepared.note_ids.is_empty());
+
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove(id);
+                    guard.save()?;
+                    Ok::<_, std::io::Error>(guard.notes().to_vec())
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(notes) => wb.sync_notes_to_views(notes, cx),
+                    Err(e) => {
+                        wb.notes_panel.update(cx, |p, cx| {
+                            p.set_notice(Some((true, format!("지시 삭제 저장 실패: {e}"))), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 선택한 지시들을 검토 파일로 준비해 에이전트에 전송하거나(준비됨), 대기열에 넣는다(작업 중).
+    fn send_notes(&mut self, note_ids: Vec<u64>, pane_id: String, cx: &mut Context<Self>) {
+        if note_ids.is_empty() {
+            return;
+        }
+        let Some(store) = self.note_store.clone() else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        self.notes_panel.update(cx, |p, cx| {
+            p.set_sending(true, cx);
+            p.set_notice(None, cx);
+        });
+
+        let pane_for_bg = pane_id.clone();
+        cx.spawn(async move |this, cx| {
+            let prepared_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    let prepared = guard.prepare_send(&note_ids, &pane_for_bg)?;
+                    guard.save()?;
+                    Ok::<_, std::io::Error>((prepared, guard.notes().to_vec()))
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                wb.notes_panel.update(cx, |p, cx| p.set_sending(false, cx));
+                match prepared_res {
+                    Ok((prepared, notes)) => {
+                        wb.sync_notes_to_views(notes, cx);
+                        let target_agent = wb
+                            .agents
+                            .read(cx)
+                            .agents()
+                            .iter()
+                            .find(|a| a.pane_id == pane_id)
+                            .cloned();
+                        match target_agent {
+                            Some(agent) if agent.agent_status.is_ready() => {
+                                let label = notes_panel::agent_display_label(&agent);
+                                wb.dispatch_prompt(pane_id, label, prepared, cx);
+                            }
+                            Some(agent) => {
+                                let label = notes_panel::agent_display_label(&agent);
+                                let count = prepared.note_ids.len();
+                                wb.send_queue.push(QueuedSend {
+                                    pane_id,
+                                    agent_label: label.clone(),
+                                    prepared,
+                                });
+                                wb.sync_queue_to_notes_panel(cx);
+                                wb.notes_panel.update(cx, |p, cx| {
+                                    p.set_notice(
+                                        Some((
+                                            false,
+                                            format!(
+                                                "{label} 에이전트가 작업 중이라 지시 {count}건을 대기열에 넣었어요"
+                                            ),
+                                        )),
+                                        cx,
+                                    );
+                                });
+                            }
+                            None => {
+                                wb.revert_notes_to_draft(
+                                    prepared.note_ids,
+                                    "선택한 에이전트가 종료되어 보내지 못했어요 (상태를 '작성 중'으로 되돌렸어요)"
+                                        .into(),
+                                    true,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        wb.notes_panel.update(cx, |p, cx| {
+                            p.set_notice(Some((true, format!("지시 파일 만들기 실패: {e}"))), cx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 에이전트 상태가 `idle`/`done`으로 바뀌었을 때 대기 중인 묶음을 순서대로 전송한다.
+    fn flush_send_queue(&mut self, cx: &mut Context<Self>) {
+        if self.send_queue.is_empty() {
+            return;
+        }
+        let ready_panes: HashSet<String> = self
+            .agents
+            .read(cx)
+            .agents()
+            .iter()
+            .filter(|a| a.agent_status.is_ready())
+            .map(|a| a.pane_id.clone())
+            .collect();
+        if ready_panes.is_empty() {
+            return;
+        }
+
+        let mut remaining = Vec::new();
+        let mut to_send = Vec::new();
+        for item in self.send_queue.drain(..) {
+            if ready_panes.contains(&item.pane_id) {
+                to_send.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.send_queue = remaining;
+        self.sync_queue_to_notes_panel(cx);
+        for item in to_send {
+            self.dispatch_prompt(item.pane_id, item.agent_label, item.prepared, cx);
+        }
+    }
+
+    /// 준비된 한 줄 지시를 herdr `agent.prompt`로 전송한다. 실패하면 지시들을 "작성 중"으로 되돌린다.
+    fn dispatch_prompt(
+        &mut self,
+        pane_id: String,
+        agent_label: String,
+        prepared: PreparedSend,
+        cx: &mut Context<Self>,
+    ) {
+        let project_gen = self.project_generation;
+        let count = prepared.note_ids.len();
+        let prompt = prepared.prompt.clone();
+        let note_ids = prepared.note_ids.clone();
+        let review_file = prepared.review_file.clone();
+        let pane_for_bg = pane_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let client = HerdrClient::discover()?;
+                    client.prompt(&pane_for_bg, &prompt)
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(()) => {
+                        eprintln!(
+                            "[ide] 지시 {count}건 전송 완료 → {agent_label} ({pane_id}, {}ms, {})",
+                            started.elapsed().as_millis(),
+                            review_file.display()
+                        );
+                        wb.notes_panel.update(cx, |p, cx| {
+                            p.set_notice(
+                                Some((false, format!("지시 {count}건을 {agent_label}에 보냈어요"))),
+                                cx,
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("[ide] 지시 전송 실패({agent_label} / {pane_id}): {e}");
+                        wb.revert_notes_to_draft(
+                            note_ids,
+                            format!("전송 실패: {e} (상태를 '작성 중'으로 되돌렸어요)"),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_queued_sends(&mut self, cx: &mut Context<Self>) {
+        if self.send_queue.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = self
+            .send_queue
+            .drain(..)
+            .flat_map(|q| q.prepared.note_ids)
+            .collect();
+        self.sync_queue_to_notes_panel(cx);
+        self.revert_notes_to_draft(ids, "전송 대기를 취소했어요".into(), false, cx);
+    }
+
+    fn revert_notes_to_draft(
+        &mut self,
+        note_ids: Vec<u64>,
+        notice: String,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.note_store.clone() else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    for id in note_ids {
+                        guard.set_status(id, NoteStatus::Draft);
+                    }
+                    guard.save()?;
+                    Ok::<_, std::io::Error>(guard.notes().to_vec())
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                if let Ok(notes) = outcome {
+                    wb.sync_notes_to_views(notes, cx);
+                }
+                wb.notes_panel
+                    .update(cx, |p, cx| p.set_notice(Some((is_error, notice)), cx));
+            });
+        })
+        .detach();
+    }
+
+    /// 파일 감시에서 바뀐 파일들의 지시 위치를 300ms 모아서 백그라운드 재추적한다 (docs/stage3-contract.md 4-5).
+    fn schedule_note_relocate(&mut self, cx: &mut Context<Self>) {
+        if self.relocate_pending
+            || self.note_store.is_none()
+            || self.pending_relocate_paths.is_empty()
+        {
+            return;
+        }
+        self.relocate_pending = true;
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                wb.relocate_pending = false;
+                wb.run_note_relocate(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn run_note_relocate(&mut self, cx: &mut Context<Self>) {
+        let (Some(store), Some(project)) = (self.note_store.clone(), self.project.clone()) else {
+            self.pending_relocate_paths.clear();
+            return;
+        };
+        let paths: Vec<PathBuf> = self.pending_relocate_paths.drain().collect();
+        if paths.is_empty() {
+            return;
+        }
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    let before = guard.notes().to_vec();
+                    let mut newly_changed_count = 0usize;
+                    for rel in paths {
+                        let target_norm = changes_panel::normalize_rel_path(&rel);
+                        // macOS(`/`)·Windows(`\`) 구분자가 달라도 저장된 원래 경로 키로 `relocate`한다.
+                        let stored_paths: Vec<PathBuf> = guard
+                            .notes()
+                            .iter()
+                            .filter(|n| changes_panel::normalize_rel_path(&n.path) == target_norm)
+                            .map(|n| n.path.clone())
+                            .collect();
+                        if stored_paths.is_empty() {
+                            continue;
+                        }
+                        if let Ok(decoded) = text::load(&project.root().join(&rel)) {
+                            let mut seen = HashSet::new();
+                            for stored in stored_paths {
+                                if !seen.insert(stored.clone()) {
+                                    continue;
+                                }
+                                let touched = guard.relocate(&stored, &decoded.text);
+                                for id in touched {
+                                    let was_changed = before
+                                        .iter()
+                                        .find(|n| n.id == id)
+                                        .is_some_and(|n| n.status == NoteStatus::Changed);
+                                    let now_changed = guard
+                                        .get(id)
+                                        .is_some_and(|n| n.status == NoteStatus::Changed);
+                                    if !was_changed && now_changed {
+                                        newly_changed_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let after = guard.notes().to_vec();
+                    if after != before {
+                        let _ = guard.save();
+                        Some((after, newly_changed_count))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                if let Some((notes, newly_changed_count)) = outcome {
+                    if newly_changed_count > 0 {
+                        eprintln!(
+                            "[ide] 지시 위치 추적: {newly_changed_count}건이 바뀜(다시 볼 것)으로 표시됨"
+                        );
+                    }
+                    wb.sync_notes_to_views(notes, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_review_repo(&mut self, project: Project, project_gen: u64, cx: &mut Context<Self>) {
@@ -810,12 +1434,18 @@ impl Workbench {
             match &event {
                 FileEvent::Changed(p) => {
                     let abs = project_tree::resolve_path(root, p);
+                    if let Ok(rel) = abs.strip_prefix(root) {
+                        self.pending_relocate_paths.insert(rel.to_path_buf());
+                    }
                     self.editor.update(cx, |ed, cx| {
                         ed.handle_external_change(&abs, window, cx);
                     });
                 }
                 FileEvent::Created(p) => {
                     let abs = project_tree::resolve_path(root, p);
+                    if let Ok(rel) = abs.strip_prefix(root) {
+                        self.pending_relocate_paths.insert(rel.to_path_buf());
+                    }
                     // 임시 파일로 쓰고 바꿔치기하는 저장은 열린 파일에 Changed 대신 Created로 온다.
                     self.editor.update(cx, |ed, cx| {
                         ed.handle_external_change(&abs, window, cx);
@@ -845,6 +1475,7 @@ impl Workbench {
             self.schedule_file_rescan(cx);
         }
         self.schedule_review_refresh(cx);
+        self.schedule_note_relocate(cx);
     }
 
     fn open_file_in_editor(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -996,9 +1627,24 @@ impl Workbench {
         });
     }
 
+    fn on_add_note(&mut self, _: &AddNote, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        self.editor.update(cx, |ed, cx| {
+            ed.open_note_composer_on_active(window, cx);
+        });
+    }
+
     fn on_focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
         if self.quick_open.is_some() {
             self.close_quick_open(window, cx);
+            return;
+        }
+        let closed_note = self
+            .editor
+            .update(cx, |ed, cx| ed.dismiss_note_composer(window, cx));
+        if closed_note {
             return;
         }
         let target = self
@@ -1317,26 +1963,37 @@ impl Workbench {
     }
 
     fn right_stripe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let blocked = self.agents.read(cx).blocked_count() > 0;
+        let notes_read = self.notes_panel.read(cx);
+        let changed_notes = notes_read.changed_count();
+        let active_notes = notes_read.active_count();
+        let notes_tip = if changed_notes > 0 {
+            format!("지시 기록 (다시 볼 것 {changed_notes})")
+        } else if active_notes > 0 {
+            format!("지시 기록 ({active_notes})")
+        } else {
+            "지시 기록".to_string()
+        };
+
         let tools = [
             (
                 RightTool::Agents,
                 IconName::Bot,
                 "right-agents",
                 "에이전트".to_string(),
+                blocked,
             ),
             (
                 RightTool::Notes,
                 IconName::MessageSquare,
                 "right-notes",
-                "지시 기록".to_string(),
+                notes_tip,
+                changed_notes > 0,
             ),
         ];
-        // 에이전트 창을 닫아 둬도 확인이 필요한 에이전트가 있으면 막대 아이콘에 주황 점을 띄운다.
-        let blocked = self.agents.read(cx).blocked_count() > 0;
         stripe()
             .border_l_1()
-            .children(tools.map(|(tool, icon, id, label)| {
-                let badge = blocked && tool == RightTool::Agents;
+            .children(tools.map(|(tool, icon, id, label, badge)| {
                 stripe_button(id, icon, label, self.right == Some(tool), badge).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.right = toggle(this.right, tool);
@@ -1363,12 +2020,7 @@ impl Workbench {
     fn right_panel(&self) -> AnyElement {
         match self.right {
             Some(RightTool::Agents) => self.agents.clone().into_any_element(),
-            Some(RightTool::Notes) => tool_window(
-                "지시 기록",
-                None,
-                placeholder("LLM에게 보낸 지시와 반영 상태", "3단계에서 만들어요"),
-            )
-            .into_any_element(),
+            Some(RightTool::Notes) => self.notes_panel.clone().into_any_element(),
             None => div().into_any_element(),
         }
     }
@@ -1439,7 +2091,9 @@ impl Workbench {
                     )
                     .child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|")),
                 ActiveTabStatus::Diff(st) => d
-                    .child(div().flex_shrink_0().child(st.status_label))
+                    .when_some(st.status_label, |d, label| {
+                        d.child(div().flex_shrink_0().child(label))
+                    })
                     .when(!st.binary && st.additions > 0, |d| {
                         d.child(
                             div()
@@ -1529,6 +2183,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::on_locate_current_file))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_add_note))
             .on_action(cx.listener(Self::on_focus_editor))
             .size_full()
             .flex()
@@ -1714,11 +2369,13 @@ mod tests {
             IconName::ArrowDown,
             IconName::ArrowUp,
             IconName::Bot,
+            IconName::Check,
             IconName::CheckCheck,
             IconName::ChevronDown,
             IconName::ChevronRight,
             IconName::CircleAlert,
             IconName::CircleCheck,
+            IconName::Clock,
             IconName::Close,
             IconName::Columns2,
             IconName::Crosshair,
@@ -1737,11 +2394,18 @@ mod tests {
             IconName::LoaderCircle,
             IconName::Lock,
             IconName::MessageSquare,
+            IconName::MessageSquarePlus,
+            IconName::Pencil,
             IconName::RefreshCw,
             IconName::Rows2,
             IconName::Save,
             IconName::Search,
+            IconName::Send,
+            IconName::Square,
+            IconName::SquareCheck,
+            IconName::Trash,
             IconName::TriangleAlert,
+            IconName::Undo2,
         ];
         for icon in used {
             let path = icon.path();

@@ -4,6 +4,131 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 3단계 화면 검토 반영 (`stage3-ui` 브랜치)
+
+### 한 일 (`docs/review-stage3-ui-claude.md` 반영 및 함께 커밋)
+- **1. [중요] 보낼 에이전트 안전한 기본 선택·경고·표시 (`crates/ide-app/src/notes_panel.rs`, `crates/ide-app/src/main.rs`)**:
+  - `pick_default_agent`: 작업 폴더(`cwd`)가 현재 프로젝트 폴더(또는 그 하위 폴더)인 에이전트가 **정확히 1개**일 때만 기본 선택하도록 변경. 0개이거나 2개 이상이면 `None`을 돌려주고, `effective_target_agent`도 임의 fallback 없이 `selected_pane_id`만 조회해 다른 프로젝트 에이전트로 오발송되지 않도록 차단.
+  - 선택 에이전트 종료 처리(`reconcile_selected_agent`, `auto_pick_blocked`): 고른 에이전트가 목록에서 사라지면 선택을 비우고(`None`) 다른 프로젝트나 다른 에이전트로 자동 전환하지 않음. 선택이 비어 있으면 `"보낼 에이전트를 고르세요"` 안내와 함께 보내기 버튼을 비활성화.
+  - 에이전트 목록 정렬·강조·경고(`ordered_agents`, `is_project_agent`): 프로젝트 폴더 에이전트를 위로 올려 `"이 프로젝트"` 배지·강조 스타일로 구분하고, 다른 폴더 에이전트는 `{이름} · {폴더}`로 표시. 다른 폴더 에이전트를 직접 고르면 `"다른 폴더에서 일하는 에이전트예요 ({폴더})"` 주황 경고 배너와 `"선택 해제"` 버튼을 표시.
+  - 전송 안내 문구(`agent_display_label`, `main.rs`): 전송 완료·대기열 안내에 패인 ID(`w15:p3`) 대신 에이전트 이름과 폴더(`claude · game-server`)를 표시하고, `prepare_send` 도중 선택한 에이전트가 종료된 경우에도 `Draft`로 안전하게 되돌리도록 보강.
+- **2. [작은 것] 편집 탭 `"지시 작성"` 떠 있는 입력칸 수명주기 점검 및 정리 (`crates/ide-app/src/editor.rs`)**:
+  - 원인 확인: (a) 편집 탭 상단 지시 요약 막대의 `L44 · 작성 중` 칩 클릭이 해당 줄 이동과 동시에 `open_editor_note_popup`을 열어 떠 있는 입력창을 띄웠고, (b) 탭 전환(`activate_tab`)·탭 닫기(`close_tab`)·줄 이동(`open_file_at_line`)·팝업 바깥 클릭 시 `editor_popup`이 닫히지 않아 다른 탭을 다녀오면 그대로 남아 있을 수 있었음.
+  - 수정: 상단 지시 칩 클릭은 해당 줄 이동·포커스만 수행하도록 변경(지시 추가는 `[+ 지시 추가]`·오른쪽 클릭·`⇧⌘M`/`Ctrl+Shift+M`으로 명시적 진입), `editor_note_popup_overlay`에 `.occlude()`와 `.on_mouse_down_out`을 추가해 팝업 바깥을 누르면 즉시 닫히게 하고, `activate_tab`·`close_tab`·`open_file_at_line`·`start_diff_note_edit`·`dismiss_note_composer`에서 입력/수정 상태를 빠짐없이 정리.
+- `docs/review-stage3-ui-claude.md`를 함께 커밋.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 47개 전체 통과
+- `cargo test -p ide-app` 39개 전체 통과 (신규/확장 단위 테스트 5개: `picks_default_only_when_exactly_one_project_agent_exists`, `project_agent_matching_rejects_sibling_prefix_and_handles_private_prefix`, `reconcile_clears_selection_when_chosen_agent_disappears`, `orders_project_agents_before_other_folders`, `formats_agent_display_label_with_folder_or_pane_fallback`)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- GPUI `observe*`/`subscribe*` 콜백 규칙 전수 확인, `crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 실 herdr 패인 종료·재선택 확인(샌드박스 Metal·Unix 소켓 제한).
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `stage3-ui`에서 실제 창을 다시 띄워 (1) 프로젝트 폴더 에이전트가 없을 때 기본 미선택·보내기 차단, (2) 프로젝트 폴더 에이전트 1개일 때 자동 선택 및 상단 강조, (3) 다른 폴더 에이전트 선택 시 경고 배너·선택 해제, (4) 고른 에이전트 종료 시 선택 비워짐, (5) 전송 완료 문구에 이름·폴더 표시, (6) 편집 탭 상단 지시 칩 클릭·팝업 바깥 클릭·탭 전환 시 떠 있는 입력칸이 남지 않는지 확인.
+
+---
+
+## 2026-12-01 · Antigravity · 3단계 엔진 병합 및 화면 통합 (`stage3-ui` 브랜치)
+
+### 한 일
+- `stage3-engine`을 `stage3-ui`에 병합(`3c50ab8`, `docs/handoff.md` 양쪽 기록 유지, `AGENTS.md`의 Windows 교차 검사 변경 사항 반영).
+- 엔진 쪽 안내 사항 확인 및 반영 (`crates/ide-app`만 수정):
+  - **`AgentWatcher::start` `Send + Sync` 경계 확인 (`watch_bridge.rs`)**: `EventSender<Result<Vec<AgentInfo>, String>>`가 `Send + Sync`임을 정적 테스트(`sender_is_send_and_sync_for_agent_watcher`)로 고정.
+  - **`prepare_send` + 전송 실패 복구 (`main.rs`)**: `prepare_send` 후 `save()` 호출 → `Client::prompt` 실패 시 `set_status(Draft)` + `save()`로 되돌리고 알림 표시 흐름 확인.
+  - **`run_note_relocate` 경로 정규화 매칭 (`main.rs`)**: macOS(`/`)·Windows(`\`) 경로 구분자 차이와 무관하게 저장된 원래 경로 키로 `NoteStore::relocate`를 호출하고, 실제 `NoteStatus::Changed`로 새로 전환된 건수를 정확히 로그로 남기도록 정리.
+  - **3단계 엔진-화면 통합 테스트 (`editor.rs`)**: `samples/game-server` 임시 복사본(원본 샘플에 `.ide/` 미생성)으로 `NoteStore::load` → `PacketHandler::OnLogin` tree-sitter 소속 심볼 자동 추출 → CP949 파일(`OldItem.cpp`) 지시 추가 및 거터 행 매핑(`build_note_row_map`) → `.ide/notes.json` 영속화 → `prepare_send`(`.ide/reviews/*.md` 생성, CP949 한글 인용, 한 줄 프롬프트, `Sent` 전환) → 전송 실패 `Draft` 복구 → 위쪽 3줄 삽입 + 지시 줄 수정 후 `relocate`(줄 이동 + `Changed` 감지 + 거터 새 줄 반영) → `Resolved` 전환까지 전 과정을 검증(`stage3_end_to_end_notes_relocate_send_and_decorations_on_temp_sample`).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 47개 전체 통과
+- `cargo test -p ide-app` 35개 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과 (`AGENTS.md` 최신 규칙 준수)
+- `samples/game-server`에 `.ide/` 미생성, `crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행 (`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `stage3-ui`에서 실제 창을 띄워 (샘플 복사본 권장) 비교 탭 `+` 줄 메모(작성·수정·삭제·확인 완료), 편집 탭 거터 아이콘·줄 강조·오른쪽 클릭·`⇧⌘M` 떠 있는 입력창, 지시 기록 창 보내기·대기열·실패 복구·항목 클릭 이동, 파일 수정 시 자동 `relocate`("바뀜 · 다시 볼 것"), `AgentWatcher` 실시간 목록 + `blocked` 클릭 `Client::focus`, 2단계 작은 점 2개(검토 완료 후 상태바/확인 막대)를 확인.
+
+---
+
+## 2026-12-01 · Claude · 3단계 엔진 (`stage3-engine` 브랜치)
+
+### 한 일 (약속 문서 `docs/stage3-contract.md` 3장)
+- `herdr-client`: `Client::prompt`(한 줄로 바꿔 보냄), `Client::focus`, `AgentWatcher`(herdr 이벤트 구독 + 10초마다 다시 읽기, 목록이 바뀔 때만 알림, 패인이 생기면 다시 구독, 연결이 끊기면 다시 찾아 붙음), `AgentStatus::is_ready`.
+- `ide-core::notes`: `NoteStore`(`.ide/notes.json` 저장·읽기), 지시 추가·고치기·지우기·상태 바꾸기, 위치 추적(`relocate`: 줄이 밀리면 따라가고, 보낸 지시의 줄이 바뀌면 "바뀜"), 소속 함수 이름(tree-sitter, 예: `PacketHandler::OnLogin`), `prepare_send`(지금 코드를 인용한 `.ide/reviews/<시각>.md` + 에이전트에 보낼 한 줄).
+
+### 확인한 것
+- 테스트 91개 통과 (`herdr-client` 새 테스트 4개: 가짜 herdr 서버로 보내기·이동·감시·다시 구독, 실제 herdr 감시 테스트 1개 / `ide-core` 새 테스트 8개: 위치 추적, 상태 흐름, CP949 인용, 날짜 변환).
+- 실제 herdr에서 `AgentWatcher`가 에이전트 7개 목록을 받아 옴.
+
+### 화면 쪽에 알릴 것
+- `AgentWatcher::start`의 콜백은 `Send + Sync`여야 한다 (약속 문서 고침).
+- 화면에서 바로 쓸 수 있게 `NoteStore::get`, `make_anchor`, `enclosing_symbol`, `locate`를 열어 둠 (약속 문서에 추가).
+- `prepare_send`는 지금 파일을 다시 읽어 위치를 맞춘 뒤 인용하고, 보낸 때의 코드를 새 기준으로 삼는다. `save()`는 화면이 부른다.
+- **Windows 교차 검사 규칙 바뀜:** `ide-core`에 tree-sitter(C 코드)가 들어와 macOS에서 Windows용으로 미리 컴파일할 수 없다. `AGENTS.md`의 확인 명령을 `herdr-client`만으로 고쳤다.
+
+---
+
+## 2026-12-01 · Antigravity · 3단계 화면 (`stage3-ui` 브랜치)
+
+### 한 일 (`docs/stage3-contract.md` 4장 전체 구현)
+- **비교 탭 줄 메모 (`crates/ide-app/src/editor.rs`, `note_decorations.rs`)**:
+  - `Diff::on_add_annotation`(+ 버튼, 한 줄 또는 여러 줄 선택) → 줄 바로 아래 인라인 `Textarea` 입력창(`⌘↵`/`Ctrl+↵` 저장, `Esc` 취소, 한글 IME 조합 중 단축키 방어).
+  - `Diff::annotations` + `render_annotation`: 저장된 지시를 대상 줄 아래(현재 패치 덩어리 밖 줄이면 파일 상단)에 상태 색·줄 범위·소속 심볼과 함께 카드로 표시하고, 인라인 고치기·확인 완료·지우기 제공.
+- **편집 탭 줄 강조·거터·지시 추가 (`crates/ide-app/src/editor.rs`, `note_decorations.rs`, `keymap.rs`)**:
+  - `NoteLineDecorations`(`LineDecorationProvider`)로 지시가 달린 줄에 상태 우선순위(`바뀜 > 작성 중 > 전송됨 > 확인 완료`)별 배경 강조와 거터 아이콘(`MessageSquare`) 표시. 지시가 없는 파일은 거터를 비워 폭 유지.
+  - 편집기 오른쪽 클릭 메뉴(`Editor::context_menu`) 최상단에 `"L12–L18에 지시 추가"` 추가(기존 복사/붙여넣기 메뉴 유지) + 단축키 `⇧⌘M`/`Ctrl+Shift+M`(`AddNote`) 등록.
+  - 선택 줄(또는 오른쪽 클릭 줄/커서 줄)에 떠 있는 지시 입력 카드(`EditorNotePopup`, 겹치는 기존 지시 미리보기·확인 완료·지우기 포함)와 지시가 있는 파일 상단의 얇은 지시 요약 막대 제공.
+- **지시 기록 도구 창 (`crates/ide-app/src/notes_panel.rs`)**:
+  - 오른쪽 막대 `"지시 기록"` 독립 엔티티 `Entity<NotesPanel>` 구현.
+  - 상태별 그룹 목록(`바뀜 · 다시 볼 것` → `작성 중` → `전송됨` → `확인 완료`), 작성 중 항목 체크 선택(새 지시 자동 체크, 전체 선택/해제), 보낼 에이전트 선택 칩(기본값: `cwd`가 프로젝트 폴더와 일치하는 에이전트 우선, `is_ready()` 우선), `"보내기"` / `"대기열에 넣기"` 버튼, 대기 중 배너·취소, 인라인 고치기·확인 완료·다시 열기·지우기, 항목 클릭 시 해당 파일·줄 이동.
+- **에이전트 창 (`crates/ide-app/src/agents.rs`, `watch_bridge.rs`)**:
+  - `watch_bridge::channel<T>()`를 제네릭으로 일반화해 2초 폴링을 `herdr_client::AgentWatcher::start` 이벤트 감시로 교체.
+  - `blocked`("확인 필요") 에이전트를 주황 테두리·배지 강조로 맨 위에 띄우고, 행 클릭 시 백그라운드 `Client::focus`로 herdr 패인 이동.
+- **워크벤치 통합 (`crates/ide-app/src/main.rs`)**:
+  - `NoteStore`를 `Arc<Mutex<NoteStore>>`로 감싸 모든 `load`/`add`/`set_text`/`set_status`/`remove`/`relocate`/`prepare_send`/`save`를 백그라운드에서 직렬 실행(UI 스레드 블로킹 없음).
+  - 보내기: `prepare_send` → 대상 에이전트 `is_ready()`면 즉시 `Client::prompt`, 바쁘면 IDE 대기열(`send_queue`) 보관 → `AgentWatcher`에서 준비되면 자동 전송. 전송 실패 시 `Draft`로 되돌리고 알림 표시.
+  - `FileEvent::Changed`/`Created`를 300ms 모아 지시가 있는 파일만 백그라운드 `relocate` → `Changed`("바뀜 · 다시 볼 것") 발생 시 오른쪽 막대 `"지시 기록"` 배지와 비교/편집 화면 즉시 갱신.
+- **2단계 작은 점 2개 수정 (`editor.rs`, `main.rs`, `changes_panel.rs`)**:
+  - 검토 완료 직후 비교 탭 헤더 바를 `"검토 완료"`(녹색)로 바꾸고, 상태바의 `ActiveDiffStatus.status_label`을 `None`으로 지워 `"수정"` 글자가 남지 않게 수정.
+  - 변경 도구 창 `"검토 완료"` 버튼에 2단계 인라인 확인 막대(`"바뀐 파일 N개를 지금 시점으로 검토 완료할까요? [확인] [취소]"`) 추가.
+- `AGENTS.md` GPUI 콜백 규칙 전수 점검 완료, 3단계 추가 Lucide 아이콘(`Clock`, `MessageSquarePlus`, `Pencil`, `Send`, `SquareCheck`, `Trash`) 등록 및 전체 40개 아이콘 SVG 로드 테스트 통과.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 39개 전체 통과
+- `cargo test -p ide-app` 33개 전체 통과 (신규 5개: `pick_default_agent`, `format_line_range`, `build_note_row_map` 우선순위 병합, `selection_line_range`, `resolve_diff_range_lines`, 아이콘 40개 로드)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-core`와 `crates/herdr-client`는 일절 수정하지 않음.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `stage3-engine` 실구현 연동 동작 (현재 `stage3-ui`의 `NoteStore`·`AgentWatcher`·`Client::{prompt, focus}`는 `todo!()` 뼈대 상태이며, 샌드박스 Metal 제한으로 직접 창 띄우기 불가).
+- Windows 실기 확인.
+
+### 엔진(`stage3-engine`) 쪽 참고
+- 약속 문서(`docs/stage3-contract.md`) 시그니처 그대로 연결해 두어 병합 시 바로 붙습니다.
+- `NoteStore::for_file(&rel)` / `add(&rel, ...)` / `relocate(&rel, ...)`에는 프로젝트 기준 상대 경로(`PathBuf`)를 넘깁니다. Windows(`\`)와 macOS(`/`)가 섞여도 `NoteStore` 내부에서 구분자를 정규화해 비교해 주시면 `for_file`·`relocate` 매칭이 가장 안전합니다.
+
+### 다음 할 일
+1. Claude가 `stage3-engine` 완료 후 알려 주면 `stage3-ui`에 `git merge stage3-engine`으로 병합하고, 임시 샘플 복사본 기준 3단계 엔진-화면 통합 테스트 추가·확인.
+2. Claude가 실제 창에서 비교 탭 `+` 줄 메모, 편집 탭 거터·오른쪽 클릭·`⇧⌘M` 지시 추가, 지시 기록 창 보내기·대기열·확인 완료, 파일 수정 시 자동 위치 추적(`바뀜 · 다시 볼 것`), `AgentWatcher` + `Client::focus`, 2단계 작은 점 2개(검토 완료 상태바/확인 막대)를 확인.
+
+---
+
 ## 2026-12-01 · Claude · 2단계 실제 창 확인, main에 합침
 
 - 샘플 복사본에서 LLM처럼 파일을 고쳐 확인: 변경 목록 실시간 갱신, 빌드 파일 경고 6개, CP949 비교 화면, 공백만 바뀐 파일 안내, 검토 완료 후 비우기, 비교 화면 줄 클릭 → 그 줄로 파일 열기. 모두 정상.
