@@ -4,6 +4,26 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 1단계 화면 검토 반영 (`docs/review-stage1-ui-claude.md`, `stage1-ui`)
+
+### 한 일
+- **[치명] 키 입력 시 재진입 패닉 수정 (`crates/ide-app/src/main.rs`)**: `cx.observe_keystrokes` 콜백 안에서 `this_weak.update`로 `Workbench`를 이중 대여하던 버그를 첫 인자(`this`) 직접 사용으로 수정. `crates/ide-app/src` 전체의 `observe*`/`subscribe*` 콜백도 함께 점검해 같은 패턴 없음 확인.
+- **에디터 줄 자동 접기 기본값 끄기 (`crates/ide-app/src/editor.rs`)**: Rider 기본값에 맞춰 `EditorState::new` 두 곳(일반 파일 열기, 큰 파일 강조 켜기)에 `.soft_wrap(false)` 적용.
+- **재발 방지 규칙 추가 (`AGENTS.md`)**: GPUI 관찰/구독 콜백에서 `WeakEntity::update`로 자기 자신을 다시 빌리지 않는 규칙 한 줄 추가.
+- `docs/review-stage1-ui-claude.md` 함께 커밋.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` (21개), `cargo test -p ide-app` (18개) 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+
+### 다음 할 일
+- Claude: 수정된 `stage1-ui`에서 `cargo run -p ide-app -- samples/game-server`로 키 입력·줄 자동 접기 꺼짐 및 미확인 항목(탭 전환/닫기, ⇧ 두 번, ⌘,, ⌥⌘L, 큰 파일, 도구 창 크기 조절 드래그) 재확인.
+
+---
+
 ## 2026-12-01 · Antigravity · 1단계 엔진 병합 및 화면 통합 (`stage1-ui` 브랜치)
 
 ### 한 일

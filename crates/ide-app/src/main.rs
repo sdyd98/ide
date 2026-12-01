@@ -164,15 +164,13 @@ impl Workbench {
         ));
 
         // 일반 키가 입력되면 단독 Shift 두 번 시퀀스를 즉시 취소한다.
-        let this_weak = cx.weak_entity();
+        // `observe_keystrokes` 콜백은 이미 `Workbench`를 빌린 상태이므로 첫 인자(`this`)를 그대로 쓴다.
         let window_handle = window.window_handle();
-        subscriptions.push(cx.observe_keystrokes(move |_, _, win, cx| {
+        subscriptions.push(cx.observe_keystrokes(move |this, _, win, _| {
             if win.window_handle() != window_handle {
                 return;
             }
-            let _ = this_weak.update(cx, |this, _| {
-                this.double_shift.on_keystroke();
-            });
+            this.double_shift.on_keystroke();
         }));
 
         window.focus(&focus_handle, cx);

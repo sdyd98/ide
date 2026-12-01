@@ -242,6 +242,7 @@ impl EditorWorkspace {
             EditorState::new(window, cx)
                 .language(lang)
                 .line_number(true)
+                .soft_wrap(false)
                 .folding(!is_large)
                 .default_value(content)
         });
@@ -520,6 +521,7 @@ impl EditorWorkspace {
             EditorState::new(window, cx)
                 .language(lang)
                 .line_number(true)
+                .soft_wrap(false)
                 .folding(true)
                 .default_value(text)
         });
