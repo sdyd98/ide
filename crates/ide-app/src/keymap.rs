@@ -1,7 +1,7 @@
-//! Rider의 Visual Studio 키맵 (docs/plan.md 3-8, docs/decisions.md).
+//! Rider 키맵 (docs/plan.md 3-8, docs/decisions.md, docs/stage4-contract.md 5장).
 //!
 //! 화면에 보여 주는 단축키 안내 문구와 실제 GPUI 키 바인딩을 이 파일 한 곳에서 만든다.
-//! macOS는 Windows Visual Studio 키맵에서 `Ctrl → ⌘`, `Alt → ⌥`로만 바꾼 규칙을 따른다.
+//! macOS는 Windows 값에서 `Ctrl → ⌘`, `Alt → ⌥`로만 바꾼 규칙을 따른다.
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ pub const WORKBENCH_CONTEXT: &str = "Workbench";
 actions!(
     ide,
     [
-        /// 어디서나 검색 (⇧ 두 번). 1단계에서는 파일 검색을 연다.
+        /// 어디서나 검색 (⇧ 두 번). 파일·심볼·명령을 함께 찾는다.
         SearchEverywhere,
         /// 파일로 이동 (⇧⌘T / Ctrl+Shift+T).
         GoToFile,
@@ -33,6 +33,32 @@ actions!(
         AddNote,
         /// 팝업 닫기 / 에디터로 포커스 복귀 (Esc).
         FocusEditor,
+        /// 정의로 이동 (F12, ⌘/Ctrl+클릭).
+        GoToDefinition,
+        /// 참조 찾기 → 아래 찾기 도구 창 (⇧F12 / Shift+F12).
+        FindUsages,
+        /// 사용처 팝업 (⇧⌥F / Shift+Alt+F).
+        ShowUsages,
+        /// 호출하는 곳 → 찾기 도구 창 (⌥⌘F / Ctrl+Alt+F).
+        ShowIncomingCalls,
+        /// 파일 멤버로 이동 팝업 (⌥\ / Alt+\).
+        FileStructurePopup,
+        /// 구조 도구 창 열고 닫기 (⌥⌘T / Ctrl+Alt+T).
+        ToggleStructurePanel,
+        /// 심볼로 이동 (⌥⌘; / Ctrl+Alt+;).
+        GoToSymbol,
+        /// 클래스로 이동 (⌥⌘K / Ctrl+Alt+K).
+        GoToClass,
+        /// 헤더↔소스 전환 (⌥O / Alt+O).
+        SwitchHeaderSource,
+        /// 뒤로 이동 (⌘- / Ctrl+- / 마우스 4번 버튼).
+        NavigateBack,
+        /// 앞으로 이동 (⇧⌘- / Ctrl+Shift+- / 마우스 5번 버튼).
+        NavigateForward,
+        /// 찾기 도구 창 열고 닫기 (⌥3 / Alt+3).
+        ToggleFindPanel,
+        /// 매크로 무시 목록(`.ide/macros.txt`) 열기.
+        OpenMacroRules,
     ]
 );
 
@@ -49,6 +75,18 @@ pub enum ShortcutId {
     CloseTab,
     AddNote,
     FocusEditor,
+    GoToDefinition,
+    FindUsages,
+    ShowUsages,
+    ShowIncomingCalls,
+    FileStructurePopup,
+    ToggleStructurePanel,
+    GoToSymbol,
+    GoToClass,
+    SwitchHeaderSource,
+    NavigateBack,
+    NavigateForward,
+    ToggleFindPanel,
 }
 
 /// 단축키 하나의 정의(표시 이름, macOS/Windows 표기, GPUI 키 바인딩 문자열).
@@ -61,9 +99,12 @@ pub struct ShortcutSpec {
     /// GPUI `KeyBinding` 문자열. 단독 `Shift` 두 번처럼 일반 바인딩이 아닌 경우 `None`.
     pub mac_binding: Option<&'static str>,
     pub win_binding: Option<&'static str>,
+    /// 키보드 레이아웃 차이(예: Shift+- → `_`)를 함께 잡기 위한 보조 바인딩.
+    pub mac_alt_binding: Option<&'static str>,
+    pub win_alt_binding: Option<&'static str>,
 }
 
-/// 1단계 단축키 단일 출처 표.
+/// 워크벤치 단축키 단일 출처 표.
 pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutId::SearchEverywhere,
@@ -72,6 +113,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Shift 두 번",
         mac_binding: None,
         win_binding: None,
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::GoToFile,
@@ -80,6 +123,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Ctrl+Shift+T",
         mac_binding: Some("cmd-shift-t"),
         win_binding: Some("ctrl-shift-t"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::RecentFiles,
@@ -88,6 +133,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Ctrl+,",
         mac_binding: Some("cmd-,"),
         win_binding: Some("ctrl-,"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::ToggleProjectPanel,
@@ -96,6 +143,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Ctrl+Alt+L",
         mac_binding: Some("cmd-alt-l"),
         win_binding: Some("ctrl-alt-l"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::LocateCurrentFile,
@@ -104,6 +153,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Alt+Shift+L",
         mac_binding: Some("alt-shift-l"),
         win_binding: Some("alt-shift-l"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::OpenProject,
@@ -112,6 +163,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Ctrl+O",
         mac_binding: Some("cmd-o"),
         win_binding: Some("ctrl-o"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::SaveFile,
@@ -120,6 +173,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Ctrl+S",
         mac_binding: Some("cmd-s"),
         win_binding: Some("ctrl-s"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::CloseTab,
@@ -128,6 +183,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Ctrl+F4",
         mac_binding: Some("cmd-w"),
         win_binding: Some("ctrl-f4"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::AddNote,
@@ -136,6 +193,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Ctrl+Shift+M",
         mac_binding: Some("cmd-shift-m"),
         win_binding: Some("ctrl-shift-m"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::FocusEditor,
@@ -144,6 +203,130 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Esc",
         mac_binding: Some("escape"),
         win_binding: Some("escape"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    // 4단계 탐색 단축키 (docs/stage4-contract.md 5장: 사용자 Rider 구성 기준)
+    ShortcutSpec {
+        id: ShortcutId::GoToDefinition,
+        label: "정의로 이동",
+        mac_display: "F12",
+        win_display: "F12",
+        mac_binding: Some("f12"),
+        win_binding: Some("f12"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::FindUsages,
+        label: "참조 찾기",
+        mac_display: "⇧F12",
+        win_display: "Shift+F12",
+        mac_binding: Some("shift-f12"),
+        win_binding: Some("shift-f12"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::ShowUsages,
+        label: "사용처 팝업",
+        mac_display: "⇧⌥F",
+        win_display: "Shift+Alt+F",
+        mac_binding: Some("alt-shift-f"),
+        win_binding: Some("alt-shift-f"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::ShowIncomingCalls,
+        label: "호출하는 곳",
+        mac_display: "⌥⌘F",
+        win_display: "Ctrl+Alt+F",
+        mac_binding: Some("cmd-alt-f"),
+        win_binding: Some("ctrl-alt-f"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::FileStructurePopup,
+        label: "파일 멤버로 이동",
+        mac_display: "⌥\\",
+        win_display: "Alt+\\",
+        mac_binding: Some("alt-\\"),
+        win_binding: Some("alt-\\"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::ToggleStructurePanel,
+        label: "구조 창",
+        mac_display: "⌥⌘T",
+        win_display: "Ctrl+Alt+T",
+        mac_binding: Some("cmd-alt-t"),
+        win_binding: Some("ctrl-alt-t"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::GoToSymbol,
+        label: "심볼로 이동",
+        mac_display: "⌥⌘;",
+        win_display: "Ctrl+Alt+;",
+        mac_binding: Some("cmd-alt-;"),
+        win_binding: Some("ctrl-alt-;"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::GoToClass,
+        label: "클래스로 이동",
+        mac_display: "⌥⌘K",
+        win_display: "Ctrl+Alt+K",
+        mac_binding: Some("cmd-alt-k"),
+        win_binding: Some("ctrl-alt-k"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::SwitchHeaderSource,
+        label: "헤더↔소스 전환",
+        mac_display: "⌥O",
+        win_display: "Alt+O",
+        mac_binding: Some("alt-o"),
+        win_binding: Some("alt-o"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::NavigateBack,
+        label: "뒤로",
+        mac_display: "⌘-",
+        win_display: "Ctrl+-",
+        mac_binding: Some("cmd--"),
+        win_binding: Some("ctrl--"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::NavigateForward,
+        label: "앞으로",
+        mac_display: "⇧⌘-",
+        win_display: "Ctrl+Shift+-",
+        // GPUI는 macOS·Windows US 자판에서 Shift+-를 key="_"(shift=false)로 전달하므로 둘 다 등록한다.
+        mac_binding: Some("cmd-_"),
+        win_binding: Some("ctrl-_"),
+        mac_alt_binding: Some("cmd-shift--"),
+        win_alt_binding: Some("ctrl-shift--"),
+    },
+    ShortcutSpec {
+        id: ShortcutId::ToggleFindPanel,
+        label: "찾기 창",
+        mac_display: "⌥3",
+        win_display: "Alt+3",
+        mac_binding: Some("alt-3"),
+        win_binding: Some("alt-3"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
     },
 ];
 
@@ -151,6 +334,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
 pub const EMPTY_EDITOR_HINTS: &[ShortcutId] = &[
     ShortcutId::SearchEverywhere,
     ShortcutId::GoToFile,
+    ShortcutId::GoToSymbol,
+    ShortcutId::GoToClass,
     ShortcutId::RecentFiles,
     ShortcutId::ToggleProjectPanel,
     ShortcutId::OpenProject,
@@ -166,12 +351,21 @@ impl ShortcutSpec {
         }
     }
 
-    /// 현재 OS에 맞는 GPUI 바인딩 문자열.
+    /// 현재 OS에 맞는 주 GPUI 바인딩 문자열.
     pub fn binding(&self) -> Option<&'static str> {
         if cfg!(target_os = "macos") {
             self.mac_binding
         } else {
             self.win_binding
+        }
+    }
+
+    /// 현재 OS에 맞는 보조 GPUI 바인딩 문자열.
+    pub fn alt_binding(&self) -> Option<&'static str> {
+        if cfg!(target_os = "macos") {
+            self.mac_alt_binding
+        } else {
+            self.win_alt_binding
         }
     }
 }
@@ -194,27 +388,52 @@ pub fn tooltip_with_shortcut(name: &str, id: ShortcutId) -> String {
     format!("{name} ({})", display(id))
 }
 
+fn make_binding(
+    id: ShortcutId,
+    keys: &'static str,
+    ctx: Option<&'static str>,
+) -> Option<KeyBinding> {
+    Some(match id {
+        ShortcutId::SearchEverywhere => return None,
+        ShortcutId::GoToFile => KeyBinding::new(keys, GoToFile, ctx),
+        ShortcutId::RecentFiles => KeyBinding::new(keys, RecentFiles, ctx),
+        ShortcutId::ToggleProjectPanel => KeyBinding::new(keys, ToggleProjectPanel, ctx),
+        ShortcutId::LocateCurrentFile => KeyBinding::new(keys, LocateCurrentFile, ctx),
+        ShortcutId::OpenProject => KeyBinding::new(keys, OpenProject, ctx),
+        ShortcutId::SaveFile => KeyBinding::new(keys, SaveFile, ctx),
+        ShortcutId::CloseTab => KeyBinding::new(keys, CloseTab, ctx),
+        ShortcutId::AddNote => KeyBinding::new(keys, AddNote, ctx),
+        ShortcutId::FocusEditor => KeyBinding::new(keys, FocusEditor, ctx),
+        ShortcutId::GoToDefinition => KeyBinding::new(keys, GoToDefinition, ctx),
+        ShortcutId::FindUsages => KeyBinding::new(keys, FindUsages, ctx),
+        ShortcutId::ShowUsages => KeyBinding::new(keys, ShowUsages, ctx),
+        ShortcutId::ShowIncomingCalls => KeyBinding::new(keys, ShowIncomingCalls, ctx),
+        ShortcutId::FileStructurePopup => KeyBinding::new(keys, FileStructurePopup, ctx),
+        ShortcutId::ToggleStructurePanel => KeyBinding::new(keys, ToggleStructurePanel, ctx),
+        ShortcutId::GoToSymbol => KeyBinding::new(keys, GoToSymbol, ctx),
+        ShortcutId::GoToClass => KeyBinding::new(keys, GoToClass, ctx),
+        ShortcutId::SwitchHeaderSource => KeyBinding::new(keys, SwitchHeaderSource, ctx),
+        ShortcutId::NavigateBack => KeyBinding::new(keys, NavigateBack, ctx),
+        ShortcutId::NavigateForward => KeyBinding::new(keys, NavigateForward, ctx),
+        ShortcutId::ToggleFindPanel => KeyBinding::new(keys, ToggleFindPanel, ctx),
+    })
+}
+
 /// 워크벤치 단축키를 GPUI에 등록한다. 앱 시작 시 한 번 부른다.
 pub fn init(cx: &mut App) {
     let ctx = Some(WORKBENCH_CONTEXT);
     let mut bindings = Vec::new();
     for item in SHORTCUTS {
-        let Some(keys) = item.binding() else {
-            continue;
-        };
-        let binding = match item.id {
-            ShortcutId::SearchEverywhere => continue,
-            ShortcutId::GoToFile => KeyBinding::new(keys, GoToFile, ctx),
-            ShortcutId::RecentFiles => KeyBinding::new(keys, RecentFiles, ctx),
-            ShortcutId::ToggleProjectPanel => KeyBinding::new(keys, ToggleProjectPanel, ctx),
-            ShortcutId::LocateCurrentFile => KeyBinding::new(keys, LocateCurrentFile, ctx),
-            ShortcutId::OpenProject => KeyBinding::new(keys, OpenProject, ctx),
-            ShortcutId::SaveFile => KeyBinding::new(keys, SaveFile, ctx),
-            ShortcutId::CloseTab => KeyBinding::new(keys, CloseTab, ctx),
-            ShortcutId::AddNote => KeyBinding::new(keys, AddNote, ctx),
-            ShortcutId::FocusEditor => KeyBinding::new(keys, FocusEditor, ctx),
-        };
-        bindings.push(binding);
+        if let Some(keys) = item.binding()
+            && let Some(binding) = make_binding(item.id, keys, ctx)
+        {
+            bindings.push(binding);
+        }
+        if let Some(keys) = item.alt_binding()
+            && let Some(binding) = make_binding(item.id, keys, ctx)
+        {
+            bindings.push(binding);
+        }
     }
     cx.bind_keys(bindings);
 }
@@ -338,13 +557,34 @@ mod tests {
     #[test]
     fn all_binding_strings_parse_for_both_platforms() {
         for item in SHORTCUTS {
-            if let Some(k) = item.mac_binding {
-                Keystroke::parse(k).unwrap_or_else(|e| panic!("macOS 키 오류 ({k}): {e}"));
-            }
-            if let Some(k) = item.win_binding {
-                Keystroke::parse(k).unwrap_or_else(|e| panic!("Windows 키 오류 ({k}): {e}"));
+            for k in [
+                item.mac_binding,
+                item.win_binding,
+                item.mac_alt_binding,
+                item.win_alt_binding,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                Keystroke::parse(k).unwrap_or_else(|e| panic!("키 오류 ({k}): {e}"));
             }
         }
+        // 4단계 특수 기호 조합(앞으로/뒤로/파일 멤버/심볼)이 기대한 key·modifiers로 해석되는지 검증한다.
+        let back_mac = Keystroke::parse("cmd--").unwrap();
+        assert!(back_mac.modifiers.platform && !back_mac.modifiers.shift);
+        assert_eq!(back_mac.key, "-");
+
+        let fwd_mac = Keystroke::parse("cmd-_").unwrap();
+        assert!(fwd_mac.modifiers.platform && !fwd_mac.modifiers.shift);
+        assert_eq!(fwd_mac.key, "_");
+
+        let structure_key = Keystroke::parse("alt-\\").unwrap();
+        assert!(structure_key.modifiers.alt);
+        assert_eq!(structure_key.key, "\\");
+
+        let sym_key = Keystroke::parse("cmd-alt-;").unwrap();
+        assert!(sym_key.modifiers.platform && sym_key.modifiers.alt);
+        assert_eq!(sym_key.key, ";");
     }
 
     #[test]
