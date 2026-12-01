@@ -4,6 +4,119 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 1단계 화면 검토 반영 (`docs/review-stage1-ui-claude.md`, `stage1-ui`)
+
+### 한 일
+- **[치명] 키 입력 시 재진입 패닉 수정 (`crates/ide-app/src/main.rs`)**: `cx.observe_keystrokes` 콜백 안에서 `this_weak.update`로 `Workbench`를 이중 대여하던 버그를 첫 인자(`this`) 직접 사용으로 수정. `crates/ide-app/src` 전체의 `observe*`/`subscribe*` 콜백도 함께 점검해 같은 패턴 없음 확인.
+- **에디터 줄 자동 접기 기본값 끄기 (`crates/ide-app/src/editor.rs`)**: Rider 기본값에 맞춰 `EditorState::new` 두 곳(일반 파일 열기, 큰 파일 강조 켜기)에 `.soft_wrap(false)` 적용.
+- **재발 방지 규칙 추가 (`AGENTS.md`)**: GPUI 관찰/구독 콜백에서 `WeakEntity::update`로 자기 자신을 다시 빌리지 않는 규칙 한 줄 추가.
+- `docs/review-stage1-ui-claude.md` 함께 커밋.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` (21개), `cargo test -p ide-app` (18개) 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+
+### 다음 할 일
+- Claude: 수정된 `stage1-ui`에서 `cargo run -p ide-app -- samples/game-server`로 키 입력·줄 자동 접기 꺼짐 및 미확인 항목(탭 전환/닫기, ⇧ 두 번, ⌘,, ⌥⌘L, 큰 파일, 도구 창 크기 조절 드래그) 재확인.
+
+---
+
+## 2026-12-01 · Antigravity · 1단계 엔진 병합 및 화면 통합 (`stage1-ui` 브랜치)
+
+### 한 일
+- `stage1-engine`(`13db3c3`)을 `stage1-ui`에 병합(`d4f5efa`, `docs/handoff.md` 양쪽 기록 유지).
+- 엔진 쪽 안내 사항 반영 (`crates/ide-app`만 수정):
+  - `FileEvent::Created`도 열린 파일이면 `editor.handle_external_change`로 자동 리로드 (임시 파일 바꿔치기 저장 대응).
+  - `FileIndex::paths()`(정렬됨)에 `binary_search`로 이미 색인된 파일의 덮어쓰기 `Created` 이벤트에서는 불필요한 전체 프로젝트 재색인을 건너뛰도록 최적화.
+  - `editor.rs` 자동 리로드 시 디스크 내용과 형식(인코딩·줄바꿈·lossy)이 현재 버퍼와 같으면 `set_value`를 생략해 불필요한 깜빡임/Undo 초기화 방지.
+  - `SaveError`·`WatchError`의 `Display` 구현 직접 활용.
+  - `samples/game-server`를 `ide-core` 실구현으로 열어 `scan_files`·`search`·CP949(`OldItem.cpp`)·UTF-8 BOM(`Config.h`)을 함께 확인하는 통합 테스트(`opens_sample_game_server_with_engine`) 추가.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 21개 전체 통과
+- `cargo test -p ide-app` 18개 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- 앞서 남긴 엔진 요청 중 경로 정규화(`canonicalize` + 절대 경로), `Display` 구현은 모두 이미 충족된 것 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app -- samples/game-server`): 샌드박스 Metal 제한으로 직접 창은 못 띄움.
+- Windows 실기 확인.
+
+### 다음 할 일
+1. 사용자 또는 Claude: `stage1-ui`에서 `cargo run -p ide-app -- samples/game-server`로 파일 트리, CP949/BOM/10만 줄 파일 열기·저장, `⇧ 두 번`·`⇧⌘T`·`⌘,`·`⌥⌘L`·`⌥⇧L` 단축키, 외부 파일 수정 시 자동 리로드 육안 확인.
+2. Claude의 `stage1-ui` 검토 및 Antigravity의 `stage1-engine` 검토 후 사용자 확인 받아 `main` 병합.
+
+---
+
+## 2026-12-01 · Antigravity · 1단계 화면 (`stage1-ui` 브랜치)
+
+### 한 일
+- **구조 정비 (`4fe7fa8`)**:
+  - `crates/ide-app/src/keymap.rs`: Rider Visual Studio 키맵(macOS는 Ctrl→⌘, Alt→⌥) 단일 출처 표, GPUI 액션·바인딩 등록, 단독 `Shift` 두 번 감지기(`DoubleShiftTracker`, IME 조합·Windows 키 반복 방어 포함).
+  - `crates/ide-app/src/agents.rs`: `Entity<AgentsPanel>` 독립 엔티티 분리. 폴링 `Task`를 자체 소유하고, 상태바 요약이나 확인 필요 배지가 바뀔 때만 `AgentsSummaryChanged` 이벤트로 `Workbench`에 알림.
+  - `crates/ide-app/src/main.rs`: `gpui-component`의 `h_resizable`/`v_resizable`(`.fixed()` 사이드바·하단 패널)로 도구 창 크기 조절, 툴바 클릭 요소의 Windows `TitleBar` 드래그 충돌 방지(`on_mouse_down` `prevent_default`), `FocusHandle`·`key_context` 연결.
+- **1단계 화면 전체 구현 (`ide-core` 약속 연결)**:
+  - `crates/ide-app/src/project_tree.rs`: `Entity<ProjectPanel>` — `list_dir` 지연 로딩 트리, 현재 파일 위치 찾기(`⌥⇧L` / `Alt+Shift+L`), 새로고침, 감시 이벤트(`Created`/`Removed`) 반영.
+  - `crates/ide-app/src/editor.rs`: `Entity<EditorWorkspace>` — 멀티 탭, Visual Assist C++ 강조(`.h`/`.inl`/`.ipp` 포함), `text::{load, save}` 백그라운드 처리, `is_lossy` 읽기 전용 보호 + 알림 배너, 1MB 이상 큰 파일 강조·접기 끄기 + "강조 켜기" 토글 + 열기 시간 계측, 외부 변경 시 포커스 미탈취 조용한 자동 리로드(커서·스크롤 유지) / 편집 중 알림 배너, 탭 닫을 때 `EditorState` 즉시 해제.
+  - `crates/ide-app/src/quick_open.rs`: `Entity<QuickOpenModal>` — 어디서나 검색(`⇧ 두 번`), 파일로 이동(`⇧⌘T`/`Ctrl+Shift+T`), 최근 파일(`⌘,`/`Ctrl+,`), `FileMatch.indices` 일치 글자 강조, `capture_key_down`으로 입력창 포커스 중 `↑`/`↓`/`Esc` 처리(IME 조합 중 제외).
+  - `crates/ide-app/src/watch_bridge.rs`: 추가 크레이트 없는 `Waker` 기반 `ProjectWatcher` → GPUI 비동기 채널.
+  - `crates/ide-app/src/main.rs`: 네이티브 폴더 선택(`prompt_for_paths`) + CLI 인자(`ide <폴더>`) 지원, 백그라운드 `scan_files` 색인 및 `ProjectWatcher` 루프, 상태바(상대 경로 · `줄:열` · 줄바꿈 · 인코딩 · herdr).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 17개 전체 통과 (`keymap` 6, `project_tree` 2, `editor` 2, `quick_open` 2, `watch_bridge` 1, `agents` 1, `theme` 1, `syntax` 2)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-core`, `crates/herdr-client`는 일절 수정하지 않음.
+
+### 확인 못 한 것
+- **실제 창 띄우기 (`cargo run -p ide-app`)**: 샌드박스에서 Metal GPU / WindowServer 접근이 제한되어 육안 확인은 못 함.
+- **`ide-core` 실구현(`stage1-engine`) 통합 동작**: 현재 브랜치의 `ide-core`는 `todo!()` 상태라, 폴더를 실제로 열기 전(빈 상태·도구 창 리사이즈·빠른 열기 모달 열기/닫기)까지만 실행 가능. `stage1-engine`과 합친 뒤 `samples/game-server`로 전체 시나리오 확인 필요.
+- **Windows 실기 확인**.
+
+### 엔진(`ide-core`, `stage1-engine`) 쪽 요청 및 약속 확인 사항
+1. **`DirEntry.path`와 `FileEvent` 경로 기준 통일**: `docs/stage1-contract.md`에 `FileMatch.path`는 상대 경로로 명시돼 있지만, `DirEntry.path`와 `FileEvent::{Changed, Created, Removed}(PathBuf)`의 절대/상대 여부는 적혀 있지 않습니다. 화면 쪽은 `resolve_path`로 둘 다 수용하게 방어해 두었으나, **`Project::root()`와 같은 기준의 절대 경로(정규화 일치)**로 통일해 주시면 열린 탭 비교(`==`)와 감시 매칭이 가장 안전합니다.
+2. **경로 정규화 일치 (macOS `/var`↔`/private/var`, Windows `\\?\`)**: `Project::open`이 `canonicalize`를 한다면 `ProjectWatcher`가 넘기는 경로도 같은 형식으로 맞춰 주셔야 자동 리로드 경로 매칭이 안 어긋납니다.
+3. **오류 타입 `Display` (선택)**: `EncodeError`, `SaveError`, `WatchError`에 `Display` / `Error` 구현이 있으면 깔끔합니다(현재 화면은 `match`로 직접 한국어 문구를 만들어 두고 있어 급하지는 않습니다).
+4. **바이너리 파일 방어 (선택)**: 트리에서 `.pdb`/`.exe`/`.png` 같은 바이너리 파일을 눌렀을 때 현재 화면은 `decoded.text.contains('\0')`로 막고 있습니다. 대용량 바이너리를 통째로 CP949 디코딩하기 전에 `ide-core`에서 막을지 통합 때 함께 보면 좋겠습니다.
+
+### 다음 할 일
+1. 사용자 또는 Claude: `stage1-ui`에서 `cargo run -p ide-app`으로 도구 창 크기 조절, 툴바 버튼, `⇧ 두 번`/`⇧⌘T`/`⌘,` 팝업 육안 확인.
+2. `stage1-engine` 완료 후 두 브랜치 상호 검토 및 통합 테스트(`samples/game-server` 열기, CP949/UTF-8 BOM/큰 파일, 자동 리로드, 빠른 파일 열기).
+
+---
+
+## 2026-12-01 · Claude · 1단계 엔진 (`stage1-engine` 브랜치)
+
+### 한 일 (약속 문서 `docs/stage1-contract.md` 2장 그대로)
+- `ide-core::text`: 인코딩 감지(BOM UTF-8/UTF-16 LE/BE → UTF-8 → CP949), 깨진 글자 → `is_lossy()`(저장 거부), 줄바꿈 LF 통일과 복원(CRLF, 혼합은 고치지 않은 줄의 원래 줄바꿈 유지), 임시 파일에 쓰고 바꿔치기 저장(권한 유지). CP949로 못 쓰는 글자는 줄 번호와 함께 오류.
+- `ide-core::project`: 프로젝트 열기, `list_dir`(한 단계, 폴더 먼저, 대소문자 무시 이름순), 무시 규칙(항상 무시 목록 + `.gitignore` + `.git/info/exclude`), `scan_files`, 퍼지 검색(`search`, 강조 위치 포함).
+- `ide-core::watch`: 100ms 묶음 파일 감시, 무시 경로 제외, 이름 바꾸기는 Removed + Created.
+- `crates/ide-core/examples/scan_bench.rs`: 목록·검색 속도 재기.
+
+### 확인한 것
+- `ide-core` 테스트 21개 통과 (샘플 게임 서버의 CP949 파일 그대로 저장 시 바이트 동일 포함). 감시 테스트 반복 실행도 통과.
+- clippy (macOS, Windows 대상) 통과.
+- 속도 (release): 파일 42,904개 폴더 목록 263ms, 검색 한 번 2~7ms.
+
+### 화면 쪽에 알릴 것
+- **열린 파일에 `FileEvent::Created`가 와도 다시 읽기** (저장 방식에 따라 Changed 대신 Created가 옴). `watch.rs` 모듈 설명 참고.
+- `FileIndex::paths()`와 `FileIndex::from_paths()`를 추가로 열어 둠 (약속 문서에 없던 것, 쓸 일 있으면 사용).
+- `ALWAYS_IGNORED`는 공개 상수. 상태바·설정 화면에서 보여 줄 수 있음.
+
+### 확인 못 한 것
+- Windows 실기 (파일 감시는 Windows에서 ReadDirectoryChangesW를 쓴다).
+- 실제 게임 서버 규모에서의 속도 (`scan_bench`로 재면 됨).
+
+---
+
 ## 2026-12-01 · Claude · 스파이크 검토 반영 (`docs/review-spike-antigravity.md`)
 
 | # | 지적 | 처리 |

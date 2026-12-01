@@ -2,28 +2,54 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 //! IDE 작업 창. 배치는 Rider New UI를 따른다 (docs/plan.md 3-8):
-//! 위 툴바 / 왼쪽·오른쪽 도구 창 막대 / 가운데 에디터 / 아래 도구 창 / 상태바.
-//!
-//! 0단계에서 실제로 동작하는 것은 오른쪽 "에이전트" 도구 창(herdr 연결)과 도구 창 열고 닫기뿐이다.
-//! 나머지 도구 창은 어느 단계에서 채워지는지 안내만 한다.
+//! 위 툴바 / 왼쪽·오른쪽 도구 창 막대 / 크기 조절 가능한 도구 창 / 가운데 에디터 / 아래 도구 창 / 상태바.
 
 mod agents;
+mod editor;
+mod keymap;
+mod project_tree;
+mod quick_open;
 mod syntax;
 mod theme;
+mod watch_bridge;
 
-use std::time::Instant;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::{prelude::*, *};
-use herdr_client::Client;
+use ide_core::project::{FileIndex, Project};
+use ide_core::watch::{FileEvent, ProjectWatcher};
 
-use agents::Agents;
+use agents::{AgentsPanel, AgentsSummaryChanged};
+use editor::{EditorWorkspace, EditorWorkspaceEvent};
+use keymap::{
+    CloseTab, DoubleShiftTracker, FocusEditor, GoToFile, LocateCurrentFile, OpenProject,
+    RecentFiles, SaveFile, SearchEverywhere, ShortcutId, ToggleProjectPanel,
+};
+use project_tree::{ProjectPanel, ProjectPanelEvent};
+use quick_open::{QuickOpenEvent, QuickOpenModal, QuickOpenMode};
 use theme::*;
 
 // 기본 아이콘 묶음에 없는 Lucide 아이콘만 골라서 넣는다 (gpui-kit-assets 안내 방식).
-gpui_kit::assets::icon_assets!(ExtraIcons, [FileDiff, ListTree, Hammer, MessageSquare]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Crosshair,
+        FileCode,
+        FileDiff,
+        GitBranch,
+        Hammer,
+        ListTree,
+        Lock,
+        MessageSquare,
+        Save
+    ]
+);
 
 /// 기본 아이콘 + 추가 아이콘.
 struct AppAssets;
@@ -68,44 +94,525 @@ enum RightTool {
 }
 
 struct Workbench {
+    focus_handle: FocusHandle,
     left: Option<LeftTool>,
     bottom: Option<BottomTool>,
     right: Option<RightTool>,
-    agents: Agents,
-    _poll: Task<()>,
+    h_split: Entity<ResizableState>,
+    v_split: Entity<ResizableState>,
+    project_panel: Entity<ProjectPanel>,
+    editor: Entity<EditorWorkspace>,
+    agents: Entity<AgentsPanel>,
+    quick_open: Option<Entity<QuickOpenModal>>,
+    _quick_open_sub: Option<Subscription>,
+    project: Option<Project>,
+    project_generation: u64,
+    file_index: Option<Arc<FileIndex>>,
+    indexing: bool,
+    rescan_pending: bool,
+    /// 감시 중인 프로젝트 핸들. 프로젝트가 바뀌면 이전 핸들이 drop되어 감시가 멈춘다.
+    _watcher: Option<ProjectWatcher>,
+    _watch_task: Option<Task<()>>,
+    /// 프로젝트 열기·감시 시작 실패 등 짧은 상태 안내.
+    status_notice: Option<String>,
+    double_shift: DoubleShiftTracker,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Workbench {
-    fn new(launched: Instant, cx: &mut Context<Self>) -> Self {
-        let poll = cx.spawn(async move |this, cx| {
-            let mut client: Option<Client> = None;
-            loop {
-                let fetched = cx
-                    .background_executor()
-                    .spawn(async move { agents::fetch(client) })
-                    .await;
-                client = fetched.client.clone();
-                let alive = this.update(cx, |view, cx| {
-                    if view.agents.apply(fetched) {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
+    fn new(
+        launched: Instant,
+        initial_dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let h_split = cx.new(|_| ResizableState::default());
+        let v_split = cx.new(|_| ResizableState::default());
+        let project_panel = cx.new(|_| ProjectPanel::new());
+        let editor = cx.new(|_| EditorWorkspace::new());
+        let agents = cx.new(|cx| AgentsPanel::new(launched, cx));
+
+        let mut subscriptions = Vec::new();
+        // 에이전트 목록의 상태 요약/확인 필요 배지가 바뀔 때만 워크벤치를 갱신한다.
+        subscriptions.push(
+            cx.subscribe(&agents, |_this, _, _: &AgentsSummaryChanged, cx| {
+                cx.notify();
+            }),
+        );
+        // 에디터의 상태바 정보(경로, 줄:열, 인코딩, 줄바꿈)가 바뀔 때만 워크벤치를 갱신한다.
+        subscriptions.push(
+            cx.subscribe(&editor, |_this, _, _: &EditorWorkspaceEvent, cx| {
+                cx.notify();
+            }),
+        );
+        // 프로젝트 트리 이벤트 처리.
+        subscriptions.push(cx.subscribe_in(
+            &project_panel,
+            window,
+            |this, _, event: &ProjectPanelEvent, window, cx| match event {
+                ProjectPanelEvent::OpenFile(path) => {
+                    this.open_file_in_editor(path.clone(), window, cx);
                 }
-                cx.background_executor().timer(agents::POLL_INTERVAL).await;
+                ProjectPanelEvent::RequestOpenProject => {
+                    this.on_open_project(&OpenProject, window, cx);
+                }
+                ProjectPanelEvent::RequestLocateCurrentFile => {
+                    this.on_locate_current_file(&LocateCurrentFile, window, cx);
+                }
+            },
+        ));
+
+        // 일반 키가 입력되면 단독 Shift 두 번 시퀀스를 즉시 취소한다.
+        // `observe_keystrokes` 콜백은 이미 `Workbench`를 빌린 상태이므로 첫 인자(`this`)를 그대로 쓴다.
+        let window_handle = window.window_handle();
+        subscriptions.push(cx.observe_keystrokes(move |this, _, win, _| {
+            if win.window_handle() != window_handle {
+                return;
             }
-        });
-        Self {
+            this.double_shift.on_keystroke();
+        }));
+
+        window.focus(&focus_handle, cx);
+
+        let mut wb = Self {
+            focus_handle,
             left: Some(LeftTool::Project),
             bottom: None,
             right: Some(RightTool::Agents),
-            agents: Agents::new(launched),
-            _poll: poll,
+            h_split,
+            v_split,
+            project_panel,
+            editor,
+            agents,
+            quick_open: None,
+            _quick_open_sub: None,
+            project: None,
+            project_generation: 0,
+            file_index: None,
+            indexing: false,
+            rescan_pending: false,
+            _watcher: None,
+            _watch_task: None,
+            status_notice: None,
+            double_shift: DoubleShiftTracker::new(),
+            _subscriptions: subscriptions,
+        };
+
+        if let Some(dir) = initial_dir {
+            wb.open_project_path(dir, window, cx);
+        }
+
+        wb
+    }
+
+    fn is_ime_composing(&self, cx: &App) -> bool {
+        self.quick_open
+            .as_ref()
+            .is_some_and(|m| m.read(cx).is_composing(cx))
+            || self.editor.read(cx).is_composing(cx)
+    }
+
+    fn open_project_path(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_generation = self.project_generation.wrapping_add(1);
+        let generation = self.project_generation;
+        self.status_notice = Some("프로젝트 여는 중…".into());
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async move { Project::open(dir) })
+                .await;
+            let _ = this.update_in(cx, |wb, window, cx| {
+                if wb.project_generation != generation {
+                    return;
+                }
+                match opened {
+                    Ok(project) => wb.install_project(project, generation, window, cx),
+                    Err(e) => {
+                        wb.status_notice = Some(format!("프로젝트 열기 실패: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn install_project(
+        &mut self,
+        project: Project,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = project.name();
+        window.set_window_title(&format!("{name} — IDE (가칭)"));
+        self.project = Some(project.clone());
+        self.file_index = None;
+        self.indexing = false;
+        self.rescan_pending = false;
+        self.status_notice = None;
+        self.close_quick_open(window, cx);
+        self.left = Some(LeftTool::Project);
+
+        self.project_panel.update(cx, |panel, cx| {
+            panel.set_project(project.clone(), cx);
+        });
+        self.editor.update(cx, |ed, cx| {
+            ed.reset_for_project(cx);
+        });
+
+        self.start_file_scan(project.clone(), generation, cx);
+        self.start_watcher(project, generation, window, cx);
+        cx.notify();
+    }
+
+    fn start_file_scan(&mut self, project: Project, generation: u64, cx: &mut Context<Self>) {
+        self.indexing = true;
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let index = cx
+                .background_executor()
+                .spawn(async move { project.scan_files() })
+                .await;
+            let took_ms = started.elapsed().as_millis();
+            let count = index.len();
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != generation {
+                    return;
+                }
+                eprintln!("[ide] 파일 색인 완료: {count}개 ({took_ms}ms)");
+                let arc = Arc::new(index);
+                wb.file_index = Some(Arc::clone(&arc));
+                wb.indexing = false;
+                if let Some(modal) = &wb.quick_open {
+                    modal.update(cx, |m, cx| m.set_index(arc, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_file_rescan(&mut self, cx: &mut Context<Self>) {
+        if self.rescan_pending {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.rescan_pending = true;
+        let generation = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            // 파일 여러 개가 한꺼번에 생길 때 색인 중복 실행을 줄인다.
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != generation {
+                    return;
+                }
+                wb.rescan_pending = false;
+                wb.start_file_scan(project, generation, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_watcher(
+        &mut self,
+        project: Project,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._watcher = None;
+        self._watch_task = None;
+
+        let (tx, rx) = watch_bridge::channel();
+        let project_for_start = project.clone();
+        let root = project.root().to_path_buf();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    ProjectWatcher::start(&project_for_start, move |events| {
+                        tx.send(events);
+                    })
+                })
+                .await;
+
+            let ok = this.update(cx, |wb, cx| {
+                if wb.project_generation != generation {
+                    return false;
+                }
+                match started {
+                    Ok(watcher) => {
+                        wb._watcher = Some(watcher);
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("[ide] {e}");
+                        wb.status_notice = Some(e.to_string());
+                        cx.notify();
+                        false
+                    }
+                }
+            });
+            if !matches!(ok, Ok(true)) {
+                return;
+            }
+
+            while let Some(events) = rx.recv().await {
+                let keep_going = this.update_in(cx, |wb, window, cx| {
+                    if wb.project_generation != generation {
+                        return false;
+                    }
+                    wb.handle_watch_events(&root, events, window, cx);
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self._watch_task = Some(task);
+    }
+
+    fn handle_watch_events(
+        &mut self,
+        root: &std::path::Path,
+        events: Vec<FileEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut tree_events = Vec::new();
+        let mut needs_rescan = false;
+
+        for event in events {
+            match &event {
+                FileEvent::Changed(p) => {
+                    let abs = project_tree::resolve_path(root, p);
+                    self.editor.update(cx, |ed, cx| {
+                        ed.handle_external_change(&abs, window, cx);
+                    });
+                }
+                FileEvent::Created(p) => {
+                    let abs = project_tree::resolve_path(root, p);
+                    // 임시 파일로 쓰고 바꿔치기하는 저장은 열린 파일에 Changed 대신 Created로 온다.
+                    self.editor.update(cx, |ed, cx| {
+                        ed.handle_external_change(&abs, window, cx);
+                    });
+                    // 이미 색인에 있는 파일의 덮어쓰기 저장이면 전체 재색인을 건너뛴다.
+                    let already_indexed = self.file_index.as_ref().is_some_and(|idx| {
+                        abs.strip_prefix(root)
+                            .is_ok_and(|rel| idx.paths().binary_search(&rel.to_path_buf()).is_ok())
+                    });
+                    if !already_indexed {
+                        needs_rescan = true;
+                        tree_events.push(event);
+                    }
+                }
+                FileEvent::Removed(_) => {
+                    needs_rescan = true;
+                    tree_events.push(event);
+                }
+            }
+        }
+        if !tree_events.is_empty() {
+            self.project_panel.update(cx, |panel, cx| {
+                panel.handle_file_events(&tree_events, cx);
+            });
+        }
+        if needs_rescan {
+            self.schedule_file_rescan(cx);
         }
     }
 
-    fn toolbar(&self) -> impl IntoElement {
+    fn open_file_in_editor(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.project.as_ref().map(|p| p.root().to_path_buf());
+        let resolved = match &root {
+            Some(r) => project_tree::resolve_path(r, &path),
+            None => path,
+        };
+        self.editor.update(cx, |ed, cx| {
+            ed.open_file(resolved, root, window, cx);
+        });
+    }
+
+    fn open_quick_open(
+        &mut self,
+        mode: QuickOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 이미 같은 모드로 열려 있으면 다시 눌러 닫는다.
+        if let Some(existing) = &self.quick_open
+            && existing.read(cx).mode() == mode
+        {
+            self.close_quick_open(window, cx);
+            return;
+        }
+        let root = self.project.as_ref().map(|p| p.root().to_path_buf());
+        let index = self.file_index.clone();
+        let indexing = self.indexing;
+        let recent = self.editor.read(cx).recent_files().to_vec();
+
+        let modal =
+            cx.new(|cx| QuickOpenModal::new(mode, root, index, indexing, recent, window, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, event: &QuickOpenEvent, window, cx| match event {
+                QuickOpenEvent::SelectFile(path) => {
+                    let path = path.clone();
+                    this.close_quick_open(window, cx);
+                    this.open_file_in_editor(path, window, cx);
+                }
+                QuickOpenEvent::Close => {
+                    this.close_quick_open(window, cx);
+                }
+            },
+        );
+        self.quick_open = Some(modal);
+        self._quick_open_sub = Some(sub);
+        cx.notify();
+    }
+
+    fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_open.take().is_some() {
+            self._quick_open_sub = None;
+            let target = self
+                .editor
+                .read(cx)
+                .active_focus_handle(cx)
+                .unwrap_or_else(|| self.focus_handle.clone());
+            window.focus(&target, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_project_panel(
+        &mut self,
+        _: &ToggleProjectPanel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.left = toggle(self.left, LeftTool::Project);
+        cx.notify();
+    }
+
+    fn on_search_everywhere(
+        &mut self,
+        _: &SearchEverywhere,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_quick_open(QuickOpenMode::SearchEverywhere, window, cx);
+    }
+
+    fn on_go_to_file(&mut self, _: &GoToFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_quick_open(QuickOpenMode::GoToFile, window, cx);
+    }
+
+    fn on_recent_files(&mut self, _: &RecentFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_quick_open(QuickOpenMode::RecentFiles, window, cx);
+    }
+
+    fn on_open_project(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("프로젝트 폴더 열기".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |wb, window, cx| {
+                wb.open_project_path(dir, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn on_locate_current_file(
+        &mut self,
+        _: &LocateCurrentFile,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_path) = self.editor.read(cx).active_path().map(PathBuf::from) else {
+            return;
+        };
+        self.left = Some(LeftTool::Project);
+        self.project_panel.update(cx, |panel, cx| {
+            panel.locate_file(&active_path, cx);
+        });
+        cx.notify();
+    }
+
+    fn on_save_file(&mut self, _: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |ed, cx| {
+            ed.save_active(cx);
+        });
+    }
+
+    fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |ed, cx| {
+            ed.close_active_tab(window, cx);
+        });
+    }
+
+    fn on_focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_open.is_some() {
+            self.close_quick_open(window, cx);
+            return;
+        }
+        let target = self
+            .editor
+            .read(cx)
+            .active_focus_handle(cx)
+            .unwrap_or_else(|| self.focus_handle.clone());
+        window.focus(&target, cx);
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composing = self.is_ime_composing(cx);
+        if self
+            .double_shift
+            .on_modifiers_changed(event.modifiers, composing, Instant::now())
+        {
+            self.on_search_everywhere(&SearchEverywhere, window, cx);
+        }
+    }
+
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (badge_char, project_label) = match &self.project {
+            Some(p) => {
+                let name = p.name();
+                let ch = name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "P".into());
+                (ch, name)
+            }
+            None => ("–".into(), "열린 프로젝트 없음".into()),
+        };
+
         // 라이브러리 기본은 위아래 그라데이션이라, Rider처럼 단색으로 덮는다.
         TitleBar::new().bg(rgb(PANEL_BG)).child(
             div()
@@ -115,39 +622,57 @@ impl Workbench {
                 .size_full()
                 .pr_2()
                 .text_size(px(FONT))
-                // 왼쪽: 프로젝트 위젯 (Rider의 프로젝트 이름 + 드롭다운 자리)
+                // 왼쪽: 프로젝트 위젯 (Windows TitleBar 드래그와 충돌하지 않게 MouseDown에서 prevent_default)
                 .child(
                     div()
+                        .id("toolbar-project")
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .px_2()
                         .py_1()
                         .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER_BG)))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(keymap::tooltip_with_shortcut(
+                                "프로젝트 열기",
+                                ShortcutId::OpenProject,
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_open_project(&OpenProject, window, cx);
+                        }))
                         .child(
                             div()
                                 .size_5()
                                 .rounded(px(4.))
-                                .bg(rgb(SELECTED_BG))
+                                .bg(rgb(if self.project.is_some() {
+                                    ACCENT
+                                } else {
+                                    SELECTED_BG
+                                }))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(FONT_SMALL))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("–"),
+                                .text_color(rgb(0xffffff))
+                                .child(badge_char),
                         )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("열린 프로젝트 없음"),
-                        )
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(project_label))
                         .child(
                             Icon::new(IconName::ChevronDown)
                                 .size_3()
                                 .text_color(rgb(MUTED)),
                         ),
                 )
-                // 오른쪽: 빌드 대상 + 빌드 버튼(5단계), 검색(1단계). 아직 동작하지 않아 흐리게 둔다.
+                // 오른쪽: 빌드 대상 + 빌드 버튼(5단계), 검색(1단계).
                 .child(
                     div()
                         .flex()
@@ -164,39 +689,71 @@ impl Workbench {
                                 .child(Icon::new(IconName::ChevronDown).size_3()),
                         )
                         .child(toolbar_icon(IconName::Hammer))
-                        .child(toolbar_icon(IconName::Search)),
+                        .child(
+                            div()
+                                .id("toolbar-search")
+                                .size(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_color(rgb(MUTED))
+                                .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT)))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(keymap::tooltip_with_shortcut(
+                                        "어디서나 검색",
+                                        ShortcutId::SearchEverywhere,
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_search_everywhere(&SearchEverywhere, window, cx);
+                                }))
+                                .child(Icon::new(IconName::Search).size_4()),
+                        ),
                 ),
         )
     }
 
     fn left_stripe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let project_tip = keymap::tooltip_with_shortcut("프로젝트", ShortcutId::ToggleProjectPanel);
         let top = [
             (
                 LeftTool::Project,
                 IconName::Folder,
                 "left-project",
-                "프로젝트",
+                project_tip,
             ),
             (
                 LeftTool::Changes,
                 IconName::FileDiff,
                 "left-changes",
-                "변경",
+                "변경".to_string(),
             ),
             (
                 LeftTool::Structure,
                 IconName::ListTree,
                 "left-structure",
-                "구조",
+                "구조".to_string(),
             ),
         ];
         let bottom = [
-            (BottomTool::Build, IconName::Hammer, "bottom-build", "빌드"),
+            (
+                BottomTool::Build,
+                IconName::Hammer,
+                "bottom-build",
+                "빌드".to_string(),
+            ),
             (
                 BottomTool::Problems,
                 IconName::CircleAlert,
                 "bottom-problems",
-                "문제",
+                "문제".to_string(),
             ),
         ];
         stripe()
@@ -222,16 +779,21 @@ impl Workbench {
 
     fn right_stripe(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tools = [
-            (RightTool::Agents, IconName::Bot, "right-agents", "에이전트"),
+            (
+                RightTool::Agents,
+                IconName::Bot,
+                "right-agents",
+                "에이전트".to_string(),
+            ),
             (
                 RightTool::Notes,
                 IconName::MessageSquare,
                 "right-notes",
-                "지시 기록",
+                "지시 기록".to_string(),
             ),
         ];
         // 에이전트 창을 닫아 둬도 확인이 필요한 에이전트가 있으면 막대 아이콘에 주황 점을 띄운다.
-        let blocked = self.agents.blocked_count() > 0;
+        let blocked = self.agents.read(cx).blocked_count() > 0;
         stripe()
             .border_l_1()
             .children(tools.map(|(tool, icon, id, label)| {
@@ -245,49 +807,45 @@ impl Workbench {
             }))
     }
 
-    fn left_panel(&self, tool: LeftTool) -> impl IntoElement {
-        let (title, body) = match tool {
-            LeftTool::Project => (
-                "프로젝트",
-                placeholder(
-                    "열린 프로젝트가 없어요",
-                    "폴더 열기와 파일 트리는 1단계에서 만들어요",
-                ),
-            ),
-            LeftTool::Changes => (
+    fn left_panel(&self) -> AnyElement {
+        match self.left {
+            Some(LeftTool::Project) => self.project_panel.clone().into_any_element(),
+            Some(LeftTool::Changes) => tool_window(
                 "변경",
+                None,
                 placeholder(
                     "LLM이 바꾼 파일이 여기에 보여요",
                     "변경 목록과 비교 화면은 2단계에서 만들어요",
                 ),
-            ),
-            LeftTool::Structure => (
+            )
+            .into_any_element(),
+            Some(LeftTool::Structure) => tool_window(
                 "구조",
+                None,
                 placeholder("열린 파일의 클래스·함수 목록", "4단계에서 만들어요"),
-            ),
-        };
-        tool_window(title, None, body).w(px(260.)).border_r_1()
+            )
+            .into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 
-    fn right_panel(&self, tool: RightTool) -> impl IntoElement {
-        let window = match tool {
-            RightTool::Agents => {
-                let count = match &self.agents.load {
-                    agents::Load::Ready(list) => Some(list.len().to_string()),
-                    _ => None,
-                };
-                tool_window("에이전트", count, agents::panel_body(&self.agents))
-            }
-            RightTool::Notes => tool_window(
+    fn right_panel(&self) -> AnyElement {
+        match self.right {
+            Some(RightTool::Agents) => self.agents.clone().into_any_element(),
+            Some(RightTool::Notes) => tool_window(
                 "지시 기록",
                 None,
                 placeholder("LLM에게 보낸 지시와 반영 상태", "3단계에서 만들어요"),
-            ),
-        };
-        window.w(px(340.)).border_l_1()
+            )
+            .into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 
-    fn bottom_panel(&self, tool: BottomTool) -> impl IntoElement {
+    fn bottom_panel(&self) -> AnyElement {
+        let Some(tool) = self.bottom else {
+            return div().into_any_element();
+        };
         let (title, body) = match tool {
             BottomTool::Build => (
                 "빌드",
@@ -301,53 +859,22 @@ impl Workbench {
                 placeholder("빌드 오류와 경고 목록", "5단계에서 만들어요"),
             ),
         };
-        tool_window(title, None, body).h(px(200.)).border_t_1()
+        tool_window(title, None, body).into_any_element()
     }
 
-    fn editor_area(&self) -> impl IntoElement {
-        // Rider의 Visual Studio 키맵 기준, macOS는 Ctrl → ⌘, Alt → ⌥ (docs/plan.md 3-8).
-        // 1단계에서 keymap.rs 한 곳으로 옮겨 안내 문구와 실제 단축키를 같이 만든다.
-        let mac = cfg!(target_os = "macos");
-        let hints = [
-            ("어디서나 검색", if mac { "⇧ 두 번" } else { "Shift 두 번" }),
-            ("파일로 이동", if mac { "⇧⌘T" } else { "Ctrl+Shift+T" }),
-            ("최근 파일", if mac { "⌘," } else { "Ctrl+," }),
-            ("탐색기 창", if mac { "⌥⌘L" } else { "Ctrl+Alt+L" }),
-        ];
-        div()
-            .flex_1()
-            .min_h_0()
-            .bg(rgb(EDITOR_BG))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .children(hints.map(|(label, key)| {
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .flex()
-                            .justify_end()
-                            .text_color(rgb(MUTED))
-                            .child(label),
-                    )
-                    .child(div().w(px(120.)).text_color(rgb(LINK)).child(key))
-            }))
-            .child(
-                div()
-                    .pt_3()
-                    .text_size(px(FONT_SMALL))
-                    .text_color(rgb(SUBTLE))
-                    .child("단축키는 1단계부터 동작해요"),
-            )
-    }
+    fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let (herdr_color, herdr_text) = self.agents.read(cx).status_summary();
+        let file_status = self.editor.read(cx).active_status(cx);
+        let left_text = match (&self.status_notice, &file_status) {
+            (Some(notice), _) => notice.clone(),
+            (None, Some(st)) => st.relative_path.clone(),
+            (None, None) => self
+                .project
+                .as_ref()
+                .map(|p| p.root().display().to_string())
+                .unwrap_or_else(|| "IDE (가칭)".into()),
+        };
 
-    fn status_bar(&self) -> impl IntoElement {
-        let (color, text) = self.agents.status_summary();
         div()
             .flex_shrink_0()
             .h(px(24.))
@@ -360,37 +887,103 @@ impl Workbench {
             .border_color(rgb(SEAM))
             .text_size(px(FONT_SMALL))
             .text_color(rgb(MUTED))
-            .child("IDE (가칭)")
+            .child(div().min_w_0().truncate().child(left_text))
             .child(div().flex_1())
+            .when_some(file_status, |d, st| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .child(format!("{}:{}", st.line, st.column)),
+                )
+                .child(div().flex_shrink_0().child(st.line_ending_label))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .when(st.is_lossy, |d| d.text_color(rgb(WARNING)))
+                        .child(if st.is_lossy {
+                            format!("{} (읽기 전용)", st.encoding_label)
+                        } else {
+                            st.encoding_label.to_string()
+                        }),
+                )
+                .child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|"))
+            })
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(div().size_1p5().rounded_full().bg(rgb(color)))
-                    .child(text),
+                    .child(div().size_1p5().rounded_full().bg(rgb(herdr_color)))
+                    .child(herdr_text),
             )
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let center = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(self.editor_area())
-            .when_some(self.bottom, |d, tool| d.child(self.bottom_panel(tool)));
+        let center_split = v_resizable("workbench-v-split")
+            .with_state(&self.v_split)
+            .child(
+                resizable_panel()
+                    .size_range(px(160.)..Pixels::MAX)
+                    .child(self.editor.clone()),
+            )
+            .child(
+                resizable_panel()
+                    .visible(self.bottom.is_some())
+                    .fixed()
+                    .size(px(200.))
+                    .size_range(px(120.)..px(480.))
+                    .child(self.bottom_panel()),
+            );
+
+        let main_split = h_resizable("workbench-h-split")
+            .with_state(&self.h_split)
+            .child(
+                resizable_panel()
+                    .visible(self.left.is_some())
+                    .fixed()
+                    .size(px(260.))
+                    .size_range(px(180.)..px(520.))
+                    .child(self.left_panel()),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(320.)..Pixels::MAX)
+                    .child(center_split),
+            )
+            .child(
+                resizable_panel()
+                    .visible(self.right.is_some())
+                    .fixed()
+                    .size(px(340.))
+                    .size_range(px(220.)..px(560.))
+                    .child(self.right_panel()),
+            );
 
         div()
+            .id("workbench-root")
+            .relative()
+            .key_context(keymap::WORKBENCH_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .on_action(cx.listener(Self::on_toggle_project_panel))
+            .on_action(cx.listener(Self::on_search_everywhere))
+            .on_action(cx.listener(Self::on_go_to_file))
+            .on_action(cx.listener(Self::on_recent_files))
+            .on_action(cx.listener(Self::on_open_project))
+            .on_action(cx.listener(Self::on_locate_current_file))
+            .on_action(cx.listener(Self::on_save_file))
+            .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_focus_editor))
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(EDITOR_BG))
             .text_color(rgb(TEXT))
             .text_size(px(FONT))
-            .child(self.toolbar())
+            .child(self.toolbar(cx))
             .child(
                 div()
                     .flex_1()
@@ -398,12 +991,11 @@ impl Render for Workbench {
                     .flex()
                     // 툴바 아래 경계선은 TitleBar가 그린다 (title_bar_border).
                     .child(self.left_stripe(cx))
-                    .when_some(self.left, |d, tool| d.child(self.left_panel(tool)))
-                    .child(center)
-                    .when_some(self.right, |d, tool| d.child(self.right_panel(tool)))
+                    .child(div().flex_1().min_w_0().h_full().child(main_split))
                     .child(self.right_stripe(cx)),
             )
-            .child(self.status_bar())
+            .child(self.status_bar(cx))
+            .when_some(self.quick_open.clone(), |d, modal| d.child(modal))
     }
 }
 
@@ -434,7 +1026,7 @@ fn stripe() -> Div {
 fn stripe_button(
     id: &'static str,
     icon: IconName,
-    label: &'static str,
+    label: String,
     active: bool,
     badge: bool,
 ) -> Stateful<Div> {
@@ -450,7 +1042,7 @@ fn stripe_button(
         .text_color(rgb(if active { TEXT } else { MUTED }))
         .when(active, |d| d.bg(rgb(SELECTED_BG)))
         .when(!active, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
-        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .child(Icon::new(icon).size_4())
         .when(badge, |d| {
             d.child(
@@ -475,14 +1067,13 @@ fn toolbar_icon(icon: IconName) -> Div {
         .child(Icon::new(icon).size_4())
 }
 
-/// Rider 도구 창: 위에 제목 줄, 아래 내용.
-fn tool_window(title: &'static str, badge: Option<String>, body: Div) -> Div {
+/// Rider 도구 창: 위에 제목 줄, 아래 스크롤 가능한 내용.
+pub(crate) fn tool_window(title: &'static str, badge: Option<String>, body: Div) -> Div {
     div()
-        .flex_shrink_0()
+        .size_full()
         .flex()
         .flex_col()
         .bg(rgb(PANEL_BG))
-        .border_color(rgb(SEAM))
         .child(
             div()
                 .flex_shrink_0()
@@ -496,7 +1087,7 @@ fn tool_window(title: &'static str, badge: Option<String>, body: Div) -> Div {
         )
         .child(
             div()
-                .id(title)
+                .id(SharedString::from(format!("tool-body-{title}")))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -505,7 +1096,7 @@ fn tool_window(title: &'static str, badge: Option<String>, body: Div) -> Div {
 }
 
 /// 아직 만들지 않은 도구 창의 안내.
-fn placeholder(what: &'static str, when: &'static str) -> Div {
+pub(crate) fn placeholder(what: &'static str, when: &'static str) -> Div {
     div()
         .p_3()
         .flex()
@@ -522,10 +1113,12 @@ fn placeholder(what: &'static str, when: &'static str) -> Div {
 
 fn main() {
     let launched = Instant::now();
+    let initial_dir = std::env::args_os().nth(1).map(PathBuf::from);
     gpui_kit::application()
         .with_assets(AppAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            keymap::init(cx);
             theme::apply(cx);
             syntax::register_cpp();
 
@@ -540,14 +1133,14 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // 양쪽 도구 창(260 + 340)과 막대(40 × 2)를 열어도 가운데가 남는 크기.
+                // 양쪽 도구 창과 막대를 열어도 가운데 에디터 영역이 남는 최소 크기.
                 window_min_size: Some(size(px(900.), px(520.))),
                 // 툴바를 제목 표시줄 자리에 그린다 (Rider New UI처럼). Windows 창 버튼도 TitleBar가 그린다.
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("IDE (가칭)");
-                cx.new(|cx| Workbench::new(launched, cx))
+                cx.new(|cx| Workbench::new(launched, initial_dir, window, cx))
             })
             .expect("창을 열지 못함");
             cx.activate(true);

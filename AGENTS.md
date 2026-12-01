@@ -13,6 +13,7 @@
 
 ## 규칙
 - GPUI는 `gpui-kit`(=0.12.0)으로만 쓴다. crates.io `gpui` 크레이트를 추가하지 않는다.
+- GPUI의 `observe_keystrokes`·`subscribe`·`observe` 콜백 안에서는 첫 인자(`this`)를 쓰고 `WeakEntity::update`로 자기 자신을 다시 빌리지 않는다.
 - 블로킹 I/O(파일, 소켓, git, 빌드)는 UI 스레드에서 하지 않는다.
 - macOS와 Windows가 둘 다 1급이다. OS별 코드는 `cfg`로 나누고, 화면 밖 크레이트는 Windows 대상 검사도 통과시킨다.
 - 코드 주석과 문서는 한국어. 화면 문구도 한국어.

@@ -1,6 +1,8 @@
-//! herdr 에이전트 목록: 백그라운드에서 읽어 오기, 상태 표시, 오른쪽 "에이전트" 도구 창 내용.
+//! herdr 에이전트 도구 창 (`Entity<AgentsPanel>`).
 //!
-//! 지금은 2초마다 새로 읽는다. 3단계에서 `events.subscribe`로 바꾼다.
+//! 백그라운드 폴링과 목록 렌더링을 `Workbench`에서 분리해, 에이전트 목록이 갱신돼도
+//! 에디터나 파일 트리가 불필요하게 다시 그려지지 않게 한다.
+//! 지금은 2초마다 새로 읽고, 3단계에서 `events.subscribe`로 바꾼다.
 
 use std::time::{Duration, Instant};
 
@@ -13,22 +15,25 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// 이보다 오래 걸린 herdr 요청은 로그에 남긴다 (docs/plan.md 7장: 지시 전송 → 수락 < 1초).
 const SLOW_REQUEST: Duration = Duration::from_millis(200);
 
+/// 상태바 문구 또는 확인 필요(blocked) 배지가 바뀌었을 때만 `Workbench`에 알린다.
+pub struct AgentsSummaryChanged;
+
 #[derive(PartialEq)]
-pub enum Load {
+enum Load {
     Connecting,
     Ready(Vec<AgentInfo>),
     Failed(String),
 }
 
-pub struct Fetched {
+struct Fetched {
     /// 다음 요청에 재사용할 클라이언트. 연결 문제로 실패하면 비워서 다음 번에 다시 찾는다.
-    pub client: Option<Client>,
+    client: Option<Client>,
     agents: Result<Vec<AgentInfo>, String>,
     took: Duration,
 }
 
 /// 백그라운드 스레드에서 실행한다. 블로킹 I/O(소켓, `herdr status` 실행)는 UI 스레드에서 하지 않는다.
-pub fn fetch(client: Option<Client>) -> Fetched {
+fn fetch(client: Option<Client>) -> Fetched {
     let started = Instant::now();
     let client = match client {
         Some(c) => c,
@@ -64,27 +69,49 @@ pub fn fetch(client: Option<Client>) -> Fetched {
     }
 }
 
-/// 화면이 쓰는 에이전트 상태.
-pub struct Agents {
-    pub load: Load,
-    pub endpoint: Option<String>,
+/// 오른쪽 "에이전트" 도구 창의 독립 엔티티.
+pub struct AgentsPanel {
+    load: Load,
+    endpoint: Option<String>,
     /// 앱 시작 시각. 첫 응답까지 걸린 시간을 재는 데 쓴다.
     launched: Instant,
     logged_first_load: bool,
+    _poll: Task<()>,
 }
 
-impl Agents {
-    pub fn new(launched: Instant) -> Self {
+impl EventEmitter<AgentsSummaryChanged> for AgentsPanel {}
+
+impl AgentsPanel {
+    pub fn new(launched: Instant, cx: &mut Context<Self>) -> Self {
+        let poll = cx.spawn(async move |this, cx| {
+            let mut client: Option<Client> = None;
+            loop {
+                let fetched = cx
+                    .background_executor()
+                    .spawn(async move { fetch(client) })
+                    .await;
+                client = fetched.client.clone();
+                let alive = this.update(cx, |panel, cx| {
+                    panel.apply(fetched, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        });
         Self {
             load: Load::Connecting,
             endpoint: None,
             launched,
             logged_first_load: false,
+            _poll: poll,
         }
     }
 
-    /// 새 결과를 반영하고, 화면이 바뀌어야 하면 true.
-    pub fn apply(&mut self, fetched: Fetched) -> bool {
+    /// 새 결과를 반영한다. 패널 내용이 바뀌면 자기 자신만 다시 그리고,
+    /// 상태바/배지가 바뀐 경우에만 `Workbench`로 이벤트를 보낸다.
+    fn apply(&mut self, fetched: Fetched, cx: &mut Context<Self>) {
         let took_ms = fetched.took.as_millis();
         if !self.logged_first_load {
             self.logged_first_load = true;
@@ -99,6 +126,9 @@ impl Agents {
         } else if fetched.took > SLOW_REQUEST {
             eprintln!("[ide] herdr 요청이 느림: {took_ms}ms");
         }
+
+        let prev_summary = self.status_summary();
+        let prev_blocked = self.blocked_count() > 0;
 
         let endpoint = fetched.client.as_ref().map(|c| c.endpoint().to_string());
         let load = match fetched.agents {
@@ -117,7 +147,13 @@ impl Agents {
         let changed = load != self.load || endpoint != self.endpoint;
         self.load = load;
         self.endpoint = endpoint;
-        changed
+
+        if changed {
+            cx.notify();
+            if self.status_summary() != prev_summary || (self.blocked_count() > 0) != prev_blocked {
+                cx.emit(AgentsSummaryChanged);
+            }
+        }
     }
 
     /// 사용자 확인을 기다리는 에이전트 수.
@@ -145,6 +181,79 @@ impl Agents {
                 }
             }
         }
+    }
+
+    fn count_badge(&self) -> Option<String> {
+        match &self.load {
+            Load::Ready(list) => Some(list.len().to_string()),
+            _ => None,
+        }
+    }
+
+    fn body(&self) -> Div {
+        match &self.load {
+            Load::Connecting => div()
+                .p_3()
+                .text_color(rgb(MUTED))
+                .child("herdr에 연결하는 중…"),
+            Load::Failed(e) => div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(rgb(WARNING))
+                        .child("herdr에 연결하지 못했어요"),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_SMALL))
+                        .text_color(rgb(MUTED))
+                        .child(e.clone()),
+                ),
+            Load::Ready(list) if list.is_empty() => div()
+                .p_3()
+                .text_color(rgb(MUTED))
+                .child("실행 중인 에이전트가 없어요"),
+            Load::Ready(list) => div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .py_1()
+                .children(list.iter().map(agent_row)),
+        }
+    }
+}
+
+impl Render for AgentsPanel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL_BG))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(36.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("에이전트"))
+                    .when_some(self.count_badge(), |d, b| {
+                        d.child(div().text_color(rgb(MUTED)).child(b))
+                    }),
+            )
+            .child(
+                div()
+                    .id("agents-panel-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.body()),
+            )
     }
 }
 
@@ -245,42 +354,6 @@ fn agent_row(a: &AgentInfo) -> Div {
                         .child(a.pane_id.clone()),
                 ),
         )
-}
-
-/// 오른쪽 "에이전트" 도구 창의 본문.
-pub fn panel_body(agents: &Agents) -> Div {
-    match &agents.load {
-        Load::Connecting => div()
-            .p_3()
-            .text_color(rgb(MUTED))
-            .child("herdr에 연결하는 중…"),
-        Load::Failed(e) => div()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_color(rgb(WARNING))
-                    .child("herdr에 연결하지 못했어요"),
-            )
-            .child(
-                div()
-                    .text_size(px(FONT_SMALL))
-                    .text_color(rgb(MUTED))
-                    .child(e.clone()),
-            ),
-        Load::Ready(list) if list.is_empty() => div()
-            .p_3()
-            .text_color(rgb(MUTED))
-            .child("실행 중인 에이전트가 없어요"),
-        Load::Ready(list) => div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .py_1()
-            .children(list.iter().map(agent_row)),
-    }
 }
 
 #[cfg(test)]
