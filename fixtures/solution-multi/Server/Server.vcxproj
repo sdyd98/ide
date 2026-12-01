@@ -15,6 +15,9 @@
   <ItemGroup>
     <ClInclude Include="src\net\Session.h" />
     <ClInclude Include="src\World &amp; Zone.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)include\Config.h" />
+    <ClInclude Include="$(SolutionDir)Libs\Core\Log.h" />
+    <ClInclude Include="$(UnknownDir)Nope.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="README.md" />

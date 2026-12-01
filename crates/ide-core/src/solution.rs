@@ -144,7 +144,7 @@ pub fn load(root: &Path, sln: &Path) -> io::Result<Solution> {
         }
         let rel = cases.resolve(&join_entry(&sln_dir, &p.path));
         let solution_folder = folder_chain(&parsed, &p.guid);
-        let (items, loaded) = match load_vcxproj(root, &rel, &mut cases) {
+        let (items, loaded) = match load_vcxproj(root, &rel, &sln_dir, &mut cases) {
             Some(items) => (items, true),
             None => (Vec::new(), false),
         };
@@ -381,7 +381,12 @@ fn folder_chain(parsed: &ParsedSln, guid: &str) -> Vec<String> {
 // .vcxproj / .filters
 
 /// 프로젝트 파일의 항목과 필터. 프로젝트 파일을 못 읽으면 `None`.
-fn load_vcxproj(root: &Path, rel: &Path, cases: &mut CaseResolver) -> Option<Vec<ProjectItem>> {
+fn load_vcxproj(
+    root: &Path,
+    rel: &Path,
+    sln_dir: &Path,
+    cases: &mut CaseResolver,
+) -> Option<Vec<ProjectItem>> {
     let decoded = text::load(&root.join(rel)).ok()?;
     let project_dir = rel.parent().map(Path::to_path_buf).unwrap_or_default();
 
@@ -391,8 +396,9 @@ fn load_vcxproj(root: &Path, rel: &Path, cases: &mut CaseResolver) -> Option<Vec
     let filters_rel = cases.resolve(Path::new(&filters_path));
     if let Ok(f) = text::load(&root.join(&filters_rel)) {
         for entry in scan_items(&f.text) {
-            if let Some(filter) = entry.filter {
-                let path = join_entry(&project_dir, &entry.include);
+            if let Some(filter) = entry.filter
+                && let Some(path) = expand_entry(&entry.include, &project_dir, sln_dir)
+            {
                 filters.insert(path_key(&path), filter);
             }
         }
@@ -401,10 +407,13 @@ fn load_vcxproj(root: &Path, rel: &Path, cases: &mut CaseResolver) -> Option<Vec
     let mut items = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in scan_items(&decoded.text) {
-        if entry.include.contains('*') || entry.include.contains("$(") {
+        if entry.include.contains('*') {
             continue;
         }
-        let path = cases.resolve(&join_entry(&project_dir, &entry.include));
+        let Some(path) = expand_entry(&entry.include, &project_dir, sln_dir) else {
+            continue;
+        };
+        let path = cases.resolve(&path);
         let key = path_key(&path);
         if !seen.insert(key.clone()) {
             continue;
@@ -421,6 +430,35 @@ fn load_vcxproj(root: &Path, rel: &Path, cases: &mut CaseResolver) -> Option<Vec
         });
     }
     Some(items)
+}
+
+/// 항목 경로를 루트 기준 경로로. 앞에 붙은 경로 매크로는 풀고, 모르는 매크로가 있으면 `None`.
+///
+/// `$(MSBuildThisFileDirectory)`·`$(MSBuildProjectDirectory)`·`$(ProjectDir)`는 프로젝트 폴더,
+/// `$(SolutionDir)`는 솔루션 폴더다 (대소문자 무시).
+fn expand_entry(entry: &str, project_dir: &Path, sln_dir: &Path) -> Option<PathBuf> {
+    const PROJECT_MACROS: &[&str] = &[
+        "$(MSBuildThisFileDirectory)",
+        "$(MSBuildProjectDirectory)",
+        "$(ProjectDir)",
+    ];
+    let entry = entry.trim();
+    let lower = entry.to_ascii_lowercase();
+    let mut base = project_dir;
+    let mut rest = entry;
+    if let Some(m) = PROJECT_MACROS
+        .iter()
+        .find(|m| lower.starts_with(&m.to_ascii_lowercase()))
+    {
+        rest = &entry[m.len()..];
+    } else if lower.starts_with("$(solutiondir)") {
+        base = sln_dir;
+        rest = &entry["$(SolutionDir)".len()..];
+    }
+    if rest.contains("$(") {
+        return None;
+    }
+    Some(join_entry(base, rest))
 }
 
 fn kind_by_extension(path: &Path) -> ItemKind {
@@ -824,6 +862,26 @@ mod tests {
             .expect("&amp; 풀기");
         assert_eq!(world.filter.as_deref(), Some("World"));
 
+        // 경로 매크로: 프로젝트 폴더·솔루션 폴더는 풀고, 모르는 매크로는 뺀다
+        assert!(
+            server
+                .items
+                .iter()
+                .any(|i| i.path == Path::new("Server/include/Config.h"))
+        );
+        assert!(
+            server
+                .items
+                .iter()
+                .any(|i| i.path == Path::new("Libs/Core/Log.h"))
+        );
+        assert!(
+            server
+                .items
+                .iter()
+                .all(|i| !i.path.to_string_lossy().contains("Nope"))
+        );
+
         // 트리: 솔루션 폴더 먼저, 그다음 프로젝트 이름순
         let tree = sln.tree();
         assert_eq!(names(&tree), vec!["libs", "ghost", "server"]);
@@ -832,7 +890,14 @@ mod tests {
         let server_children = children(&tree, "Server");
         assert_eq!(
             names(server_children),
-            vec!["network", "world", "main.cpp", "readme.md"]
+            vec![
+                "network",
+                "world",
+                "config.h",
+                "log.h",
+                "main.cpp",
+                "readme.md"
+            ]
         );
     }
 
