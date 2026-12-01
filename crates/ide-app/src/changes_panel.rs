@@ -1,0 +1,737 @@
+//! 왼쪽 막대 "변경" 도구 창 (`Entity<ChangesPanel>`).
+//!
+//! - 검토 기준점 이후 바뀐 파일 목록(추가·수정·삭제·이름 바뀜, +/- 줄 수)을 보여 준다.
+//! - 빌드 파일 짝 검사 경고(`BuildFileIssue`)가 걸린 파일에는 경고 표시와 메시지를 함께 띄운다.
+//! - "검토 완료" 버튼, 공백 무시 / 줄바꿈 무시 토글, 새로고침 버튼을 제공한다.
+//! - 실제 git 실행과 빌드 파일 검사는 워크벤치가 백그라운드에서 수행해 결과만 내려 준다.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::{prelude::*, *};
+use ide_core::buildfiles::BuildFileIssue;
+use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange};
+
+use crate::theme::*;
+
+/// 2단계 기본 비교 옵션: 공백 무시 끔, 줄바꿈 무시 켬 (docs/stage2-contract.md 4-5).
+pub fn default_diff_options() -> DiffOptions {
+    DiffOptions {
+        ignore_whitespace: false,
+        ignore_line_endings: true,
+    }
+}
+
+/// Windows(`\`)와 macOS(`/`) 상대 경로 구분자를 `/`로 통일한다.
+pub fn normalize_rel_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// 변경 상태별 짧은 약어·색·아이콘.
+pub fn status_visual(status: ChangeStatus) -> (&'static str, u32, IconName) {
+    match status {
+        ChangeStatus::Added => ("A", SUCCESS, IconName::FilePlus),
+        ChangeStatus::Modified => ("M", INFO, IconName::FilePen),
+        ChangeStatus::Deleted => ("D", DELETED, IconName::FileMinus),
+        ChangeStatus::Renamed => ("R", RENAMED, IconName::FileDiff),
+    }
+}
+
+/// 변경 도구 창에서 워크벤치로 알리는 이벤트.
+pub enum ChangesPanelEvent {
+    /// 파일 행을 눌러 비교 탭 열기 요청.
+    OpenDiff(FileChange),
+    /// 파일 아래 빌드 파일 경고를 눌러 해당 빌드 파일 열기 요청.
+    OpenBuildFile(PathBuf),
+    /// "검토 완료" 버튼 클릭.
+    MarkReviewed,
+    /// 새로고침 버튼 클릭.
+    Refresh,
+    /// 공백 무시 / 줄바꿈 무시 옵션 변경.
+    DiffOptionsChanged(DiffOptions),
+}
+
+/// 왼쪽 "변경" 도구 창 독립 엔티티.
+pub struct ChangesPanel {
+    project_opened: bool,
+    loading: bool,
+    marking_reviewed: bool,
+    error: Option<String>,
+    changeset: Option<ChangeSet>,
+    issues: Vec<BuildFileIssue>,
+    selected_path: Option<String>,
+    diff_options: DiffOptions,
+}
+
+impl EventEmitter<ChangesPanelEvent> for ChangesPanel {}
+
+impl ChangesPanel {
+    pub fn new() -> Self {
+        Self {
+            project_opened: false,
+            loading: false,
+            marking_reviewed: false,
+            error: None,
+            changeset: None,
+            issues: Vec::new(),
+            selected_path: None,
+            diff_options: default_diff_options(),
+        }
+    }
+
+    pub fn change_count(&self) -> usize {
+        self.changeset.as_ref().map_or(0, |cs| cs.files.len())
+    }
+
+    pub fn reset_for_project(&mut self, project_opened: bool, cx: &mut Context<Self>) {
+        self.project_opened = project_opened;
+        self.loading = project_opened;
+        self.marking_reviewed = false;
+        self.error = None;
+        self.changeset = None;
+        self.issues.clear();
+        self.selected_path = None;
+        cx.notify();
+    }
+
+    pub fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        if self.loading != loading {
+            self.loading = loading;
+            cx.notify();
+        }
+    }
+
+    pub fn set_marking_reviewed(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if self.marking_reviewed != busy {
+            self.marking_reviewed = busy;
+            cx.notify();
+        }
+    }
+
+    pub fn set_result(
+        &mut self,
+        changeset: ChangeSet,
+        issues: Vec<BuildFileIssue>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = false;
+        self.marking_reviewed = false;
+        self.error = None;
+        self.changeset = Some(changeset);
+        self.issues = issues;
+        cx.notify();
+    }
+
+    pub fn set_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.marking_reviewed = false;
+        self.error = Some(message);
+        cx.notify();
+    }
+
+    pub fn set_diff_options(&mut self, options: DiffOptions, cx: &mut Context<Self>) {
+        if self.diff_options != options {
+            self.diff_options = options;
+            cx.notify();
+        }
+    }
+
+    pub fn set_selected_path(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
+        let next = path.map(normalize_rel_path);
+        if self.selected_path != next {
+            self.selected_path = next;
+            cx.notify();
+        }
+    }
+
+    fn toggle_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.diff_options.ignore_whitespace = !self.diff_options.ignore_whitespace;
+        cx.emit(ChangesPanelEvent::DiffOptionsChanged(self.diff_options));
+        cx.notify();
+    }
+
+    fn toggle_ignore_line_endings(&mut self, cx: &mut Context<Self>) {
+        self.diff_options.ignore_line_endings = !self.diff_options.ignore_line_endings;
+        cx.emit(ChangesPanelEvent::DiffOptionsChanged(self.diff_options));
+        cx.notify();
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.change_count();
+        let badge = if self.loading && self.changeset.is_none() {
+            Some("…".to_string())
+        } else if count > 0 {
+            Some(count.to_string())
+        } else {
+            None
+        };
+        let can_mark_reviewed = self.project_opened && !self.marking_reviewed && count > 0;
+
+        div()
+            .flex_shrink_0()
+            .h(px(36.))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("변경"))
+                    .when_some(badge, |d, b| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .rounded(px(10.))
+                                .bg(rgb(SELECTED_BG))
+                                .text_size(px(11.))
+                                .text_color(rgb(TEXT))
+                                .child(b),
+                        )
+                    }),
+            )
+            .when(self.project_opened, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("changes-refresh")
+                                .size(px(24.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(rgb(MUTED))
+                                .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT)))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("변경 목록 새로고침").build(window, cx)
+                                })
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(ChangesPanelEvent::Refresh);
+                                }))
+                                .child(Icon::new(IconName::RefreshCw).size_3p5()),
+                        )
+                        .child(
+                            div()
+                                .id("changes-mark-reviewed")
+                                .h(px(24.))
+                                .px_2()
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(FONT_SMALL))
+                                .when(can_mark_reviewed, |b| {
+                                    b.cursor_pointer()
+                                        .bg(rgb(ACCENT))
+                                        .text_color(rgb(0xffffff))
+                                        .hover(|s| s.bg(rgb(LINK)))
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(ChangesPanelEvent::MarkReviewed);
+                                        }))
+                                })
+                                .when(!can_mark_reviewed, |b| {
+                                    b.bg(rgb(HOVER_BG)).text_color(rgb(SUBTLE))
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(
+                                        "지금 상태를 새 검토 기준점으로 저장하고 목록 비우기",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .child(Icon::new(IconName::CheckCheck).size_3p5())
+                                .child(if self.marking_reviewed {
+                                    "저장 중…"
+                                } else {
+                                    "검토 완료"
+                                }),
+                        ),
+                )
+            })
+    }
+
+    fn options_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ignore_ws = self.diff_options.ignore_whitespace;
+        let ignore_eol = self.diff_options.ignore_line_endings;
+
+        div()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(SEAM))
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                option_chip(
+                    "changes-opt-whitespace",
+                    "공백 무시",
+                    "공백 변경을 비교에서 숨김",
+                    ignore_ws,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_ignore_whitespace(cx);
+                })),
+            )
+            .child(
+                option_chip(
+                    "changes-opt-eol",
+                    "줄바꿈 무시",
+                    "CRLF / LF 줄바꿈 차이를 비교에서 숨김",
+                    ignore_eol,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_ignore_line_endings(cx);
+                })),
+            )
+    }
+
+    fn body(&self, cx: &mut Context<Self>) -> Div {
+        if !self.project_opened {
+            return div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_color(rgb(MUTED)).child("열린 프로젝트가 없어요"))
+                .child(
+                    div()
+                        .text_size(px(FONT_SMALL))
+                        .text_color(rgb(SUBTLE))
+                        .child("프로젝트를 열면 기준점 이후 바뀐 파일이 여기에 보여요"),
+                );
+        }
+
+        if let Some(err) = &self.error {
+            return div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(rgb(WARNING_BG))
+                        .text_size(px(FONT_SMALL))
+                        .text_color(rgb(WARNING))
+                        .child(err.clone()),
+                )
+                .child(
+                    div()
+                        .id("changes-retry")
+                        .self_start()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(4.))
+                        .bg(rgb(HOVER_BG))
+                        .text_size(px(FONT_SMALL))
+                        .text_color(rgb(TEXT))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(SELECTED_BG)))
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(ChangesPanelEvent::Refresh);
+                        }))
+                        .child("다시 시도"),
+                );
+        }
+
+        let Some(changeset) = &self.changeset else {
+            return div()
+                .p_3()
+                .text_size(px(FONT_SMALL))
+                .text_color(rgb(MUTED))
+                .child("변경 목록을 확인하는 중…");
+        };
+
+        if changeset.files.is_empty() {
+            let age = format_baseline_age(changeset.baseline.created_at, SystemTime::now());
+            return div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_color(rgb(SUCCESS))
+                        .child(Icon::new(IconName::CircleCheck).size_3p5())
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT))
+                                .child("검토 후 바뀐 파일이 없어요"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_SMALL))
+                        .text_color(rgb(SUBTLE))
+                        .child(format!("검토 기준점: {age}")),
+                );
+        }
+
+        div().py_1().flex().flex_col().children(
+            changeset
+                .files
+                .iter()
+                .enumerate()
+                .map(|(ix, change)| self.change_row(ix, change, cx)),
+        )
+    }
+
+    fn change_row(&self, ix: usize, change: &FileChange, cx: &mut Context<Self>) -> Div {
+        let (code, color, _icon) = status_visual(change.status);
+        let status_label = change.status.label();
+        let norm_path = normalize_rel_path(&change.path);
+        let is_selected = self.selected_path.as_deref() == Some(norm_path.as_str());
+        let (file_name, parent_dir) = split_name_and_dir(&change.path);
+        let subtitle = change_subtitle(change, parent_dir.as_deref());
+        let file_issues = issues_for_change(change, &self.issues);
+        let has_issues = !file_issues.is_empty();
+        let change_for_click = change.clone();
+        let tip = if let Some(old) = &change.old_path {
+            format!(
+                "{status_label} · {} → {}",
+                normalize_rel_path(old),
+                norm_path
+            )
+        } else {
+            format!("{status_label} · {norm_path}")
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(("change-row", ix))
+                    .mx_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(is_selected, |d| d.bg(rgb(SELECTED_BG)))
+                    .when(!is_selected, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_path = Some(normalize_rel_path(&change_for_click.path));
+                        cx.emit(ChangesPanelEvent::OpenDiff(change_for_click.clone()));
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(16.))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(color))
+                                    .child(code),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(if change.status == ChangeStatus::Deleted {
+                                        MUTED
+                                    } else {
+                                        TEXT
+                                    }))
+                                    .child(file_name),
+                            )
+                            .when(has_issues, |d| {
+                                d.child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size_3p5()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(WARNING)),
+                                )
+                            })
+                            .child(diff_stat_badge(change)),
+                    )
+                    .when_some(subtitle, |d, sub| {
+                        d.child(
+                            div()
+                                .pl(px(22.))
+                                .text_size(px(11.))
+                                .text_color(rgb(SUBTLE))
+                                .truncate()
+                                .child(sub),
+                        )
+                    }),
+            )
+            .when(has_issues, |d| {
+                d.children(file_issues.into_iter().enumerate().map(|(j, issue)| {
+                    let build_file = issue.build_file.clone();
+                    let build_tip = format!("{} 열기", normalize_rel_path(&issue.build_file));
+                    div()
+                        .id(("change-issue", ix * 100 + j))
+                        .ml(px(24.))
+                        .mr_2()
+                        .mb_0p5()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(rgb(WARNING_BG))
+                        .hover(|s| s.bg(rgb(WARNING_BG_HOVER)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(WARNING))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(build_tip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(ChangesPanelEvent::OpenBuildFile(build_file.clone()));
+                        }))
+                        .child(Icon::new(IconName::TriangleAlert).size_3().flex_shrink_0())
+                        .child(div().min_w_0().truncate().child(issue.message()))
+                }))
+            })
+    }
+}
+
+impl Render for ChangesPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL_BG))
+            .child(self.header(cx))
+            .when(self.project_opened, |d| d.child(self.options_bar(cx)))
+            .child(
+                div()
+                    .id("changes-panel-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.body(cx)),
+            )
+    }
+}
+
+fn option_chip(
+    id: &'static str,
+    label: &'static str,
+    tip: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .text_size(px(11.))
+        .when(active, |d| {
+            d.bg(rgb(TOGGLE_ACTIVE_BG)).text_color(rgb(TEXT))
+        })
+        .when(!active, |d| {
+            d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER_BG)))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(label)
+}
+
+fn diff_stat_badge(change: &FileChange) -> Div {
+    if change.binary {
+        return div()
+            .flex_shrink_0()
+            .text_size(px(11.))
+            .text_color(rgb(SUBTLE))
+            .child("바이너리");
+    }
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_size(px(11.))
+        .when(change.additions > 0, |d| {
+            d.child(
+                div()
+                    .text_color(rgb(SUCCESS))
+                    .child(format!("+{}", change.additions)),
+            )
+        })
+        .when(change.deletions > 0, |d| {
+            d.child(
+                div()
+                    .text_color(rgb(DELETED))
+                    .child(format!("-{}", change.deletions)),
+            )
+        })
+}
+
+/// 경로를 `(파일 이름, 상위 폴더)`로 나눈다.
+pub fn split_name_and_dir(path: &Path) -> (String, Option<String>) {
+    let norm = normalize_rel_path(path);
+    match norm.rsplit_once('/') {
+        Some((dir, name)) if !dir.is_empty() => (name.to_string(), Some(dir.to_string())),
+        _ => (norm, None),
+    }
+}
+
+fn change_subtitle(change: &FileChange, parent_dir: Option<&str>) -> Option<String> {
+    if let Some(old) = &change.old_path {
+        let old_norm = normalize_rel_path(old);
+        return match parent_dir {
+            Some(dir) => Some(format!("{old_norm} → {dir}")),
+            None => Some(format!("← {old_norm}")),
+        };
+    }
+    parent_dir.map(str::to_string)
+}
+
+/// 한 파일 변경(`path` 또는 이름 바뀜의 `old_path`)에 해당하는 빌드 파일 문제를 모은다.
+pub fn issues_for_change<'a>(
+    change: &FileChange,
+    issues: &'a [BuildFileIssue],
+) -> Vec<&'a BuildFileIssue> {
+    let cur = normalize_rel_path(&change.path);
+    let old = change.old_path.as_deref().map(normalize_rel_path);
+    issues
+        .iter()
+        .filter(|issue| {
+            let src = normalize_rel_path(&issue.source);
+            src == cur || old.as_deref() == Some(src.as_str())
+        })
+        .collect()
+}
+
+/// 기준점 생성 시각을 한국어 상대 시각으로 바꾼다.
+pub fn format_baseline_age(created_at: SystemTime, now: SystemTime) -> String {
+    let secs = now
+        .duration_since(created_at)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if secs < 60 {
+        "방금 전".into()
+    } else if secs < 3600 {
+        format!("{}분 전", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}시간 전", secs / 3600)
+    } else {
+        format!("{}일 전", secs / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use ide_core::buildfiles::{BuildFileIssue, IssueKind};
+    use ide_core::review::{ChangeStatus, FileChange};
+
+    use super::{
+        default_diff_options, format_baseline_age, issues_for_change, normalize_rel_path,
+        split_name_and_dir,
+    };
+
+    #[test]
+    fn default_options_match_contract() {
+        let opt = default_diff_options();
+        assert!(!opt.ignore_whitespace);
+        assert!(opt.ignore_line_endings);
+    }
+
+    #[test]
+    fn splits_windows_and_unix_paths_identically() {
+        assert_eq!(
+            split_name_and_dir(Path::new("src/net/PacketHandler.cpp")),
+            ("PacketHandler.cpp".into(), Some("src/net".into()))
+        );
+        assert_eq!(
+            split_name_and_dir(Path::new(r"src\net\PacketHandler.cpp")),
+            ("PacketHandler.cpp".into(), Some("src/net".into()))
+        );
+        assert_eq!(
+            split_name_and_dir(Path::new("CMakeLists.txt")),
+            ("CMakeLists.txt".into(), None)
+        );
+        assert_eq!(
+            normalize_rel_path(Path::new(r"src\legacy\OldItem.cpp")),
+            "src/legacy/OldItem.cpp"
+        );
+    }
+
+    #[test]
+    fn matches_build_file_issues_for_renamed_and_added_files() {
+        let renamed = FileChange {
+            path: PathBuf::from("src/net/NewSession.cpp"),
+            old_path: Some(PathBuf::from("src/net/OldSession.cpp")),
+            status: ChangeStatus::Renamed,
+            additions: 3,
+            deletions: 1,
+            binary: false,
+        };
+        let issues = vec![
+            BuildFileIssue {
+                source: PathBuf::from(r"src\net\NewSession.cpp"),
+                build_file: PathBuf::from("GameServer.vcxproj"),
+                kind: IssueKind::Missing,
+            },
+            BuildFileIssue {
+                source: PathBuf::from("src/net/OldSession.cpp"),
+                build_file: PathBuf::from("CMakeLists.txt"),
+                kind: IssueKind::StillListed,
+            },
+            BuildFileIssue {
+                source: PathBuf::from("src/other/Unrelated.cpp"),
+                build_file: PathBuf::from("GameServer.vcxproj"),
+                kind: IssueKind::Missing,
+            },
+        ];
+        let matched = issues_for_change(&renamed, &issues);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].kind, IssueKind::Missing);
+        assert_eq!(matched[1].kind, IssueKind::StillListed);
+    }
+
+    #[test]
+    fn formats_baseline_age_in_korean() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        assert_eq!(
+            format_baseline_age(now - Duration::from_secs(12), now),
+            "방금 전"
+        );
+        assert_eq!(
+            format_baseline_age(now - Duration::from_secs(180), now),
+            "3분 전"
+        );
+        assert_eq!(
+            format_baseline_age(now - Duration::from_secs(7200), now),
+            "2시간 전"
+        );
+        assert_eq!(
+            format_baseline_age(now - Duration::from_secs(90_000), now),
+            "1일 전"
+        );
+    }
+}

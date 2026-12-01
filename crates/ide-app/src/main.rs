@@ -5,8 +5,10 @@
 //! 위 툴바 / 왼쪽·오른쪽 도구 창 막대 / 크기 조절 가능한 도구 창 / 가운데 에디터 / 아래 도구 창 / 상태바.
 
 mod agents;
+mod changes_panel;
 mod editor;
 mod keymap;
+mod problems_panel;
 mod project_tree;
 mod quick_open;
 mod syntax;
@@ -22,15 +24,19 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::{prelude::*, *};
+use ide_core::buildfiles::{self, BuildFileIssue};
 use ide_core::project::{FileIndex, Project};
+use ide_core::review::{ChangeSet, DiffOptions, FileChange, ReviewRepo};
 use ide_core::watch::{FileEvent, ProjectWatcher};
 
 use agents::{AgentsPanel, AgentsSummaryChanged};
-use editor::{EditorWorkspace, EditorWorkspaceEvent};
+use changes_panel::{ChangesPanel, ChangesPanelEvent, default_diff_options};
+use editor::{ActiveTabStatus, EditorWorkspace, EditorWorkspaceEvent};
 use keymap::{
     CloseTab, DoubleShiftTracker, FocusEditor, GoToFile, LocateCurrentFile, OpenProject,
     RecentFiles, SaveFile, SearchEverywhere, ShortcutId, ToggleProjectPanel,
 };
+use problems_panel::{ProblemsPanel, ProblemsPanelEvent};
 use project_tree::{ProjectPanel, ProjectPanelEvent};
 use quick_open::{QuickOpenEvent, QuickOpenModal, QuickOpenMode};
 use theme::*;
@@ -39,14 +45,20 @@ use theme::*;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        CheckCheck,
+        Columns2,
         Crosshair,
         FileCode,
         FileDiff,
+        FileMinus,
+        FilePen,
+        FilePlus,
         GitBranch,
         Hammer,
         ListTree,
         Lock,
         MessageSquare,
+        Rows2,
         Save
     ]
 );
@@ -101,6 +113,8 @@ struct Workbench {
     h_split: Entity<ResizableState>,
     v_split: Entity<ResizableState>,
     project_panel: Entity<ProjectPanel>,
+    changes_panel: Entity<ChangesPanel>,
+    problems_panel: Entity<ProblemsPanel>,
     editor: Entity<EditorWorkspace>,
     agents: Entity<AgentsPanel>,
     quick_open: Option<Entity<QuickOpenModal>>,
@@ -110,6 +124,12 @@ struct Workbench {
     file_index: Option<Arc<FileIndex>>,
     indexing: bool,
     rescan_pending: bool,
+    /// 검토 기준점 그림자 저장소 (2단계).
+    review_repo: Option<ReviewRepo>,
+    changeset: Option<Arc<ChangeSet>>,
+    diff_options: DiffOptions,
+    review_refresh_pending: bool,
+    review_generation: u64,
     /// 감시 중인 프로젝트 핸들. 프로젝트가 바뀌면 이전 핸들이 drop되어 감시가 멈춘다.
     _watcher: Option<ProjectWatcher>,
     _watch_task: Option<Task<()>>,
@@ -130,6 +150,8 @@ impl Workbench {
         let h_split = cx.new(|_| ResizableState::default());
         let v_split = cx.new(|_| ResizableState::default());
         let project_panel = cx.new(|_| ProjectPanel::new());
+        let changes_panel = cx.new(|_| ChangesPanel::new());
+        let problems_panel = cx.new(|_| ProblemsPanel::new());
         let editor = cx.new(|_| EditorWorkspace::new());
         let agents = cx.new(|cx| AgentsPanel::new(launched, cx));
 
@@ -140,12 +162,39 @@ impl Workbench {
                 cx.notify();
             }),
         );
-        // 에디터의 상태바 정보(경로, 줄:열, 인코딩, 줄바꿈)가 바뀔 때만 워크벤치를 갱신한다.
-        subscriptions.push(
-            cx.subscribe(&editor, |_this, _, _: &EditorWorkspaceEvent, cx| {
-                cx.notify();
-            }),
-        );
+        // 에디터·비교 탭 이벤트 처리.
+        subscriptions.push(cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, event: &EditorWorkspaceEvent, window, cx| match event {
+                EditorWorkspaceEvent::StatusChanged => {
+                    let active_diff = this
+                        .editor
+                        .read(cx)
+                        .active_diff_relative_path()
+                        .map(PathBuf::from);
+                    this.changes_panel.update(cx, |panel, cx| {
+                        panel.set_selected_path(active_diff.as_deref(), cx);
+                    });
+                    cx.notify();
+                }
+                EditorWorkspaceEvent::DiffOptionsChanged(options) => {
+                    this.apply_diff_options(*options, cx);
+                }
+                EditorWorkspaceEvent::OpenFileFromDiff {
+                    relative_path,
+                    line,
+                } => {
+                    this.open_file_at_line_in_editor(relative_path.clone(), *line, window, cx);
+                }
+                EditorWorkspaceEvent::RequestReloadDiff(relative_path) => {
+                    this.reload_single_diff(relative_path.clone(), cx);
+                }
+                EditorWorkspaceEvent::FileSaved => {
+                    this.schedule_review_refresh(cx);
+                }
+            },
+        ));
         // 프로젝트 트리 이벤트 처리.
         subscriptions.push(cx.subscribe_in(
             &project_panel,
@@ -159,6 +208,39 @@ impl Workbench {
                 }
                 ProjectPanelEvent::RequestLocateCurrentFile => {
                     this.on_locate_current_file(&LocateCurrentFile, window, cx);
+                }
+            },
+        ));
+        // 변경 도구 창 이벤트 처리.
+        subscriptions.push(cx.subscribe_in(
+            &changes_panel,
+            window,
+            |this, _, event: &ChangesPanelEvent, window, cx| match event {
+                ChangesPanelEvent::OpenDiff(change) => {
+                    this.open_diff_for_change(change.clone(), window, cx);
+                }
+                ChangesPanelEvent::OpenBuildFile(path) => {
+                    this.open_file_in_editor(path.clone(), window, cx);
+                }
+                ChangesPanelEvent::MarkReviewed => {
+                    this.mark_reviewed(cx);
+                }
+                ChangesPanelEvent::Refresh => {
+                    this.refresh_review_changes(cx);
+                }
+                ChangesPanelEvent::DiffOptionsChanged(options) => {
+                    this.apply_diff_options(*options, cx);
+                }
+            },
+        ));
+        // 문제 도구 창 이벤트 처리.
+        subscriptions.push(cx.subscribe_in(
+            &problems_panel,
+            window,
+            |this, _, event: &ProblemsPanelEvent, window, cx| match event {
+                ProblemsPanelEvent::OpenBuildFile(path)
+                | ProblemsPanelEvent::OpenSourceFile(path) => {
+                    this.open_file_in_editor(path.clone(), window, cx);
                 }
             },
         ));
@@ -183,6 +265,8 @@ impl Workbench {
             h_split,
             v_split,
             project_panel,
+            changes_panel,
+            problems_panel,
             editor,
             agents,
             quick_open: None,
@@ -192,6 +276,11 @@ impl Workbench {
             file_index: None,
             indexing: false,
             rescan_pending: false,
+            review_repo: None,
+            changeset: None,
+            diff_options: default_diff_options(),
+            review_refresh_pending: false,
+            review_generation: 0,
             _watcher: None,
             _watch_task: None,
             status_notice: None,
@@ -253,6 +342,10 @@ impl Workbench {
         self.file_index = None;
         self.indexing = false;
         self.rescan_pending = false;
+        self.review_repo = None;
+        self.changeset = None;
+        self.review_refresh_pending = false;
+        self.review_generation = self.review_generation.wrapping_add(1);
         self.status_notice = None;
         self.close_quick_open(window, cx);
         self.left = Some(LeftTool::Project);
@@ -260,13 +353,293 @@ impl Workbench {
         self.project_panel.update(cx, |panel, cx| {
             panel.set_project(project.clone(), cx);
         });
+        self.changes_panel.update(cx, |panel, cx| {
+            panel.reset_for_project(true, cx);
+            panel.set_diff_options(self.diff_options, cx);
+        });
+        self.problems_panel.update(cx, |panel, cx| {
+            panel.reset_for_project(true, cx);
+        });
         self.editor.update(cx, |ed, cx| {
             ed.reset_for_project(cx);
+            ed.set_diff_options(self.diff_options, cx);
         });
 
         self.start_file_scan(project.clone(), generation, cx);
+        self.start_review_repo(project.clone(), generation, cx);
         self.start_watcher(project, generation, window, cx);
         cx.notify();
+    }
+
+    fn start_review_repo(&mut self, project: Project, project_gen: u64, cx: &mut Context<Self>) {
+        self.review_generation = self.review_generation.wrapping_add(1);
+        let review_gen = self.review_generation;
+        self.changes_panel
+            .update(cx, |p, cx| p.set_loading(true, cx));
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let repo = ReviewRepo::open(&project)?;
+                    let changeset = repo.changes()?;
+                    let issues = buildfiles::check(&project, &changeset);
+                    Ok::<_, ide_core::review::ReviewError>((repo, changeset, issues))
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen || wb.review_generation != review_gen {
+                    return;
+                }
+                match outcome {
+                    Ok((repo, changeset, issues)) => {
+                        wb.review_repo = Some(repo);
+                        wb.apply_review_result(changeset, issues, cx);
+                    }
+                    Err(e) => {
+                        eprintln!("[ide] 변경 기준점 초기화 실패: {e}");
+                        wb.changes_panel
+                            .update(cx, |p, cx| p.set_error(e.to_string(), cx));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 파일 감시 이벤트를 300ms 모아서 변경 목록과 열린 비교 탭을 백그라운드 갱신한다 (docs/stage2-contract.md 4-6).
+    fn schedule_review_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.review_refresh_pending || self.project.is_none() {
+            return;
+        }
+        self.review_refresh_pending = true;
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                wb.review_refresh_pending = false;
+                wb.refresh_review_changes(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_review_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        let Some(repo) = self.review_repo.clone() else {
+            self.start_review_repo(project, project_gen, cx);
+            return;
+        };
+
+        self.review_generation = self.review_generation.wrapping_add(1);
+        let review_gen = self.review_generation;
+        self.changes_panel
+            .update(cx, |p, cx| p.set_loading(true, cx));
+
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let changeset = repo.changes()?;
+                    let issues = buildfiles::check(&project, &changeset);
+                    Ok::<_, ide_core::review::ReviewError>((changeset, issues))
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen || wb.review_generation != review_gen {
+                    return;
+                }
+                match outcome {
+                    Ok((changeset, issues)) => {
+                        eprintln!(
+                            "[ide] 변경 목록 갱신: 파일 {}개 · 빌드 경고 {}개 ({}ms)",
+                            changeset.files.len(),
+                            issues.len(),
+                            started.elapsed().as_millis()
+                        );
+                        wb.apply_review_result(changeset, issues, cx);
+                    }
+                    Err(e) => {
+                        eprintln!("[ide] 변경 목록 갱신 실패: {e}");
+                        wb.changes_panel
+                            .update(cx, |p, cx| p.set_error(e.to_string(), cx));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_review_result(
+        &mut self,
+        changeset: ChangeSet,
+        issues: Vec<BuildFileIssue>,
+        cx: &mut Context<Self>,
+    ) {
+        let arc = Arc::new(changeset.clone());
+        self.changeset = Some(arc);
+        self.changes_panel.update(cx, |panel, cx| {
+            panel.set_result(changeset.clone(), issues.clone(), cx);
+        });
+        self.problems_panel.update(cx, |panel, cx| {
+            panel.set_issues(issues, cx);
+        });
+
+        // 열려 있는 비교 탭도 새 변경 상태에 맞춰 백그라운드 갱신한다.
+        let to_reload = self
+            .editor
+            .update(cx, |ed, cx| ed.prepare_refresh_open_diffs(&changeset, cx));
+        for (rel_path, tab_gen) in to_reload {
+            self.fetch_diff_patch(rel_path, tab_gen, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_diff_for_change(
+        &mut self,
+        change: FileChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.project.as_ref().map(|p| p.root().to_path_buf());
+        let is_binary = change.binary;
+        let rel_path = change.path.clone();
+        let tab_gen = self.editor.update(cx, |ed, cx| {
+            ed.open_diff_tab(change, root.as_deref(), window, cx)
+        });
+        if !is_binary {
+            self.fetch_diff_patch(rel_path, tab_gen, cx);
+        }
+    }
+
+    fn reload_single_diff(&mut self, rel_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(changeset) = self.changeset.clone() else {
+            self.refresh_review_changes(cx);
+            return;
+        };
+        let to_reload = self
+            .editor
+            .update(cx, |ed, cx| ed.prepare_refresh_open_diffs(&changeset, cx));
+        let target_norm = changes_panel::normalize_rel_path(&rel_path);
+        for (path, tab_gen) in to_reload {
+            if changes_panel::normalize_rel_path(&path) == target_norm {
+                self.fetch_diff_patch(path, tab_gen, cx);
+            }
+        }
+    }
+
+    fn fetch_diff_patch(&self, rel_path: PathBuf, tab_gen: u64, cx: &mut Context<Self>) {
+        let (Some(repo), Some(changeset)) = (self.review_repo.clone(), self.changeset.clone())
+        else {
+            return;
+        };
+        let options = self.diff_options;
+        let project_gen = self.project_generation;
+        let path_for_bg = rel_path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    repo.file_patch(&changeset, &path_for_bg, options)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                wb.editor.update(cx, |ed, cx| {
+                    ed.apply_diff_patch(&rel_path, tab_gen, result, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn apply_diff_options(&mut self, options: DiffOptions, cx: &mut Context<Self>) {
+        if self.diff_options == options {
+            return;
+        }
+        self.diff_options = options;
+        self.changes_panel
+            .update(cx, |p, cx| p.set_diff_options(options, cx));
+        self.editor
+            .update(cx, |ed, cx| ed.set_diff_options(options, cx));
+
+        if let Some(changeset) = self.changeset.clone() {
+            let to_reload = self
+                .editor
+                .update(cx, |ed, cx| ed.prepare_refresh_open_diffs(&changeset, cx));
+            for (rel_path, tab_gen) in to_reload {
+                self.fetch_diff_patch(rel_path, tab_gen, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn mark_reviewed(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.review_repo.clone() else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        self.review_generation = self.review_generation.wrapping_add(1);
+        let review_gen = self.review_generation;
+        self.changes_panel
+            .update(cx, |p, cx| p.set_marking_reviewed(true, cx));
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { repo.mark_reviewed() })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen || wb.review_generation != review_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(baseline) => {
+                        let empty = ChangeSet {
+                            current_tree: baseline.tree.clone(),
+                            baseline,
+                            files: Vec::new(),
+                        };
+                        wb.changeset = Some(Arc::new(empty.clone()));
+                        wb.changes_panel.update(cx, |p, cx| {
+                            p.set_result(empty, Vec::new(), cx);
+                        });
+                        wb.problems_panel.update(cx, |p, cx| {
+                            p.set_issues(Vec::new(), cx);
+                        });
+                        wb.editor.update(cx, |ed, cx| {
+                            ed.mark_all_diffs_reviewed(cx);
+                        });
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        wb.changes_panel
+                            .update(cx, |p, cx| p.set_error(e.to_string(), cx));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_file_scan(&mut self, project: Project, generation: u64, cx: &mut Context<Self>) {
@@ -389,6 +762,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if events.is_empty() {
+            return;
+        }
         let mut tree_events = Vec::new();
         let mut needs_rescan = false;
 
@@ -430,16 +806,27 @@ impl Workbench {
         if needs_rescan {
             self.schedule_file_rescan(cx);
         }
+        self.schedule_review_refresh(cx);
     }
 
     fn open_file_in_editor(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_at_line_in_editor(path, None, window, cx);
+    }
+
+    fn open_file_at_line_in_editor(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let root = self.project.as_ref().map(|p| p.root().to_path_buf());
         let resolved = match &root {
             Some(r) => project_tree::resolve_path(r, &path),
             None => path,
         };
         self.editor.update(cx, |ed, cx| {
-            ed.open_file(resolved, root, window, cx);
+            ed.open_file_at_line(resolved, root, line, window, cx);
         });
     }
 
@@ -612,6 +999,8 @@ impl Workbench {
             }
             None => ("–".into(), "열린 프로젝트 없음".into()),
         };
+        let change_count = self.changes_panel.read(cx).change_count();
+        let issue_count = self.problems_panel.read(cx).issue_count();
 
         // 라이브러리 기본은 위아래 그라데이션이라, Rider처럼 단색으로 덮는다.
         TitleBar::new().bg(rgb(PANEL_BG)).child(
@@ -622,55 +1011,129 @@ impl Workbench {
                 .size_full()
                 .pr_2()
                 .text_size(px(FONT))
-                // 왼쪽: 프로젝트 위젯 (Windows TitleBar 드래그와 충돌하지 않게 MouseDown에서 prevent_default)
+                // 왼쪽: 프로젝트 위젯 + 검토 후 변경 요약 (Windows TitleBar 드래그 충돌 방지)
                 .child(
                     div()
-                        .id("toolbar-project")
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(HOVER_BG)))
-                        .tooltip(|window, cx| {
-                            Tooltip::new(keymap::tooltip_with_shortcut(
-                                "프로젝트 열기",
-                                ShortcutId::OpenProject,
-                            ))
-                            .build(window, cx)
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.on_open_project(&OpenProject, window, cx);
-                        }))
                         .child(
                             div()
-                                .size_5()
-                                .rounded(px(4.))
-                                .bg(rgb(if self.project.is_some() {
-                                    ACCENT
-                                } else {
-                                    SELECTED_BG
-                                }))
+                                .id("toolbar-project")
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .text_size(px(FONT_SMALL))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .child(badge_char),
+                                .gap_1p5()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(HOVER_BG)))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new(keymap::tooltip_with_shortcut(
+                                        "프로젝트 열기",
+                                        ShortcutId::OpenProject,
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_open_project(&OpenProject, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .size_5()
+                                        .rounded(px(4.))
+                                        .bg(rgb(if self.project.is_some() {
+                                            ACCENT
+                                        } else {
+                                            SELECTED_BG
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(FONT_SMALL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child(badge_char),
+                                )
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(project_label))
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size_3()
+                                        .text_color(rgb(MUTED)),
+                                ),
                         )
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(project_label))
-                        .child(
-                            Icon::new(IconName::ChevronDown)
-                                .size_3()
-                                .text_color(rgb(MUTED)),
-                        ),
+                        .when(self.project.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .id("toolbar-changes")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_SMALL))
+                                    .when(change_count > 0, |b| {
+                                        b.bg(rgb(TOGGLE_ACTIVE_BG))
+                                            .text_color(rgb(TEXT))
+                                            .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                    })
+                                    .when(change_count == 0, |b| {
+                                        b.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER_BG)))
+                                    })
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("변경 도구 창 열기").build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.left = Some(LeftTool::Changes);
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(IconName::FileDiff).size_3p5().text_color(
+                                        rgb(if change_count > 0 { INFO } else { MUTED }),
+                                    ))
+                                    .child(format!("검토 후 변경 {change_count}개")),
+                            )
+                        })
+                        .when(issue_count > 0, |d| {
+                            d.child(
+                                div()
+                                    .id("toolbar-build-issues")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(rgb(WARNING_BG))
+                                    .hover(|s| s.bg(rgb(WARNING_BG_HOVER)))
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_SMALL))
+                                    .text_color(rgb(WARNING))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("문제 도구 창에서 빌드 파일 누락 경고 보기")
+                                            .build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bottom = Some(BottomTool::Problems);
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(IconName::TriangleAlert).size_3p5())
+                                    .child(format!("빌드 파일 경고 {issue_count}개")),
+                            )
+                        }),
                 )
                 // 오른쪽: 빌드 대상 + 빌드 버튼(5단계), 검색(1단계).
                 .child(
@@ -722,24 +1185,40 @@ impl Workbench {
 
     fn left_stripe(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let project_tip = keymap::tooltip_with_shortcut("프로젝트", ShortcutId::ToggleProjectPanel);
+        let change_count = self.changes_panel.read(cx).change_count();
+        let issue_count = self.problems_panel.read(cx).issue_count();
+        let changes_tip = if change_count > 0 {
+            format!("변경 ({change_count})")
+        } else {
+            "변경".to_string()
+        };
+        let problems_tip = if issue_count > 0 {
+            format!("문제 ({issue_count})")
+        } else {
+            "문제".to_string()
+        };
+
         let top = [
             (
                 LeftTool::Project,
                 IconName::Folder,
                 "left-project",
                 project_tip,
+                false,
             ),
             (
                 LeftTool::Changes,
                 IconName::FileDiff,
                 "left-changes",
-                "변경".to_string(),
+                changes_tip,
+                change_count > 0,
             ),
             (
                 LeftTool::Structure,
                 IconName::ListTree,
                 "left-structure",
                 "구조".to_string(),
+                false,
             ),
         ];
         let bottom = [
@@ -748,18 +1227,20 @@ impl Workbench {
                 IconName::Hammer,
                 "bottom-build",
                 "빌드".to_string(),
+                false,
             ),
             (
                 BottomTool::Problems,
                 IconName::CircleAlert,
                 "bottom-problems",
-                "문제".to_string(),
+                problems_tip,
+                issue_count > 0,
             ),
         ];
         stripe()
             .border_r_1()
-            .children(top.map(|(tool, icon, id, label)| {
-                stripe_button(id, icon, label, self.left == Some(tool), false).on_click(
+            .children(top.map(|(tool, icon, id, label, badge)| {
+                stripe_button(id, icon, label, self.left == Some(tool), badge).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.left = toggle(this.left, tool);
                         cx.notify();
@@ -767,8 +1248,8 @@ impl Workbench {
                 )
             }))
             .child(div().flex_1())
-            .children(bottom.map(|(tool, icon, id, label)| {
-                stripe_button(id, icon, label, self.bottom == Some(tool), false).on_click(
+            .children(bottom.map(|(tool, icon, id, label, badge)| {
+                stripe_button(id, icon, label, self.bottom == Some(tool), badge).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.bottom = toggle(this.bottom, tool);
                         cx.notify();
@@ -810,15 +1291,7 @@ impl Workbench {
     fn left_panel(&self) -> AnyElement {
         match self.left {
             Some(LeftTool::Project) => self.project_panel.clone().into_any_element(),
-            Some(LeftTool::Changes) => tool_window(
-                "변경",
-                None,
-                placeholder(
-                    "LLM이 바꾼 파일이 여기에 보여요",
-                    "변경 목록과 비교 화면은 2단계에서 만들어요",
-                ),
-            )
-            .into_any_element(),
+            Some(LeftTool::Changes) => self.changes_panel.clone().into_any_element(),
             Some(LeftTool::Structure) => tool_window(
                 "구조",
                 None,
@@ -846,28 +1319,27 @@ impl Workbench {
         let Some(tool) = self.bottom else {
             return div().into_any_element();
         };
-        let (title, body) = match tool {
-            BottomTool::Build => (
+        match tool {
+            BottomTool::Build => tool_window(
                 "빌드",
+                None,
                 placeholder(
                     "빌드 출력과 오류",
                     "5단계에서 만들어요 (Windows: Visual Studio, macOS: Linux 서버 원격 빌드)",
                 ),
-            ),
-            BottomTool::Problems => (
-                "문제",
-                placeholder("빌드 오류와 경고 목록", "5단계에서 만들어요"),
-            ),
-        };
-        tool_window(title, None, body).into_any_element()
+            )
+            .into_any_element(),
+            BottomTool::Problems => self.problems_panel.clone().into_any_element(),
+        }
     }
 
     fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let (herdr_color, herdr_text) = self.agents.read(cx).status_summary();
-        let file_status = self.editor.read(cx).active_status(cx);
-        let left_text = match (&self.status_notice, &file_status) {
+        let tab_status = self.editor.read(cx).active_status(cx);
+        let left_text = match (&self.status_notice, &tab_status) {
             (Some(notice), _) => notice.clone(),
-            (None, Some(st)) => st.relative_path.clone(),
+            (None, Some(ActiveTabStatus::File(st))) => st.relative_path.clone(),
+            (None, Some(ActiveTabStatus::Diff(st))) => format!("비교 · {}", st.relative_path),
             (None, None) => self
                 .project
                 .as_ref()
@@ -889,24 +1361,47 @@ impl Workbench {
             .text_color(rgb(MUTED))
             .child(div().min_w_0().truncate().child(left_text))
             .child(div().flex_1())
-            .when_some(file_status, |d, st| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .child(format!("{}:{}", st.line, st.column)),
-                )
-                .child(div().flex_shrink_0().child(st.line_ending_label))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .when(st.is_lossy, |d| d.text_color(rgb(WARNING)))
-                        .child(if st.is_lossy {
-                            format!("{} (읽기 전용)", st.encoding_label)
-                        } else {
-                            st.encoding_label.to_string()
-                        }),
-                )
-                .child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|"))
+            .when_some(tab_status, |d, status| match status {
+                ActiveTabStatus::File(st) => d
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(format!("{}:{}", st.line, st.column)),
+                    )
+                    .child(div().flex_shrink_0().child(st.line_ending_label))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .when(st.is_lossy, |d| d.text_color(rgb(WARNING)))
+                            .child(if st.is_lossy {
+                                format!("{} (읽기 전용)", st.encoding_label)
+                            } else {
+                                st.encoding_label.to_string()
+                            }),
+                    )
+                    .child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|")),
+                ActiveTabStatus::Diff(st) => d
+                    .child(div().flex_shrink_0().child(st.status_label))
+                    .when(!st.binary && st.additions > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(SUCCESS))
+                                .child(format!("+{}", st.additions)),
+                        )
+                    })
+                    .when(!st.binary && st.deletions > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(DELETED))
+                                .child(format!("-{}", st.deletions)),
+                        )
+                    })
+                    .when_some(st.encoding_label, |d, enc| {
+                        d.child(div().flex_shrink_0().child(enc))
+                    })
+                    .child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|")),
             })
             .child(
                 div()
@@ -1145,4 +1640,56 @@ fn main() {
             .expect("창을 열지 못함");
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AssetSource;
+    use gpui_kit::assets::IconName;
+
+    use super::AppAssets;
+
+    /// 화면에서 쓰는 모든 Lucide 아이콘 SVG가 `AppAssets`에 등록되어 있는지 확인한다.
+    #[test]
+    fn all_used_icons_load_from_app_assets() {
+        let used = [
+            IconName::ArrowDown,
+            IconName::ArrowUp,
+            IconName::Bot,
+            IconName::CheckCheck,
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::CircleAlert,
+            IconName::CircleCheck,
+            IconName::Close,
+            IconName::Columns2,
+            IconName::Crosshair,
+            IconName::ExternalLink,
+            IconName::File,
+            IconName::FileCode,
+            IconName::FileDiff,
+            IconName::FileMinus,
+            IconName::FilePen,
+            IconName::FilePlus,
+            IconName::Folder,
+            IconName::FolderOpen,
+            IconName::GitBranch,
+            IconName::Hammer,
+            IconName::ListTree,
+            IconName::Lock,
+            IconName::MessageSquare,
+            IconName::RefreshCw,
+            IconName::Rows2,
+            IconName::Save,
+            IconName::Search,
+            IconName::TriangleAlert,
+        ];
+        for icon in used {
+            let path = icon.path();
+            let loaded = AppAssets
+                .load(path.as_ref())
+                .unwrap_or_else(|e| panic!("아이콘 로드 오류 ({path}): {e}"));
+            assert!(loaded.is_some(), "아이콘 SVG 누락: {path}");
+        }
+    }
 }

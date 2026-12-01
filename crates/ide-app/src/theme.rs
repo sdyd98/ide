@@ -29,6 +29,11 @@ pub const WARNING_BG: u32 = 0x3d2e22;
 pub const WARNING_BG_HOVER: u32 = 0x4a3727;
 pub const SUCCESS: u32 = 0x5fb865;
 pub const INFO: u32 = 0x548af7;
+/// 변경 목록·비교 화면의 삭제/이름 바뀜 표시 색.
+pub const DELETED: u32 = 0xd96b6b;
+pub const RENAMED: u32 = 0xc77dff;
+/// 토글 활성 배경( Rider 다크 계열 파란 틴트 ).
+pub const TOGGLE_ACTIVE_BG: u32 = 0x2d3f5e;
 
 /// 기본 글자 크기 (Rider New UI 기본 UI 글꼴 13px).
 pub const FONT: f32 = 13.;

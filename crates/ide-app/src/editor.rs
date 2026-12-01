@@ -1,6 +1,8 @@
-//! 중앙 멀티 탭 코드 에디터 (`Entity<EditorWorkspace>`).
+//! 중앙 멀티 탭 코드 에디터 및 비교 화면 (`Entity<EditorWorkspace>`).
 //!
-//! - `gpui-component`의 `Editor` + `syntax::register_cpp()`(Visual Assist 색)를 쓴다.
+//! - 일반 편집 탭: `gpui-component`의 `Editor` + `syntax::register_cpp()`(Visual Assist 색)를 쓴다.
+//! - 비교 탭(2단계): `gpui-component`의 `Diff`를 쓰며 기본 좌우(`Split`), 한 줄(`Unified`) 전환,
+//!   공백·줄바꿈 무시 토글, 이전/다음 변경 이동, 줄 클릭 시 편집 탭 해당 줄 이동을 지원한다.
 //! - 파일 읽기·저장은 `ide_core::text::{load, save}`를 백그라운드 실행기에서 호출한다.
 //! - `is_lossy()` 파일은 원본 보호를 위해 읽기 전용으로 열고 상단에 알림 막대를 띄운다.
 //! - 1MB 이상 큰 파일은 첫 화면 지연을 막으려고 구문 강조·접기를 끈 채로 열고,
@@ -13,11 +15,16 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::diff::{
+    Diff, DiffFile, DiffHoverHighlight, DiffLinePosition, DiffMode, DiffSide, DiffState,
+};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
-use ide_core::text::{self, TextFormat};
+use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange, FilePatch};
+use ide_core::text::{self, Encoding, TextFormat};
 
+use crate::changes_panel::{default_diff_options, normalize_rel_path, status_visual};
 use crate::keymap;
 use crate::theme::*;
 
@@ -30,8 +37,19 @@ const MAX_RECENT_FILES: usize = 50;
 
 /// 에디터에서 워크벤치로 알리는 이벤트.
 pub enum EditorWorkspaceEvent {
-    /// 상태바 정보(경로, 줄:열, 인코딩, 줄바꿈)가 바뀜.
+    /// 상태바 정보(경로, 줄:열, 인코딩, 줄바꿈, 비교 요약) 또는 활성 비교 탭이 바뀜.
     StatusChanged,
+    /// 비교 탭 상단에서 공백 무시 / 줄바꿈 무시 토글을 바꿈.
+    DiffOptionsChanged(DiffOptions),
+    /// 비교 탭의 줄 클릭 또는 "편집기로 열기" 버튼으로 편집 탭 열기 요청.
+    OpenFileFromDiff {
+        relative_path: PathBuf,
+        line: Option<usize>,
+    },
+    /// 비교 탭 오류 배너에서 다시 시도 클릭.
+    RequestReloadDiff(PathBuf),
+    /// 파일 저장 완료 (변경 목록 갱신 보조).
+    FileSaved,
 }
 
 /// 상태바에 표시할 현재 파일 정보 스냅샷.
@@ -45,6 +63,24 @@ pub struct ActiveFileStatus {
     pub is_lossy: bool,
     pub dirty: bool,
     pub large_file_degraded: bool,
+}
+
+/// 상태바에 표시할 현재 비교 탭 정보 스냅샷.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveDiffStatus {
+    pub relative_path: String,
+    pub status_label: &'static str,
+    pub additions: u32,
+    pub deletions: u32,
+    pub binary: bool,
+    pub encoding_label: Option<&'static str>,
+}
+
+/// 상태바에 표시할 활성 탭 상태.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveTabStatus {
+    File(ActiveFileStatus),
+    Diff(ActiveDiffStatus),
 }
 
 struct OpenTab {
@@ -62,18 +98,89 @@ struct OpenTab {
     _subscriptions: Vec<Subscription>,
 }
 
-/// 중앙 멀티 탭 에디터 독립 엔티티.
+enum DiffContentState {
+    Loading,
+    Ready { encoding: Encoding },
+    Binary,
+    NoChanges,
+    Error(String),
+}
+
+struct DiffTab {
+    /// 엔진 `file_patch` 호출에 그대로 넘길 프로젝트 기준 상대 경로.
+    relative_path: PathBuf,
+    /// 구분자를 `/`로 통일한 표시·비교용 상대 경로.
+    display_path: String,
+    /// 프로젝트 루트와 합친 절대 경로 (탐색기 위치 찾기용).
+    abs_path: PathBuf,
+    name: String,
+    change: FileChange,
+    diff_state: Entity<DiffState>,
+    content: DiffContentState,
+    generation: u64,
+    notice: Option<String>,
+}
+
+enum WorkspaceTab {
+    File(OpenTab),
+    Diff(DiffTab),
+}
+
+impl WorkspaceTab {
+    fn as_file(&self) -> Option<&OpenTab> {
+        match self {
+            WorkspaceTab::File(t) => Some(t),
+            WorkspaceTab::Diff(_) => None,
+        }
+    }
+
+    fn as_file_mut(&mut self) -> Option<&mut OpenTab> {
+        match self {
+            WorkspaceTab::File(t) => Some(t),
+            WorkspaceTab::Diff(_) => None,
+        }
+    }
+
+    fn as_diff(&self) -> Option<&DiffTab> {
+        match self {
+            WorkspaceTab::Diff(t) => Some(t),
+            WorkspaceTab::File(_) => None,
+        }
+    }
+
+    fn as_diff_mut(&mut self) -> Option<&mut DiffTab> {
+        match self {
+            WorkspaceTab::Diff(t) => Some(t),
+            WorkspaceTab::File(_) => None,
+        }
+    }
+
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            WorkspaceTab::File(t) => t.editor.focus_handle(cx),
+            WorkspaceTab::Diff(t) => t.diff_state.focus_handle(cx),
+        }
+    }
+}
+
+/// 중앙 멀티 탭 에디터·비교 화면 독립 엔티티.
 pub struct EditorWorkspace {
-    tabs: Vec<OpenTab>,
+    tabs: Vec<WorkspaceTab>,
     active: Option<usize>,
-    /// 최근 연 파일 목록(최신이 앞).
+    /// 최근 연 편집 파일 목록(최신이 앞).
     recent_files: Vec<PathBuf>,
     /// 중복 백그라운드 열기를 막기 위한 집합.
     loading: HashSet<PathBuf>,
+    /// 파일 로딩이 끝난 직후 이동할 1-based 줄 번호.
+    pending_lines: HashMap<PathBuf, usize>,
     /// 방금 저장한 파일의 시각(자기 저장으로 인한 감시 이벤트 무시).
     recently_saved: HashMap<PathBuf, Instant>,
+    /// 비교 탭 표시 방식 (기본 좌우 Split, docs/stage2-contract.md 4-2).
+    diff_mode: DiffMode,
+    /// 공백·줄바꿈 무시 옵션 (워크벤치·변경 도구 창과 동기화).
+    diff_options: DiffOptions,
     /// 직전에 워크벤치로 알린 상태바 스냅샷(변화 없으면 notify 생략).
-    last_status: Option<ActiveFileStatus>,
+    last_status: Option<ActiveTabStatus>,
     /// 파일 열기 실패 등 탭 밖에서 띄울 안내.
     banner_error: Option<String>,
 }
@@ -87,17 +194,32 @@ impl EditorWorkspace {
             active: None,
             recent_files: Vec::new(),
             loading: HashSet::new(),
+            pending_lines: HashMap::new(),
             recently_saved: HashMap::new(),
+            diff_mode: DiffMode::Split,
+            diff_options: default_diff_options(),
             last_status: None,
             banner_error: None,
         }
     }
 
-    /// 현재 활성 탭의 파일 경로.
+    /// 현재 활성 탭의 파일 절대 경로 (삭제된 비교 탭이면 `None`).
     pub fn active_path(&self) -> Option<&Path> {
+        match self.active.and_then(|ix| self.tabs.get(ix)) {
+            Some(WorkspaceTab::File(t)) => Some(t.path.as_path()),
+            Some(WorkspaceTab::Diff(t)) if t.change.status != ChangeStatus::Deleted => {
+                Some(t.abs_path.as_path())
+            }
+            _ => None,
+        }
+    }
+
+    /// 현재 활성 탭이 비교 탭이면 프로젝트 기준 상대 경로를 돌려준다.
+    pub fn active_diff_relative_path(&self) -> Option<&Path> {
         self.active
             .and_then(|ix| self.tabs.get(ix))
-            .map(|t| t.path.as_path())
+            .and_then(WorkspaceTab::as_diff)
+            .map(|t| t.relative_path.as_path())
     }
 
     /// 최근 연 파일 목록(최신순).
@@ -109,30 +231,56 @@ impl EditorWorkspace {
     pub fn is_composing(&self, cx: &App) -> bool {
         self.active
             .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)
             .is_some_and(|t| t.editor.read(cx).is_composing())
     }
 
-    /// 현재 활성 에디터의 포커스 핸들을 돌려준다 (`Esc`로 에디터 복귀 시 사용).
+    /// 현재 활성 탭(에디터 또는 비교 화면)의 포커스 핸들을 돌려준다 (`Esc` 복귀 시 사용).
     pub fn active_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         self.active
             .and_then(|ix| self.tabs.get(ix))
-            .map(|t| t.editor.focus_handle(cx))
+            .map(|t| t.focus_handle(cx))
     }
 
-    /// 상태바에 표시할 현재 파일 상태를 계산한다.
-    pub fn active_status(&self, cx: &App) -> Option<ActiveFileStatus> {
-        let tab = self.active.and_then(|ix| self.tabs.get(ix))?;
-        let pos = tab.editor.read(cx).cursor_position();
-        Some(ActiveFileStatus {
-            relative_path: tab.relative_path.clone(),
-            line: (pos.line as usize) + 1,
-            column: (pos.character as usize) + 1,
-            encoding_label: tab.format.encoding().label(),
-            line_ending_label: tab.format.line_ending().label(),
-            is_lossy: tab.format.is_lossy(),
-            dirty: tab.dirty,
-            large_file_degraded: tab.large_file_degraded,
-        })
+    /// 상태바에 표시할 현재 활성 탭 상태를 계산한다.
+    pub fn active_status(&self, cx: &App) -> Option<ActiveTabStatus> {
+        match self.active.and_then(|ix| self.tabs.get(ix))? {
+            WorkspaceTab::File(tab) => {
+                let pos = tab.editor.read(cx).cursor_position();
+                Some(ActiveTabStatus::File(ActiveFileStatus {
+                    relative_path: tab.relative_path.clone(),
+                    line: (pos.line as usize) + 1,
+                    column: (pos.character as usize) + 1,
+                    encoding_label: tab.format.encoding().label(),
+                    line_ending_label: tab.format.line_ending().label(),
+                    is_lossy: tab.format.is_lossy(),
+                    dirty: tab.dirty,
+                    large_file_degraded: tab.large_file_degraded,
+                }))
+            }
+            WorkspaceTab::Diff(tab) => {
+                let encoding_label = match &tab.content {
+                    DiffContentState::Ready { encoding, .. } => Some(encoding.label()),
+                    _ => None,
+                };
+                Some(ActiveTabStatus::Diff(ActiveDiffStatus {
+                    relative_path: tab.display_path.clone(),
+                    status_label: tab.change.status.label(),
+                    additions: tab.change.additions,
+                    deletions: tab.change.deletions,
+                    binary: tab.change.binary,
+                    encoding_label,
+                }))
+            }
+        }
+    }
+
+    /// 워크벤치에서 비교 옵션이 바뀌었을 때 상단 토글 표시를 맞춘다.
+    pub fn set_diff_options(&mut self, options: DiffOptions, cx: &mut Context<Self>) {
+        if self.diff_options != options {
+            self.diff_options = options;
+            cx.notify();
+        }
     }
 
     /// 프로젝트를 새로 열었을 때 기존 탭과 최근 기록을 비운다.
@@ -141,24 +289,41 @@ impl EditorWorkspace {
         self.active = None;
         self.recent_files.clear();
         self.loading.clear();
+        self.pending_lines.clear();
         self.recently_saved.clear();
         self.banner_error = None;
         self.emit_status_if_changed(cx);
         cx.notify();
     }
 
-    /// 파일을 연다. 이미 탭에 있으면 활성화하고, 없으면 백그라운드에서 읽는다.
-    pub fn open_file(
+    /// 파일을 연다. 이미 탭에 있으면 활성화하고, `line`(1-based)이 주어지면 그 줄로 커서와 스크롤을 이동한다.
+    pub fn open_file_at_line(
         &mut self,
         path: PathBuf,
         project_root: Option<PathBuf>,
+        line: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.banner_error = None;
-        if let Some(ix) = self.tabs.iter().position(|t| t.path == path) {
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| t.as_file().is_some_and(|f| f.path == path))
+        {
             self.activate_tab(ix, window, cx);
+            if let Some(target_line) = line
+                && let Some(tab) = self.tabs[ix].as_file()
+            {
+                let editor = tab.editor.clone();
+                jump_to_line(&editor, target_line, window, cx);
+                self.emit_status_if_changed(cx);
+            }
             return;
+        }
+
+        if let Some(target_line) = line {
+            self.pending_lines.insert(path.clone(), target_line);
         }
         if !self.loading.insert(path.clone()) {
             return;
@@ -180,6 +345,7 @@ impl EditorWorkspace {
 
             let _ = this.update_in(cx, |workspace, window, cx| {
                 workspace.loading.remove(&path);
+                let target_line = workspace.pending_lines.remove(&path);
                 let (decoded_res, meta_len, read_took) = loaded;
                 match decoded_res {
                     Ok(decoded) => {
@@ -199,6 +365,7 @@ impl EditorWorkspace {
                             decoded.format,
                             byte_len,
                             read_took,
+                            target_line,
                             window,
                             cx,
                         );
@@ -214,6 +381,187 @@ impl EditorWorkspace {
         .detach();
     }
 
+    /// 비교 탭을 열거나 이미 열린 비교 탭을 활성화하고, 새 패치 세대 번호를 돌려준다.
+    pub fn open_diff_tab(
+        &mut self,
+        change: FileChange,
+        project_root: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.banner_error = None;
+        let display_path = normalize_rel_path(&change.path);
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| t.as_diff().is_some_and(|d| d.display_path == display_path))
+        {
+            let generation = if let Some(tab) = self.tabs[ix].as_diff_mut() {
+                tab.change = change;
+                tab.notice = None;
+                tab.generation = tab.generation.wrapping_add(1);
+                if matches!(tab.content, DiffContentState::Error(_)) {
+                    tab.content = DiffContentState::Loading;
+                }
+                tab.generation
+            } else {
+                0
+            };
+            self.activate_tab(ix, window, cx);
+            return generation;
+        }
+
+        let abs_path = match project_root {
+            Some(root) => root.join(&change.path),
+            None => change.path.clone(),
+        };
+        let mode = self.diff_mode;
+        let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx).with_mode(mode));
+        let content = if change.binary {
+            DiffContentState::Binary
+        } else {
+            DiffContentState::Loading
+        };
+        let generation = 1;
+        let tab = DiffTab {
+            name: file_display_name(&change.path),
+            relative_path: change.path.clone(),
+            display_path,
+            abs_path,
+            change,
+            diff_state,
+            content,
+            generation,
+            notice: None,
+        };
+        self.tabs.push(WorkspaceTab::Diff(tab));
+        let ix = self.tabs.len() - 1;
+        self.activate_tab(ix, window, cx);
+        generation
+    }
+
+    /// 백그라운드에서 불러온 파일 패치를 해당 비교 탭에 반영한다.
+    pub fn apply_diff_patch(
+        &mut self,
+        relative_path: &Path,
+        generation: u64,
+        result: Result<FilePatch, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = normalize_rel_path(relative_path);
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .filter_map(WorkspaceTab::as_diff_mut)
+            .find(|t| t.display_path == key)
+        else {
+            return;
+        };
+        if tab.generation != generation {
+            return;
+        }
+
+        match result {
+            Ok(file_patch) => {
+                if file_patch.binary {
+                    tab.diff_state
+                        .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                    tab.content = DiffContentState::Binary;
+                } else if file_patch.patch.trim().is_empty() {
+                    tab.diff_state
+                        .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                    tab.content = DiffContentState::NoChanges;
+                } else {
+                    match parse_diff_files(&file_patch.patch, &tab.relative_path) {
+                        Ok(files) if files.is_empty() => {
+                            tab.diff_state
+                                .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                            tab.content = DiffContentState::NoChanges;
+                        }
+                        Ok(files) if files.iter().all(DiffFile::is_binary) => {
+                            tab.diff_state
+                                .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                            tab.content = DiffContentState::Binary;
+                        }
+                        Ok(files) => {
+                            tab.diff_state.update(cx, |s, cx| s.set_files(files, cx));
+                            tab.content = DiffContentState::Ready {
+                                encoding: file_patch.encoding,
+                            };
+                        }
+                        Err(err) => {
+                            tab.diff_state
+                                .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                            tab.content = DiffContentState::Error(err);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tab.content = DiffContentState::Error(err);
+            }
+        }
+        self.emit_status_if_changed(cx);
+        cx.notify();
+    }
+
+    /// 새 `ChangeSet`에 맞춰 열려 있는 모든 비교 탭의 메타데이터를 갱신하고,
+    /// 다시 패치를 받아 와야 할 `(상대 경로, 세대 번호)` 목록을 돌려준다.
+    pub fn prepare_refresh_open_diffs(
+        &mut self,
+        changeset: &ChangeSet,
+        cx: &mut Context<Self>,
+    ) -> Vec<(PathBuf, u64)> {
+        let mut to_reload = Vec::new();
+        for tab in self.tabs.iter_mut().filter_map(WorkspaceTab::as_diff_mut) {
+            let found = changeset
+                .files
+                .iter()
+                .find(|c| normalize_rel_path(&c.path) == tab.display_path);
+            tab.generation = tab.generation.wrapping_add(1);
+            if let Some(change) = found {
+                tab.change = change.clone();
+                if change.binary {
+                    tab.diff_state
+                        .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                    tab.content = DiffContentState::Binary;
+                } else {
+                    to_reload.push((change.path.clone(), tab.generation));
+                }
+            } else {
+                tab.change.additions = 0;
+                tab.change.deletions = 0;
+                tab.change.binary = false;
+                tab.diff_state
+                    .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                tab.content = DiffContentState::NoChanges;
+            }
+        }
+        self.emit_status_if_changed(cx);
+        cx.notify();
+        to_reload
+    }
+
+    /// "검토 완료" 뒤 열려 있는 비교 탭을 모두 변경 없음 상태로 정리한다.
+    pub fn mark_all_diffs_reviewed(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for tab in self.tabs.iter_mut().filter_map(WorkspaceTab::as_diff_mut) {
+            tab.generation = tab.generation.wrapping_add(1);
+            tab.change.additions = 0;
+            tab.change.deletions = 0;
+            tab.change.binary = false;
+            tab.notice = None;
+            tab.diff_state
+                .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            tab.content = DiffContentState::NoChanges;
+            changed = true;
+        }
+        if changed {
+            self.emit_status_if_changed(cx);
+            cx.notify();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_open_tab(
         &mut self,
@@ -223,11 +571,22 @@ impl EditorWorkspace {
         format: TextFormat,
         byte_len: usize,
         read_took: Duration,
+        target_line: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ix) = self.tabs.iter().position(|t| t.path == path) {
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| t.as_file().is_some_and(|f| f.path == path))
+        {
             self.activate_tab(ix, window, cx);
+            if let Some(line) = target_line
+                && let Some(tab) = self.tabs[ix].as_file()
+            {
+                let editor = tab.editor.clone();
+                jump_to_line(&editor, line, window, cx);
+            }
             return;
         }
 
@@ -268,7 +627,7 @@ impl EditorWorkspace {
             name: file_display_name(&path),
             relative_path: rel,
             path: path.clone(),
-            editor,
+            editor: editor.clone(),
             format,
             byte_len,
             dirty: false,
@@ -279,10 +638,14 @@ impl EditorWorkspace {
             _subscriptions: subscriptions,
         };
 
-        self.tabs.push(tab);
+        self.tabs.push(WorkspaceTab::File(tab));
         let ix = self.tabs.len() - 1;
         self.record_recent(path);
         self.activate_tab(ix, window, cx);
+        if let Some(line) = target_line {
+            jump_to_line(&editor, line, window, cx);
+            self.emit_status_if_changed(cx);
+        }
     }
 
     fn bind_editor_subscriptions(
@@ -294,7 +657,11 @@ impl EditorWorkspace {
         let path_for_change = path.to_path_buf();
         let sub_change = cx.subscribe(editor, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
-                && let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path_for_change)
+                && let Some(tab) = this
+                    .tabs
+                    .iter_mut()
+                    .filter_map(WorkspaceTab::as_file_mut)
+                    .find(|t| t.path == path_for_change)
                 && !tab.format.is_lossy()
                 && !tab.dirty
             {
@@ -314,15 +681,17 @@ impl EditorWorkspace {
             return;
         }
         self.active = Some(ix);
-        let path = self.tabs[ix].path.clone();
-        self.record_recent(path);
-        let handle = self.tabs[ix].editor.focus_handle(cx);
+        if let Some(file_tab) = self.tabs[ix].as_file() {
+            let path = file_tab.path.clone();
+            self.record_recent(path);
+        }
+        let handle = self.tabs[ix].focus_handle(cx);
         window.focus(&handle, cx);
         self.emit_status_if_changed(cx);
         cx.notify();
     }
 
-    /// 활성 탭을 닫는다 (`⌘W` / `Ctrl+F4`). `EditorState`를 즉시 drop해 메모리를 회수한다.
+    /// 활성 탭을 닫는다 (`⌘W` / `Ctrl+F4`). `EditorState`/`DiffState`를 즉시 drop해 메모리를 회수한다.
     pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.active {
             self.close_tab(ix, window, cx);
@@ -344,7 +713,7 @@ impl EditorWorkspace {
                 None => 0,
             };
             self.active = Some(next);
-            let handle = self.tabs[next].editor.focus_handle(cx);
+            let handle = self.tabs[next].focus_handle(cx);
             window.focus(&handle, cx);
         }
         self.emit_status_if_changed(cx);
@@ -356,7 +725,7 @@ impl EditorWorkspace {
         let Some(ix) = self.active else {
             return;
         };
-        let Some(tab) = self.tabs.get_mut(ix) else {
+        let Some(tab) = self.tabs.get_mut(ix).and_then(WorkspaceTab::as_file_mut) else {
             return;
         };
         if tab.saving {
@@ -386,7 +755,13 @@ impl EditorWorkspace {
                 workspace
                     .recently_saved
                     .insert(path.clone(), Instant::now());
-                if let Some(tab) = workspace.tabs.iter_mut().find(|t| t.path == path) {
+                let saved_ok = result.is_ok();
+                if let Some(tab) = workspace
+                    .tabs
+                    .iter_mut()
+                    .filter_map(WorkspaceTab::as_file_mut)
+                    .find(|t| t.path == path)
+                {
                     tab.saving = false;
                     match result {
                         Ok(()) => {
@@ -400,6 +775,9 @@ impl EditorWorkspace {
                     }
                     workspace.emit_status_if_changed(cx);
                     cx.notify();
+                }
+                if saved_ok {
+                    cx.emit(EditorWorkspaceEvent::FileSaved);
                 }
             });
         })
@@ -419,12 +797,17 @@ impl EditorWorkspace {
         {
             return;
         }
-        let Some(ix) = self.tabs.iter().position(|t| t.path == changed_path) else {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .filter_map(WorkspaceTab::as_file_mut)
+            .find(|t| t.path == changed_path)
+        else {
             return;
         };
-        if self.tabs[ix].dirty {
-            if !self.tabs[ix].externally_changed {
-                self.tabs[ix].externally_changed = true;
+        if tab.dirty {
+            if !tab.externally_changed {
+                tab.externally_changed = true;
                 cx.notify();
             }
             return;
@@ -432,7 +815,7 @@ impl EditorWorkspace {
         self.reload_tab(changed_path.to_path_buf(), false, window, cx);
     }
 
-    /// 열린 탭을 디스크에서 다시 읽는다. `force == false`면 읽는 동안 편집이 생겼을 때 덮어쓰지 않는다.
+    /// 열린 편집 탭을 디스크에서 다시 읽는다. `force == false`면 읽는 동안 편집이 생겼을 때 덮어쓰지 않는다.
     fn reload_tab(
         &mut self,
         path: PathBuf,
@@ -448,7 +831,12 @@ impl EditorWorkspace {
                 .spawn(async move { text::load(&path_for_bg) })
                 .await;
             let _ = this.update_in(cx, |workspace, window, cx| {
-                let Some(tab) = workspace.tabs.iter_mut().find(|t| t.path == path) else {
+                let Some(tab) = workspace
+                    .tabs
+                    .iter_mut()
+                    .filter_map(WorkspaceTab::as_file_mut)
+                    .find(|t| t.path == path)
+                else {
                     return;
                 };
                 if !force && tab.dirty {
@@ -506,7 +894,7 @@ impl EditorWorkspace {
         let Some(ix) = self.active else {
             return;
         };
-        let Some(tab) = self.tabs.get(ix) else {
+        let Some(tab) = self.tabs.get(ix).and_then(WorkspaceTab::as_file) else {
             return;
         };
         if !tab.large_file_degraded {
@@ -530,13 +918,63 @@ impl EditorWorkspace {
             state.set_scroll_offset(prev_scroll, cx);
         });
         let subscriptions = self.bind_editor_subscriptions(&path, &new_editor, cx);
-        if let Some(tab) = self.tabs.get_mut(ix) {
+        if let Some(tab) = self.tabs.get_mut(ix).and_then(WorkspaceTab::as_file_mut) {
             tab.editor = new_editor;
             tab.large_file_degraded = false;
             tab._subscriptions = subscriptions;
         }
         self.emit_status_if_changed(cx);
         cx.notify();
+    }
+
+    fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        if self.diff_mode == mode {
+            return;
+        }
+        self.diff_mode = mode;
+        for tab in self.tabs.iter().filter_map(WorkspaceTab::as_diff) {
+            tab.diff_state.update(cx, |s, cx| s.set_mode(mode, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_diff_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.diff_options.ignore_whitespace = !self.diff_options.ignore_whitespace;
+        cx.emit(EditorWorkspaceEvent::DiffOptionsChanged(self.diff_options));
+        cx.notify();
+    }
+
+    fn toggle_diff_ignore_line_endings(&mut self, cx: &mut Context<Self>) {
+        self.diff_options.ignore_line_endings = !self.diff_options.ignore_line_endings;
+        cx.emit(EditorWorkspaceEvent::DiffOptionsChanged(self.diff_options));
+        cx.notify();
+    }
+
+    fn handle_diff_line_click(
+        &mut self,
+        display_path: &str,
+        position: &DiffLinePosition,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .filter_map(WorkspaceTab::as_diff_mut)
+            .find(|t| t.display_path == display_path)
+        else {
+            return;
+        };
+        if tab.change.status == ChangeStatus::Deleted {
+            tab.notice = Some("삭제된 파일은 편집기로 열 수 없어요.".into());
+            cx.notify();
+            return;
+        }
+        let line = resolve_editor_line(tab.diff_state.read(cx).files(), position);
+        let relative_path = tab.relative_path.clone();
+        cx.emit(EditorWorkspaceEvent::OpenFileFromDiff {
+            relative_path,
+            line: Some(line),
+        });
     }
 
     fn record_recent(&mut self, path: PathBuf) {
@@ -566,7 +1004,30 @@ impl EditorWorkspace {
             .overflow_x_scroll()
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let is_active = self.active == Some(ix);
-                let rel_tip = tab.relative_path.clone();
+                let (name, rel_tip, is_diff, is_lossy, dirty, externally_changed, diff_color) =
+                    match tab {
+                        WorkspaceTab::File(t) => (
+                            t.name.clone(),
+                            t.relative_path.clone(),
+                            false,
+                            t.format.is_lossy(),
+                            t.dirty,
+                            t.externally_changed,
+                            INFO,
+                        ),
+                        WorkspaceTab::Diff(t) => {
+                            let (_, color, _) = status_visual(t.change.status);
+                            (
+                                t.name.clone(),
+                                format!("비교 · {}", t.display_path),
+                                true,
+                                false,
+                                false,
+                                false,
+                                color,
+                            )
+                        }
+                    };
                 div()
                     .id(("editor-tab", ix))
                     .flex_shrink_0()
@@ -590,14 +1051,29 @@ impl EditorWorkspace {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_tab(ix, window, cx);
                     }))
-                    .when(tab.format.is_lossy(), |d| {
+                    .when(is_diff, |d| {
+                        d.child(
+                            Icon::new(IconName::FileDiff)
+                                .size_3p5()
+                                .text_color(rgb(diff_color)),
+                        )
+                    })
+                    .when(is_lossy, |d| {
                         d.child(Icon::new(IconName::Lock).size_3().text_color(rgb(WARNING)))
                     })
-                    .child(div().text_size(px(FONT)).child(tab.name.clone()))
-                    .when(tab.dirty, |d| {
+                    .child(div().text_size(px(FONT)).child(name))
+                    .when(is_diff, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(SUBTLE))
+                                .child("비교"),
+                        )
+                    })
+                    .when(dirty, |d| {
                         d.child(div().size(px(6.)).rounded_full().bg(rgb(INFO)))
                     })
-                    .when(tab.externally_changed, |d| {
+                    .when(externally_changed, |d| {
                         d.child(div().size(px(6.)).rounded_full().bg(rgb(WARNING)))
                     })
                     .child(
@@ -621,6 +1097,329 @@ impl EditorWorkspace {
                             .child(Icon::new(IconName::Close).size_3()),
                     )
             }))
+    }
+
+    fn diff_header_bar(&self, tab: &DiffTab, cx: &mut Context<Self>) -> Div {
+        let (_, status_color, _) = status_visual(tab.change.status);
+        let status_label = tab.change.status.label();
+        let path_label = if let Some(old) = &tab.change.old_path {
+            format!("{} → {}", normalize_rel_path(old), tab.display_path)
+        } else {
+            tab.display_path.clone()
+        };
+        let encoding_label = match &tab.content {
+            DiffContentState::Ready { encoding, .. } => Some(encoding.label()),
+            _ => None,
+        };
+        let is_split = self.diff_mode == DiffMode::Split;
+        let ignore_ws = self.diff_options.ignore_whitespace;
+        let ignore_eol = self.diff_options.ignore_line_endings;
+        let diff_state_prev = tab.diff_state.clone();
+        let diff_state_next = tab.diff_state.clone();
+        let can_open_file = tab.change.status != ChangeStatus::Deleted;
+        let rel_for_open = tab.relative_path.clone();
+
+        div()
+            .flex_shrink_0()
+            .h(px(34.))
+            .px_3()
+            .bg(rgb(PANEL_BG))
+            .border_b_1()
+            .border_color(rgb(SEAM))
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(FONT_SMALL))
+            // 왼쪽: 상태 배지 + 상대 경로 + +/- 통계 + 인코딩
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .bg(rgb(HOVER_BG))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(status_color))
+                    .child(status_label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(TEXT))
+                    .child(path_label),
+            )
+            .when(!tab.change.binary && tab.change.additions > 0, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(SUCCESS))
+                        .child(format!("+{}", tab.change.additions)),
+                )
+            })
+            .when(!tab.change.binary && tab.change.deletions > 0, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(DELETED))
+                        .child(format!("-{}", tab.change.deletions)),
+                )
+            })
+            .when_some(encoding_label, |d, enc| {
+                d.child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child(enc))
+            })
+            .child(div().flex_1())
+            // 오른쪽: 좌우/한 줄 전환 + 공백/줄바꿈 무시 토글 + 이전/다음 변경 + 파일 열기
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(rgb(EDITOR_BG))
+                    .p_0p5()
+                    .gap_0p5()
+                    .child(
+                        diff_toggle_button(
+                            "diff-mode-split",
+                            Some(IconName::Columns2),
+                            "좌우",
+                            "좌우 나란히 비교",
+                            is_split,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_diff_mode(DiffMode::Split, cx);
+                        })),
+                    )
+                    .child(
+                        diff_toggle_button(
+                            "diff-mode-unified",
+                            Some(IconName::Rows2),
+                            "한 줄",
+                            "한 줄로 모아 비교",
+                            !is_split,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_diff_mode(DiffMode::Unified, cx);
+                        })),
+                    ),
+            )
+            .child(
+                diff_toggle_button(
+                    "diff-opt-whitespace",
+                    None,
+                    "공백 무시",
+                    "공백 변경을 비교에서 숨김",
+                    ignore_ws,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_diff_ignore_whitespace(cx);
+                })),
+            )
+            .child(
+                diff_toggle_button(
+                    "diff-opt-eol",
+                    None,
+                    "줄바꿈 무시",
+                    "CRLF / LF 줄바꿈 차이를 비교에서 숨김",
+                    ignore_eol,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_diff_ignore_line_endings(cx);
+                })),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .id("diff-prev-change")
+                            .size(px(24.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT)))
+                            .tooltip(|window, cx| Tooltip::new("이전 변경").build(window, cx))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                diff_state_prev.update(cx, |s, cx| s.previous_change(cx));
+                            }))
+                            .child(Icon::new(IconName::ArrowUp).size_3p5()),
+                    )
+                    .child(
+                        div()
+                            .id("diff-next-change")
+                            .size(px(24.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT)))
+                            .tooltip(|window, cx| Tooltip::new("다음 변경").build(window, cx))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                diff_state_next.update(cx, |s, cx| s.next_change(cx));
+                            }))
+                            .child(Icon::new(IconName::ArrowDown).size_3p5()),
+                    ),
+            )
+            .when(can_open_file, |d| {
+                d.child(
+                    div()
+                        .id("diff-open-source")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(rgb(HOVER_BG))
+                        .hover(|s| s.bg(rgb(SELECTED_BG)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_color(rgb(TEXT))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("편집 탭으로 열기 (줄을 누르면 그 줄로 이동)")
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(EditorWorkspaceEvent::OpenFileFromDiff {
+                                relative_path: rel_for_open.clone(),
+                                line: None,
+                            });
+                        }))
+                        .child(Icon::new(IconName::ExternalLink).size_3())
+                        .child("파일 열기"),
+                )
+            })
+    }
+
+    fn diff_body(&self, tab: &DiffTab, cx: &mut Context<Self>) -> AnyElement {
+        match &tab.content {
+            DiffContentState::Loading => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(MUTED))
+                .child("변경 내용을 불러오는 중…")
+                .into_any_element(),
+            DiffContentState::Binary => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .child(Icon::new(IconName::File).size_6().text_color(rgb(SUBTLE)))
+                .child(div().text_color(rgb(TEXT)).child("바이너리 파일"))
+                .child(
+                    div()
+                        .text_size(px(FONT_SMALL))
+                        .text_color(rgb(SUBTLE))
+                        .child("텍스트 비교를 지원하지 않는 파일이에요"),
+                )
+                .into_any_element(),
+            DiffContentState::NoChanges => {
+                let ignore_hint = if self.diff_options.ignore_whitespace
+                    || self.diff_options.ignore_line_endings
+                {
+                    "검토 완료되었거나, 공백·줄바꿈 무시 설정으로 숨겨진 차이만 있을 수 있어요"
+                } else {
+                    "검토 기준점과 내용이 같아요"
+                };
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .size_6()
+                            .text_color(rgb(SUCCESS)),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT))
+                            .child("표시할 변경 내용이 없어요"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_SMALL))
+                            .text_color(rgb(SUBTLE))
+                            .child(ignore_hint),
+                    )
+                    .into_any_element()
+            }
+            DiffContentState::Error(err) => {
+                let rel = tab.relative_path.clone();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(rgb(WARNING_BG))
+                            .text_size(px(FONT_SMALL))
+                            .text_color(rgb(WARNING))
+                            .child(err.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("diff-retry")
+                            .px_3()
+                            .py_1()
+                            .rounded(px(4.))
+                            .bg(rgb(HOVER_BG))
+                            .hover(|s| s.bg(rgb(SELECTED_BG)))
+                            .cursor_pointer()
+                            .text_size(px(FONT_SMALL))
+                            .text_color(rgb(TEXT))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(EditorWorkspaceEvent::RequestReloadDiff(rel.clone()));
+                            }))
+                            .child("다시 시도"),
+                    )
+                    .into_any_element()
+            }
+            DiffContentState::Ready { .. } => {
+                let weak = cx.weak_entity();
+                let display_path = tab.display_path.clone();
+                div()
+                    .size_full()
+                    .child(
+                        Diff::new(&tab.diff_state)
+                            .h_full()
+                            .header_visible(false)
+                            .line_number(true)
+                            .syntax_highlight(true)
+                            .soft_wrap(false)
+                            .hover_highlight(DiffHoverHighlight::Line)
+                            // 3단계(지시 메모): .annotations(...) / .on_add_annotation(...) 연결 자리.
+                            .on_line_click(move |position, _event, _window, cx| {
+                                let _ = weak.update(cx, |ws, cx| {
+                                    ws.handle_diff_line_click(&display_path, position, cx);
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     fn tab_banners(&self, tab: &OpenTab, cx: &mut Context<Self>) -> Option<Div> {
@@ -687,7 +1486,10 @@ impl EditorWorkspace {
                             .text_color(rgb(TEXT))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(tab) = this.active.and_then(|ix| this.tabs.get_mut(ix))
+                                if let Some(tab) = this
+                                    .active
+                                    .and_then(|ix| this.tabs.get_mut(ix))
+                                    .and_then(WorkspaceTab::as_file_mut)
                                 {
                                     tab.externally_changed = false;
                                     cx.notify();
@@ -800,7 +1602,7 @@ impl EditorWorkspace {
 
 impl Render for EditorWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(active_tab) = self.active.and_then(|ix| self.tabs.get(ix)) else {
+        let Some(active_ix) = self.active.filter(|&ix| ix < self.tabs.len()) else {
             return div()
                 .size_full()
                 .flex()
@@ -809,26 +1611,157 @@ impl Render for EditorWorkspace {
                 .child(self.empty_state());
         };
 
-        let readonly = active_tab.format.is_lossy();
-        let editor_entity = active_tab.editor.clone();
-        let banners = self.tab_banners(active_tab, cx);
+        match &self.tabs[active_ix] {
+            WorkspaceTab::File(active_tab) => {
+                let readonly = active_tab.format.is_lossy();
+                let editor_entity = active_tab.editor.clone();
+                let banners = self.tab_banners(active_tab, cx);
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(EDITOR_BG))
-            .child(self.tab_bar(cx))
-            .when_some(banners, |d, b| d.child(b))
-            .child(
-                div().flex_1().min_h_0().child(
-                    Editor::new(&editor_entity)
-                        .h_full()
-                        .bordered(false)
-                        .readonly(readonly),
-                ),
-            )
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(EDITOR_BG))
+                    .child(self.tab_bar(cx))
+                    .when_some(banners, |d, b| d.child(b))
+                    .child(
+                        div().flex_1().min_h_0().child(
+                            Editor::new(&editor_entity)
+                                .h_full()
+                                .bordered(false)
+                                .readonly(readonly),
+                        ),
+                    )
+            }
+            WorkspaceTab::Diff(active_diff) => {
+                let header = self.diff_header_bar(active_diff, cx);
+                let notice = active_diff.notice.clone();
+                let body = self.diff_body(active_diff, cx);
+
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(EDITOR_BG))
+                    .child(self.tab_bar(cx))
+                    .child(header)
+                    .when_some(notice, |d, msg| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_3()
+                                .py_1()
+                                .bg(rgb(WARNING_BG))
+                                .border_b_1()
+                                .border_color(rgb(SEAM))
+                                .text_size(px(FONT_SMALL))
+                                .text_color(rgb(WARNING))
+                                .child(msg),
+                        )
+                    })
+                    .child(div().flex_1().min_h_0().size_full().child(body))
+            }
+        }
     }
+}
+
+fn diff_toggle_button(
+    id: &'static str,
+    icon: Option<IconName>,
+    label: &'static str,
+    tip: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px_2()
+        .py_0p5()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_size(px(11.))
+        .when(active, |d| {
+            d.bg(rgb(TOGGLE_ACTIVE_BG)).text_color(rgb(TEXT))
+        })
+        .when(!active, |d| {
+            d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER_BG)))
+        })
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .when_some(icon, |d, ic| d.child(Icon::new(ic).size_3()))
+        .child(label)
+}
+
+/// 에디터 커서와 스크롤을 1-based `line`으로 옮긴다.
+/// 새로 연 탭은 첫 프레임 전까지 레이아웃이 없어 스크롤이 생략되므로, 다음 프레임에도 한 번 더 맞춰 준다.
+fn jump_to_line(
+    editor: &Entity<EditorState>,
+    line: usize,
+    window: &mut Window,
+    cx: &mut Context<EditorWorkspace>,
+) {
+    let pos = Position::new(line.saturating_sub(1) as u32, 0);
+    editor.update(cx, |state, cx| {
+        state.set_cursor_position(pos, window, cx);
+    });
+    let weak_editor = editor.downgrade();
+    window.on_next_frame(move |window, cx| {
+        let _ = weak_editor.update(cx, |state, cx| {
+            state.set_cursor_position(pos, window, cx);
+        });
+    });
+}
+
+/// unified diff 패치를 `DiffFile` 목록으로 해석하고, C++ 계열 파일(`.h`/`.inl`/`.ipp` 포함)은
+/// Visual Assist `"cpp"` 강조 언어로 지정한다.
+pub fn parse_diff_files(patch: &str, fallback_path: &Path) -> Result<Vec<DiffFile>, String> {
+    let parsed = DiffFile::parse(patch).map_err(|e| format!("비교 내용 해석 실패: {e}"))?;
+    let files = parsed
+        .into_iter()
+        .map(|file| {
+            let file_path = if file.path().is_empty() {
+                fallback_path
+            } else {
+                Path::new(file.path().as_str())
+            };
+            if language_for_path(file_path) == "cpp" {
+                file.with_language("cpp")
+            } else {
+                file
+            }
+        })
+        .collect();
+    Ok(files)
+}
+
+/// 비교 화면에서 클릭한 위치(`Original` 또는 `Modified`)에 대응하는 현재 파일의 1-based 줄 번호를 구한다.
+pub fn resolve_editor_line(files: &[DiffFile], position: &DiffLinePosition) -> usize {
+    if position.side() == DiffSide::Modified {
+        return position.line().max(1);
+    }
+    let Some(file) = files
+        .iter()
+        .find(|f| f.path() == position.path())
+        .or_else(|| files.first())
+    else {
+        return position.line().max(1);
+    };
+
+    let mut seen_target = false;
+    let mut last_modified = None;
+    for (line_pos, _) in file.source_lines() {
+        if line_pos.side() == DiffSide::Modified {
+            if seen_target {
+                return line_pos.line().max(1);
+            }
+            last_modified = Some(line_pos.line());
+        } else if line_pos.line() == position.line() {
+            seen_target = true;
+        }
+    }
+    last_modified.unwrap_or_else(|| position.line()).max(1)
 }
 
 /// 확장자에서 에디터 강조 언어 이름을 결정한다.
@@ -866,10 +1799,11 @@ fn relative_display(path: &Path, project_root: Option<&Path>) -> String {
 mod tests {
     use std::path::Path;
 
+    use gpui_kit::component::diff::{DiffLinePosition, DiffSide};
     use ide_core::project::Project;
     use ide_core::text::{self, Encoding, LineEnding};
 
-    use super::{language_for_path, relative_display};
+    use super::{language_for_path, parse_diff_files, relative_display, resolve_editor_line};
 
     #[test]
     fn detects_cpp_for_all_game_server_extensions() {
@@ -897,6 +1831,49 @@ mod tests {
             relative_display(Path::new("/other/a.cpp"), Some(root)),
             "/other/a.cpp"
         );
+    }
+
+    #[test]
+    fn parses_cpp_header_diff_with_cpp_language_override() {
+        let patch = concat!(
+            "diff --git a/src/net/PacketHandler.h b/src/net/PacketHandler.h\n",
+            "--- a/src/net/PacketHandler.h\n",
+            "+++ b/src/net/PacketHandler.h\n",
+            "@@ -10,3 +20,4 @@ class GAME_API PacketHandler\n",
+            "     void OnLogin();\n",
+            "-    int old_id = 0;\n",
+            "+    int new_id = 1;\n",
+            "+    // 한글 주석\n",
+            " };\n",
+        );
+        let files = parse_diff_files(patch, Path::new("src/net/PacketHandler.h")).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].language().as_ref(), "cpp");
+        assert_eq!(files[0].additions(), 2);
+        assert_eq!(files[0].deletions(), 1);
+
+        // Modified 쪽 줄 클릭 → 그대로 21행
+        let mod_pos = DiffLinePosition::new("src/net/PacketHandler.h", DiffSide::Modified, 21);
+        assert_eq!(resolve_editor_line(&files, &mod_pos), 21);
+
+        // Original 쪽 삭제된 11행 클릭 → 대체된 Modified 21행으로 매핑
+        let orig_pos = DiffLinePosition::new("src/net/PacketHandler.h", DiffSide::Original, 11);
+        assert_eq!(resolve_editor_line(&files, &orig_pos), 21);
+    }
+
+    #[test]
+    fn parses_deleted_tail_line_to_previous_modified_line() {
+        let patch = concat!(
+            "--- a/src/Item.inl\n",
+            "+++ b/src/Item.inl\n",
+            "@@ -5,2 +12,1 @@\n",
+            " keep();\n",
+            "-removed_tail();\n",
+        );
+        let files = parse_diff_files(patch, Path::new("src/Item.inl")).unwrap();
+        assert_eq!(files[0].language().as_ref(), "cpp");
+        let orig_pos = DiffLinePosition::new("src/Item.inl", DiffSide::Original, 6);
+        assert_eq!(resolve_editor_line(&files, &orig_pos), 12);
     }
 
     #[test]
