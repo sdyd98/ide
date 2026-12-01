@@ -1,0 +1,16 @@
+[package]
+name = "ide-app"
+description = "IDE 창 (GPUI)"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ide"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+herdr-client.workspace = true

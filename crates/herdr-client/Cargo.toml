@@ -1,0 +1,12 @@
+[package]
+name = "herdr-client"
+description = "herdr 소켓 API 최소 클라이언트 (macOS/Linux: Unix 소켓, Windows: 이름 있는 파이프)"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,5 @@
+# 줄바꿈은 LF로 고정. Windows(core.autocrlf=true)에서 체크아웃해도 바뀌지 않게 한다.
+* text=auto eol=lf
+# 테스트 샘플은 바이트 그대로 둔다 (CRLF, CP949, BOM 샘플이 들어갈 예정).
+fixtures/** -text
+*.png binary

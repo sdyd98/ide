@@ -1,0 +1,74 @@
+# 작업 넘기기 기록
+
+새 기록을 위에 추가한다. 형식: 한 일 / 확인한 것 / 확인 못 한 것 / 다음 할 일 / 질문
+
+---
+
+## 2026-12-01 · Claude · Rider식 작업 창 뼈대
+
+### 한 일
+- 사용자 결정 "UI는 Rider처럼 (배치, 색과 느낌, 단축키, 검색·이동)"을 `docs/plan.md` 3-8에 정리.
+- `ide-app`을 Rider New UI 배치로 바꿈: 제목 표시줄 자리의 툴바(`gpui-component` `TitleBar`, Windows 창 버튼 포함), 왼쪽 막대(프로젝트·변경·구조 / 아래쪽 빌드·문제), 오른쪽 막대(에이전트·지시 기록), 가운데 에디터 빈 화면(단축키 안내), 상태바(herdr 상태).
+- 파일 나눔: `theme.rs`(Rider 다크 계열 색 + `gpui-component` 테마 색 맞춤), `agents.rs`(herdr 목록 읽기와 표시), `main.rs`(배치).
+- 아이콘은 Lucide(`gpui-kit-assets`). 기본 묶음에 없는 4개만 `icon_assets!`로 추가.
+
+### 확인한 것
+- fmt, clippy(`-D warnings`), 테스트 통과. 화면 캡처로 배치·한글·에이전트 목록 확인. 막대 버튼을 실제로 눌러 왼쪽 창 전환과 아래 빌드 창 열기/닫기 확인.
+
+### 확인 못 한 것
+- Windows에서 `TitleBar`의 창 버튼(최소화·최대화·닫기)과 드래그.
+- 툴바의 빌드·검색 아이콘, 프로젝트 위젯은 아직 모양만 있음 (1단계, 5단계).
+
+---
+
+## 2026-12-01 · Claude · 0단계 검토 반영 (`docs/review-stage0-antigravity.md`)
+
+| # | 지적 | 처리 |
+| :-- | :-- | :-- |
+| 1 | 2초마다 `herdr status` 실행, Windows 콘솔 깜빡임, Finder 실행 시 PATH 문제, 실패 원인 숨김 | 고침. 찾은 연결을 재사용하고 연결 오류 때만 다시 찾음. Windows `CREATE_NO_WINDOW`. 실행 파일 후보(`/opt/homebrew/bin` 등)와 기본 소켓 파일 경로 폴백. 빈 `HERDR_BIN_PATH` 무시, 종료 코드·stderr를 오류에 포함. 배포 빌드는 `windows_subsystem = "windows"` |
+| 2 | 파이프 BUSY 미처리, Windows 타임아웃 없음, `pipe_path` 접두어 | BUSY(231)는 50ms 간격 5회 재시도. `pipe_path`는 공백 제거, 대소문자 무시, `\\?\pipe\` 인식 + 테스트. Windows 타임아웃은 모듈 설명에 한계로 적고 3단계(비동기 파이프)로 넘김 |
+| 3 | 스크롤 없음, 긴 글자 레이아웃 깨짐 | 고침. 목록 스크롤 영역, 고정 칸 `flex_shrink_0`, 글자 칸 말줄임. 좁은 창에서 화면 캡처로 확인 |
+| 4 | `"error": null` 오판 | 고침 + 테스트 |
+| 5 | 계측 없음, 실패 시 옛 경로 표시, 정렬 흔들림, 매번 다시 그림 | 고침. 첫 응답 시간과 느린 요청(>200ms) 로그, 실패 시 경로 지움, (상태, 패인 ID) 정렬, 바뀔 때만 다시 그림 |
+| 6 | `.gitattributes`, CI 중복 실행, MSRV | 고침. LF 고정 + `fixtures/**` 바이트 유지, CI `concurrency`, `rust-version = "1.100"` |
+| 7 | 송수신 테스트가 CI에서 안 돎 | 고침. 임시 Unix 소켓 서버로 요청/응답, 응답 없는 종료, 오류 응답 테스트 3개 |
+| 8 | 문서 정리, Windows `herdr status` 샘플 | `plan.md` 크레이트 이름 고침. Windows 샘플은 Windows 실기 확인 때 추가 |
+
+확인: fmt, clippy(`-D warnings`, macOS + Windows 대상), 테스트 11개 통과. herdr 밖에서 실행한 것처럼(`HERDR_SOCKET_PATH` 없음, PATH에 Homebrew 없음) 띄워도 연결됨: 시작부터 첫 응답까지 224ms, 요청 7ms.
+확인 못 함: 목록 스크롤 동작(에이전트가 적어 화면으로는 못 봄), Windows 실기.
+
+---
+
+## 2026-12-01 · Claude · 0단계 (macOS 부분)
+
+### 한 일
+- 이 맥에 Rust 설치 (rustup, stable 1.100.1). Windows 대상 표준 라이브러리(`x86_64-pc-windows-msvc`)도 추가해서 Windows 대상 검사가 가능하다.
+- `git init` (아직 커밋 없음. 사용자 확인 후 커밋).
+- 워크스페이스와 크레이트 3개: `ide-app`(창), `ide-core`(빈 경계), `herdr-client`.
+- `herdr-client`: 줄 단위 JSON 요청/응답, 연결 대상 찾기(`HERDR_SOCKET_PATH` → 없으면 `herdr status`의 `socket:` 줄), macOS Unix 소켓 / Windows 파이프(`\\.\pipe\<이름>`), `agent.list`.
+- `ide-app`: 창을 띄우고 herdr 에이전트 목록을 2초마다 갱신해서 보여 준다. 확인 필요(`blocked`)를 맨 위에 주황색으로 표시.
+- `fixtures/herdr/`: agent.list 응답, `herdr status` 출력 샘플 (개인 정보 없음).
+- `.github/workflows/ci.yml`: macOS + Windows에서 fmt, clippy, test.
+- `AGENTS.md`(공용 규칙), `CLAUDE.md`(AGENTS.md 참조).
+
+### 확인한 것
+- `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` 통과 (단위 테스트 6개 + 실제 herdr 연결 테스트 1개).
+- 실제 herdr 연결: 환경변수가 있을 때와 없을 때(`herdr status` 경로) 모두 에이전트 목록을 받음.
+- `herdr-client`, `ide-core`의 Windows 대상 clippy 통과 (macOS에서 교차 검사).
+- **Xcode 없이 빌드됨.** `gpui-kit`이 macOS에서 `font-kit`과 `runtime_shaders`를 켜기 때문.
+- `cargo run -p ide-app`으로 창이 뜨고, 한글이 제대로 나오고, 에이전트 6개가 실시간으로 보이는 것을 화면 캡처로 확인.
+
+### 확인 못 한 것
+- **Windows 실제 빌드와 실행** (GPUI 창, 파이프 연결). Windows PC에서 확인해야 한다.
+- Windows 파이프 이름 규칙은 herdr 바이너리 안의 통합 스크립트(`\\.\pipe\${HERDR_SOCKET_PATH}`)에서 읽은 것. Windows herdr에서 실제로 맞는지 미확인.
+- CI는 원격 저장소가 없어서 실제로 돌려 보지 못했다.
+- 0단계 목록 갱신은 임시로 2초 폴링. `events.subscribe`는 3단계.
+
+### 다음 할 일
+1. Antigravity: 0단계 코드 검토 (특히 `crates/herdr-client/src/lib.rs`의 Windows 경로, `crates/ide-app/src/main.rs`의 GPUI 사용).
+2. 사용자: Windows PC에서 `cargo run -p ide-app` 확인 (Rust, VS Build Tools 필요).
+3. 0.5단계 스파이크 준비: 게임 서버 코드 위치 필요.
+
+### 질문 (사용자)
+- 프로젝트 이름 (지금은 창 제목이 "IDE (가칭)")
+- 지금 상태로 첫 커밋을 할지

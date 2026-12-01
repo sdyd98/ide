@@ -1,0 +1,10 @@
+[package]
+name = "ide-core"
+description = "화면과 무관한 엔진: git 검토 기준점과 diff, 심볼 색인, 빌드 실행과 오류 파싱, 파일 인코딩, 지시 기록"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
