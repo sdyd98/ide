@@ -6,8 +6,13 @@
 //! - [`project`]: 프로젝트 폴더, 무시 규칙, 파일 트리, 빠른 파일 열기
 //! - [`watch`]: 파일 감시
 //!
-//! 이후 단계에서 들어갈 것: git 검토 기준점과 diff(2), 지시 기록(3), 심볼 색인(4), 빌드·오류 파싱(5).
+//! - [`review`]: 검토 기준점과 바뀐 파일 목록 (2단계, `docs/stage2-contract.md`)
+//! - [`buildfiles`]: 빌드 파일 짝 검사 (2단계)
+//!
+//! 이후 단계에서 들어갈 것: 지시 기록(3), 심볼 색인(4), 빌드·오류 파싱(5).
 
+pub mod buildfiles;
 pub mod project;
+pub mod review;
 pub mod text;
 pub mod watch;

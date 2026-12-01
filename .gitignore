@@ -4,3 +4,5 @@
 samples/game-server/src/generated/
 # 에이전트별 작업 폴더 (git worktree)
 /.worktrees/
+# IDE가 프로젝트 안에 만드는 데이터 폴더 (샘플을 IDE로 열면 생김)
+.ide/
