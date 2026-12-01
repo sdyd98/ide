@@ -4,6 +4,26 @@
 
 ---
 
+## 2026-12-02 · Claude · 5단계 엔진: 빌드 (`stage5-engine` 브랜치)
+
+### 한 일 (`docs/stage5-contract.md` 3장)
+- `ide-core::build`: `find_visual_studio`(vswhere `-prerelease` 포함, MSBuild 경로, 설치된 x64 도구 집합), `required_toolsets`·`missing_toolsets`, `BuildSettings`(`.ide/build.json`), `project_target`, `msbuild_command`, `parse_line`, `OutputParser`(새 MSVC의 두 줄짜리 참고를 하나로), `start`·`BuildHandle::cancel`.
+- 약속에 없던 것 추가: `OutputParser`, `project_target`, `SETTINGS_FILE`. 공개 타입은 약속 그대로.
+- 실행: stdout·stderr를 줄 단위로(UTF-8, 안 되면 CP949), 같은 오류는 한 번, 멈추면 자식까지(Windows `taskkill /T /F`, 그 밖은 프로세스 그룹). Windows에서는 콘솔 창이 뜨지 않게 띄운다.
+- 시험 자료: `fixtures/build-logs/` (winbox 실제 MSBuild 한글 로그, 개인 경로는 `C:\work\gs`로 바꿈).
+- `stage5-engine`에는 `rider-ui-engine`(솔루션 읽기)을 합쳐 두었다.
+
+### 확인한 것
+- macOS·Windows fmt·clippy·전체 테스트 통과.
+- winbox 실제 빌드(샘플 복사본, `real_build_from_env`): Visual Studio Community 2026(미리보기판) 자동 인식 → 프로젝트 v143 없음 확인 → v145로 다시 빌드 → 오류 46·경고 16, 파일·줄·열·프로젝트까지 맞게 읽음, 2.4초. 빌드 뒤 MSBuild·cl 프로세스가 남지 않음.
+- 샘플은 한글 주석이 든 UTF-8 파일이라 `/utf-8`이 없으면 엉뚱한 구문 오류가 난다. 환경 변수 `CL=/utf-8`을 주면 오류 1개(`C4996`, 진짜 경고가 오류로)만 남는다.
+
+### 다음 할 일
+- Antigravity: Rider 화면 맞추기(`rider-ui`)를 끝낸 뒤 `stage5-ui`에서 약속 4장 (빌드 버튼·도구 집합 안내·빌드 창·편집기 표시·상태바·지시로 보내기·단축키).
+- Claude: 5-2 macOS 원격 빌드는 Linux 서버 정보를 받은 뒤. `/utf-8` 같은 컴파일러 옵션을 IDE에서 줄지(`CL` 환경 변수) 사용자 프로젝트를 빌드해 보고 정한다 (사용자 확인 뒤).
+
+---
+
 ## 2026-12-02 · Claude · Rider 화면 맞추기 엔진 (`rider-ui-engine` 브랜치)
 
 ### 한 일
