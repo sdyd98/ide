@@ -4,6 +4,53 @@
 
 ---
 
+## 2026-12-02 · Antigravity · Rider 화면 맞추기 2차 — 둥근 섬·OS별 치수·회색 막대·머리글·합자 끄기 (`rider-ui` 브랜치)
+
+### 한 일 (`docs/rider-ui-contract.md` 3장 G 1~8번 반영, `crates/ide-app`만 수정 + `docs/rider-ui-contract.md` 함께 커밋)
+- **G-1. 모든 섬 진짜 둥근 모서리 (`main.rs`, `editor.rs`)**:
+  - 원인: GPUI의 `overflow_hidden()`은 직사각형 마스크만 자르기 때문에 자식 패널·탭 줄·편집기의 불투명 사각 배경이 `island_panel`의 둥근 모서리를 덮어 각져(`0px`) 보였음.
+  - 해결: `island_panel` 위에 포인터를 통과시키는 `island_corner_mask()` 캔버스를 겹쳐, 바깥으로 `B = R + 2` 확장한 투명 사각에 `border_widths = B`, `corner_radii = R + B`, `border_color = CANVAS_BG(#26282C)`인 GPU SDF 쿼드를 섬 경계(`ContentMask`)로 잘라내어 프로젝트·변경·구조·편집기(탭 줄 포함)·오른쪽 에이전트·아래 도구 창 모든 섬의 4개 모서리를 안티앨리어싱된 반지름 `8px`(Windows `7px`)로 둥글림.
+  - 탭 줄과 편집기 사이 경계선도 `SEAM(#33353B)`에서 바깥 바탕색 `CANVAS_BG(#26282C)` `1px`로 맞춤.
+- **G-2. OS별 틈·높이 상수 (`theme.rs`, `main.rs`, `editor.rs`, `find_panel.rs`, `problems_panel.rs`, `notes_panel.rs`, `changes_panel.rs`, `structure_panel.rs`, `agents.rs`)**:
+  - `theme.rs` 한곳에 OS별 치수 상수 정리: macOS(틈 `5`, 반지름 `8`, 제목 줄 `42`, 탭 줄 `40`/탭 `28`, 패널 머리글 `40`, 상태바 `29`, 트리 줄 `24`, 막대 폭 `40`/버튼 `30`), Windows(틈 `3`, 반지름 `7`, 제목 줄 `34`, 탭 줄 `31`/탭 `24`, 패널 머리글 `32`, 상태바 `24`, 트리 줄 `22`, 막대 폭 `35`/버튼 `27`).
+  - 기존 반픽셀 양쪽 패딩(`half_gap = 1.5`)이 Taffy에서 `1 + 1 = 2px`로 줄던 문제를 없애고, 한쪽 패널에만 정수 `ISLAND_GAP`(`pr`/`pl`/`pt`, 가운데 행 `py_0()`)을 두어 정확히 macOS `5px` / Windows `3px` 틈이 나오도록 수정.
+  - 아래 도구 창(`FindPanel`) 머리글 높이 `PANEL_HEADER_H` 및 모드 탭(`참조 전체` / `호출하는 곳`) 고른 항목만 둥근 칩으로 정리.
+- **G-3. 도구 막대 고른 버튼 회색 (`theme.rs`, `main.rs`)**:
+  - `STRIPE_ACTIVE_BG`를 `#3F4144` 회색 둥근 사각(`30×30` macOS / `27×27` Windows)으로 변경(크기 조절 핸들 강조·주 버튼은 `ACCENT #3871E1` 유지).
+- **G-4. 프로젝트 창 머리글 (`project_tree.rs`)**:
+  - 머리글 아래 구분선 제거, 높이 `PANEL_HEADER_H` 적용.
+  - `ProjectPanel` 루트 `.on_hover`로 창에 마우스가 올라갔을 때만 오른쪽 `위치 찾기`·`새로고침` 아이콘 표시.
+  - macOS는 굵은 `"솔루션 ▾"` / `"파일 ▾"` 드롭다운 고르기 메뉴(솔루션 없으면 `"파일"`, `Esc`/바깥 클릭으로 닫힘), Windows는 `"솔루션 / 파일"` 탭 유지.
+- **G-5. 제목 줄 왼쪽 순서 및 두 글자 프로젝트 배지 (`main.rs`)**:
+  - 왼쪽 순서를 `뒤로·앞으로 → 프로젝트 칩(두 글자 배지) → git 브랜치 → 검토 후 변경` 순으로 재배치.
+  - `project_initials` 추가(`LanServer` → `LS`, `GameServer` → `GS`, `game-server` → `GS`, `ide` → `ID`). macOS 42px 제목 줄에 맞춰 신호등 버튼 세로 위치만 중앙(`14, 15`) 조정.
+- **G-6. 글꼴 합자 끄기 (`theme.rs`, `editor.rs`)**:
+  - `theme::editor_no_ligatures()`로 `calt=0`, `liga=0`, `dlig=0`을 묶어 편집기·비교 화면·오버레이 글자 폭 측정에 적용(`->`, `!=`, `==` 등이 합쳐지지 않음; macOS CoreText·Windows DirectWrite 공통).
+- **G-7. Windows `project_tree` 경로 테스트 수정 (`project_tree.rs`)**:
+  - `relative_norm_for_solution`이 `!is_absolute() && !has_root()`일 때만 상대 경로로 단축하도록 보강하고, `diff_relative_path`의 Windows 대소문자 무시 비교 추가.
+  - `flattens_solution_tree_and_locates_files_and_containers` 테스트의 하드코딩된 `/workspace/game`을 `std::env::temp_dir().join("ide_solution_workspace")` 기반 OS 절대 경로로 교체.
+- **G-8. Windows 창 위치·최대화 처리 확인 (`main.rs`)**:
+  - `436d390..HEAD` diff를 확인한 결과 `crates/ide-app`의 Windows `WindowOptions`·`open_window`·창 위치/최대화 코드는 `main`과 동일하며 바꾼 적이 없습니다(이번 2차의 신호등 위치 조정도 `#[cfg(target_os = "macos")]`로만 한정). 1차에서 `SetWindowPos` 뒤 왼쪽 모니터에 최대화된 현상도 E-1(최대화 상단 24px 빈 띠)과 함께 `gpui-pre-windows` 쪽 `SetWindowPlacement` / `WM_NCCALCSIZE` 동작을 winbox에서 같이 확인해야 합니다.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 72개 전체 통과 (`editor_ligatures_disable_calt_liga_and_dlig` 신규 추가, `project_initials`·OS 절대 경로 `project_tree` 테스트 포함)
+- `cargo test -p ide-core` 74개 전체 통과 (ignored 4개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- Windows(`#[cfg(not(target_os = "macos"))]`) 조건부 컴파일 분기의 미사용 변수/함수 경고 없음 수동 점검 완료(`#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]` 포함).
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 제한).
+- macOS·Windows(winbox) 실제 창에서 2차 섬 모서리 라운딩(`island_corner_mask`), OS별 틈(`5px`/`3px`)·높이 픽셀 실측, 합자 꺼짐(`->`/`!=`/`==`), macOS `"솔루션 ▾"` 드롭다운·호버 아이콘, Windows 테스트 및 창 위치/최대화 확인.
+
+### 다음 할 일
+- Claude: macOS·winbox 실제 창에서 3장 G 1~8번 재측정 및 확인(`island_corner_mask` 모서리, 틈·높이, 회색 막대 버튼, 프로젝트 머리글, 제목 줄 순서, 합자 꺼짐, Windows 테스트 통과 여부, E-1/`SetWindowPos` 최대화).
+
+---
+
 ## 2026-12-02 · Antigravity · `rider-ui-engine` 병합 및 참조 찾기 범위(3장 F) 구현 (`rider-ui` 브랜치)
 
 ### 한 일 (`rider-ui-engine` `13df3a8` 병합 `06128cf` + `docs/rider-ui-contract.md` 3장 F 반영, `crates/ide-app`만 수정)

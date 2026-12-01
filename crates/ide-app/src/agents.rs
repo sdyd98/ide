@@ -352,7 +352,7 @@ impl Render for AgentsPanel {
             .child(
                 div()
                     .flex_shrink_0()
-                    .h(px(36.))
+                    .h(px(PANEL_HEADER_H))
                     .px_3()
                     .border_b_1()
                     .border_color(rgb(SEAM))

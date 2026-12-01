@@ -3452,15 +3452,10 @@ impl Workbench {
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (badge_char, project_label) = match &self.project {
+        let (badge_letters, project_label) = match &self.project {
             Some(p) => {
                 let name = p.name();
-                let ch = name
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_else(|| "P".into());
-                (ch, name)
+                (project_initials(&name), name)
             }
             None => ("–".into(), "열린 프로젝트 없음".into()),
         };
@@ -3490,7 +3485,7 @@ impl Workbench {
         let config_open = self.toolbar_dropdown == Some(ToolbarDropdown::BuildConfig);
         let target_open = self.toolbar_dropdown == Some(ToolbarDropdown::RunTarget);
 
-        // Islands Dark 제목 줄: 바깥 바탕 `#26282C`, 높이 34px, 아래 경계선 없음.
+        // Islands Dark 제목 줄: 바깥 바탕 `#26282C`, OS별 높이(맥 42px / Windows 34px), 아래 경계선 없음.
         TitleBar::new()
             .h(px(TITLE_BAR_H))
             .bg(rgb(CANVAS_BG))
@@ -3503,12 +3498,98 @@ impl Workbench {
                     .size_full()
                     .pr_2()
                     .text_size(px(FONT))
-                    // 왼쪽: 프로젝트 칩 + git 브랜치 + 뒤로/앞으로 + 검토 후 변경 요약 (Windows TitleBar 드래그 충돌 방지)
+                    // 왼쪽: 뒤로·앞으로 → 프로젝트 칩(두 글자 배지) → git 브랜치 → 검토 후 변경 요약 (Windows TitleBar 드래그 충돌 방지)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .id("toolbar-nav-back")
+                                            .size(px(26.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(if can_back { MUTED } else { SUBTLE }))
+                                            .when(can_back, |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(hover_overlay()).text_color(rgb(TEXT))
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, cx| {
+                                                            window.prevent_default();
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.on_navigate_back(
+                                                            &NavigateBack,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }))
+                                            })
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new(keymap::tooltip_with_shortcut(
+                                                    "뒤로",
+                                                    ShortcutId::NavigateBack,
+                                                ))
+                                                .build(window, cx)
+                                            })
+                                            .child(Icon::new(IconName::ArrowLeft).size_3p5()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toolbar-nav-forward")
+                                            .size(px(26.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(if can_forward {
+                                                MUTED
+                                            } else {
+                                                SUBTLE
+                                            }))
+                                            .when(can_forward, |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(hover_overlay()).text_color(rgb(TEXT))
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, cx| {
+                                                            window.prevent_default();
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.on_navigate_forward(
+                                                            &NavigateForward,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }))
+                                            })
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new(keymap::tooltip_with_shortcut(
+                                                    "앞으로",
+                                                    ShortcutId::NavigateForward,
+                                                ))
+                                                .build(window, cx)
+                                            })
+                                            .child(Icon::new(IconName::ArrowRight).size_3p5()),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .id("toolbar-project")
@@ -3537,7 +3618,7 @@ impl Workbench {
                                     }))
                                     .child(
                                         div()
-                                            .size_5()
+                                            .size(px(22.))
                                             .rounded(px(5.))
                                             .bg(rgb(if self.project.is_some() {
                                                 ACCENT
@@ -3547,10 +3628,10 @@ impl Workbench {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(FONT_SMALL))
+                                            .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(0xffffff))
-                                            .child(badge_char),
+                                            .child(badge_letters),
                                     )
                                     .child(
                                         div()
@@ -3594,104 +3675,6 @@ impl Workbench {
                                                 .text_color(rgb(MUTED)),
                                         )
                                         .child(branch),
-                                )
-                            })
-                            .when(self.project.is_some(), |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .id("toolbar-nav-back")
-                                                .size(px(24.))
-                                                .rounded(px(6.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(rgb(if can_back {
-                                                    MUTED
-                                                } else {
-                                                    SUBTLE
-                                                }))
-                                                .when(can_back, |b| {
-                                                    b.cursor_pointer()
-                                                        .hover(|s| {
-                                                            s.bg(hover_overlay())
-                                                                .text_color(rgb(TEXT))
-                                                        })
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, window, cx| {
-                                                                window.prevent_default();
-                                                                cx.stop_propagation();
-                                                            },
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.on_navigate_back(
-                                                                    &NavigateBack,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                })
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new(keymap::tooltip_with_shortcut(
-                                                        "뒤로",
-                                                        ShortcutId::NavigateBack,
-                                                    ))
-                                                    .build(window, cx)
-                                                })
-                                                .child(Icon::new(IconName::ArrowLeft).size_3p5()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("toolbar-nav-forward")
-                                                .size(px(24.))
-                                                .rounded(px(6.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(rgb(if can_forward {
-                                                    MUTED
-                                                } else {
-                                                    SUBTLE
-                                                }))
-                                                .when(can_forward, |b| {
-                                                    b.cursor_pointer()
-                                                        .hover(|s| {
-                                                            s.bg(hover_overlay())
-                                                                .text_color(rgb(TEXT))
-                                                        })
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, window, cx| {
-                                                                window.prevent_default();
-                                                                cx.stop_propagation();
-                                                            },
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.on_navigate_forward(
-                                                                    &NavigateForward,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                })
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new(keymap::tooltip_with_shortcut(
-                                                        "앞으로",
-                                                        ShortcutId::NavigateForward,
-                                                    ))
-                                                    .build(window, cx)
-                                                })
-                                                .child(Icon::new(IconName::ArrowRight).size_3p5()),
-                                        ),
                                 )
                             })
                             .when(self.project.is_some(), |d| {
@@ -4518,22 +4501,18 @@ impl Render for Workbench {
         let left_visible = self.left.is_some();
         let right_visible = self.right.is_some();
         let bottom_visible = self.bottom.is_some();
-        let half_gap = px(ISLAND_GAP / 2.0);
+        // 정수 픽셀 틈을 한쪽 패널에만 두어 Taffy 반픽셀 버림 없이 OS별 실측 틈(맥 5px / Windows 3px)을 정확히 맞춘다.
+        let gap = px(ISLAND_GAP);
         let handle_renderer = island_resize_handle();
 
-        // Islands Dark: 각 패널을 둥근 섬(ISLAND_RADIUS)으로 감싸고, 맞닿는 섬 사이에 3px `#26282C` 틈을 둔다.
+        // Islands Dark: 모든 도구 창·편집기(탭 줄 포함)를 둥근 섬(반지름 8/7px)으로 감싼다.
         let center_split = v_resizable("workbench-v-split")
             .with_state(&self.v_split)
             .with_handle_appearance(handle_renderer.clone())
             .child(
-                resizable_panel().size_range(px(160.)..Pixels::MAX).child(
-                    div()
-                        .size_full()
-                        .when(left_visible, |d| d.pl(half_gap))
-                        .when(right_visible, |d| d.pr(half_gap))
-                        .when(bottom_visible, |d| d.pb(half_gap))
-                        .child(island_panel(EDITOR_BG, self.editor.clone())),
-                ),
+                resizable_panel()
+                    .size_range(px(160.)..Pixels::MAX)
+                    .child(island_panel(EDITOR_BG, self.editor.clone())),
             )
             .child(
                 resizable_panel()
@@ -4544,9 +4523,7 @@ impl Render for Workbench {
                     .child(
                         div()
                             .size_full()
-                            .when(left_visible, |d| d.pl(half_gap))
-                            .when(right_visible, |d| d.pr(half_gap))
-                            .pt(half_gap)
+                            .pt(gap)
                             .child(island_panel(ISLAND_BG, self.bottom_panel())),
                     ),
             );
@@ -4563,7 +4540,7 @@ impl Render for Workbench {
                     .child(
                         div()
                             .size_full()
-                            .pr(half_gap)
+                            .pr(gap)
                             .child(island_panel(ISLAND_BG, self.left_panel())),
                     ),
             )
@@ -4581,7 +4558,7 @@ impl Render for Workbench {
                     .child(
                         div()
                             .size_full()
-                            .pl(half_gap)
+                            .pl(gap)
                             .child(island_panel(ISLAND_BG, self.right_panel())),
                     ),
             );
@@ -4642,7 +4619,6 @@ impl Render for Workbench {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .py(half_gap)
                     .flex()
                     .child(self.left_stripe(cx))
                     .child(div().flex_1().min_w_0().h_full().child(main_split))
@@ -4720,7 +4696,7 @@ fn stripe() -> Div {
         .bg(rgb(CANVAS_BG))
 }
 
-/// 막대 버튼. 선택된 버튼은 파란 바탕 `#3871E1`에 흰 아이콘(`#FFFFFF`), `badge`면 주황 점 표시.
+/// 막대 버튼. 선택된 버튼은 회색 둥근 사각(`#3F4144`)에 밝은 아이콘, `badge`면 주황 점 표시.
 fn stripe_button(
     id: &'static str,
     icon: IconName,
@@ -4731,7 +4707,7 @@ fn stripe_button(
     div()
         .id(id)
         .relative()
-        .size(px(27.))
+        .size(px(STRIPE_BTN_SIZE))
         .flex()
         .items_center()
         .justify_center()
@@ -4777,36 +4753,114 @@ fn disabled_toolbar_icon(id: &'static str, icon: IconName, tip: &'static str) ->
         .child(Icon::new(icon).size_3p5())
 }
 
-/// Islands Dark 둥근 섬 컨테이너 (둥글기 16px, 넘치는 내용 클리핑).
+/// Islands Dark 둥근 섬 컨테이너 (OS별 반지름 8/7px).
+///
+/// GPUI의 `overflow_hidden`은 직사각형 마스크만 자르므로, 자식 패널·편집기·탭 줄의 사각 배경이
+/// 모서리를 덮지 않도록 위에 GPU SDF 모서리 마스크(`island_corner_mask`)를 겹쳐 4개 모서리를 깔끔히 둥글린다.
 fn island_panel(bg_hex: u32, child: impl IntoElement) -> Div {
     div()
+        .relative()
         .size_full()
         .rounded(px(ISLAND_RADIUS))
         .overflow_hidden()
         .bg(rgb(bg_hex))
         .child(child)
+        .child(island_corner_mask())
 }
 
-/// 섬과 섬 사이 크기 조절 핸들: 평소에는 투명(바탕 `#26282C` 3px 틈 유지), 마우스를 올리거나 끌 때만 파란 선 표시.
+/// 섬 경계 위에 포인터를 통과시키며 4개 모서리 바깥쪽을 바깥 바탕(`CANVAS_BG`)으로 부드럽게 깎아 내는 오버레이.
+///
+/// 바깥으로 `B = R + 2` 확장한 투명 사각에 `border_widths = B`, `corner_radii = R + B`를 그리면
+/// GPU SDF 셰이더의 안쪽 곡선 반지름이 정확히 `R = ISLAND_RADIUS`가 되고,
+/// 섬 경계(`ContentMask`)로 바깥 확장부를 잘라내어 4개 오목 모서리만 남는다.
+fn island_corner_mask() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _cx| {
+            if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+                return;
+            }
+            let r = ISLAND_RADIUS;
+            let b = r + 2.0;
+            let expanded = Bounds::new(
+                point(bounds.origin.x - px(b), bounds.origin.y - px(b)),
+                size(
+                    bounds.size.width + px(b * 2.0),
+                    bounds.size.height + px(b * 2.0),
+                ),
+            );
+            let clip = bounds.intersect(&window.content_mask().bounds);
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                window.paint_quad(PaintQuad {
+                    bounds: expanded,
+                    corner_radii: Corners::all(px(r + b)),
+                    background: Hsla::transparent_black().into(),
+                    border_widths: Edges::all(px(b)),
+                    border_color: rgb(CANVAS_BG).into(),
+                    border_style: BorderStyle::Solid,
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// 섬과 섬 사이 크기 조절 핸들: 평소에는 투명(바탕 `#26282C` 틈 유지), 마우스를 올리거나 끌 때만 파란 선 표시.
 fn island_resize_handle() -> ResizeHandleRenderer {
     Rc::new(|ctx: &ResizeHandleContext, _window, _cx| {
         if ctx.state() == ResizeHandleState::Idle {
             return Some(div().into_any_element());
         }
         let bar = match ctx.axis() {
-            Axis::Horizontal => div()
-                .w(px(2.))
-                .h_full()
-                .rounded_full()
-                .bg(rgb(STRIPE_ACTIVE_BG)),
-            Axis::Vertical => div()
-                .h(px(2.))
-                .w_full()
-                .rounded_full()
-                .bg(rgb(STRIPE_ACTIVE_BG)),
+            Axis::Horizontal => div().w(px(2.)).h_full().rounded_full().bg(rgb(ACCENT)),
+            Axis::Vertical => div().h(px(2.)).w_full().rounded_full().bg(rgb(ACCENT)),
         };
         Some(bar.into_any_element())
     })
+}
+
+/// 프로젝트 이름에서 Rider 제목 줄 배지용 두 글자 약자를 뽑는다.
+/// - 단어 경계(구분자 `-`/`_`/공백/`.` 또는 CamelCase)가 2개 이상이면 앞 두 단어의 첫 글자 (`LanServer` → `LS`, `game-server` → `GS`).
+/// - 한 단어면 앞 두 글자 (`ide` → `ID`, `Server` → `SE`).
+fn project_initials(name: &str) -> String {
+    let mut words: Vec<char> = Vec::new();
+    let mut prev_sep = true;
+    let mut prev_lower = false;
+
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | ' ' | '.' | '/' | '\\') {
+            prev_sep = true;
+            prev_lower = false;
+            continue;
+        }
+        let is_upper = ch.is_uppercase();
+        if prev_sep || (prev_lower && is_upper) {
+            words.push(ch);
+        }
+        prev_sep = false;
+        prev_lower = ch.is_lowercase();
+    }
+
+    if words.len() >= 2 {
+        return words
+            .into_iter()
+            .take(2)
+            .flat_map(char::to_uppercase)
+            .collect();
+    }
+
+    let letters: String = name
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' ' | '.' | '/' | '\\'))
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    if letters.is_empty() {
+        "P".into()
+    } else {
+        letters
+    }
 }
 
 /// `"Release|x64"` 같은 빌드 구성 문자열을 Rider 제목 줄 표시(`"Release | x64"`)로 다듬는다.
@@ -5003,7 +5057,7 @@ pub(crate) fn tool_window(title: &'static str, badge: Option<String>, body: Div)
         .child(
             div()
                 .flex_shrink_0()
-                .h(px(34.))
+                .h(px(PANEL_HEADER_H))
                 .px_3()
                 .border_b_1()
                 .border_color(rgb(SEAM))
@@ -5060,13 +5114,19 @@ fn main() {
             .detach();
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-            let options = WindowOptions {
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // 양쪽 도구 창과 막대를 열어도 가운데 에디터 영역이 남는 최소 크기.
                 window_min_size: Some(size(px(900.), px(520.))),
                 // 툴바를 제목 표시줄 자리에 그린다 (Rider New UI처럼). Windows 창 버튼도 TitleBar가 그린다.
                 ..TitleBar::window_options()
             };
+            // macOS 42px 제목 줄 중앙에 신호등 버튼을 맞춘다 (Windows 창 옵션은 그대로 유지).
+            #[cfg(target_os = "macos")]
+            if let Some(titlebar) = options.titlebar.as_mut() {
+                titlebar.traffic_light_position = Some(point(px(14.), px(15.)));
+            }
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("IDE (가칭)");
                 cx.new(|cx| Workbench::new(launched, initial_dir, window, cx))
@@ -5086,7 +5146,8 @@ mod tests {
 
     use super::{
         AppAssets, NavLocation, find_enclosing_breadcrumbs, format_build_config, is_git_head_path,
-        is_macro_rules_path, is_solution_related_path, should_apply_cursor_request,
+        is_macro_rules_path, is_solution_related_path, project_initials,
+        should_apply_cursor_request,
     };
 
     /// 화면에서 쓰는 모든 Lucide 아이콘 SVG가 `AppAssets`에 등록되어 있는지 확인한다.
@@ -5168,6 +5229,13 @@ mod tests {
     fn formats_build_config_and_detects_solution_or_git_paths() {
         assert_eq!(format_build_config("Release|x64"), "Release | x64");
         assert_eq!(format_build_config("Debug | Win32"), "Debug | Win32");
+        assert_eq!(project_initials("LanServer"), "LS");
+        assert_eq!(project_initials("GameServer"), "GS");
+        assert_eq!(project_initials("game-server"), "GS");
+        assert_eq!(project_initials("solution-multi"), "SM");
+        assert_eq!(project_initials("ide"), "ID");
+        assert_eq!(project_initials("Server"), "SE");
+        assert_eq!(project_initials(""), "P");
         assert_eq!(format_build_config("Custom"), "Custom");
 
         assert!(is_solution_related_path(Path::new("GameServer.sln")));

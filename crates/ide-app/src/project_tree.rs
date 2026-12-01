@@ -109,6 +109,11 @@ pub struct ProjectPanel {
     selected: Option<PathBuf>,
     /// 최근 목록 읽기 오류 메시지.
     error: Option<String>,
+    /// 프로젝트 창에 마우스가 올라가 있을 때만 오른쪽 아이콘(위치 찾기·새로고침)을 보여 준다.
+    panel_hovered: bool,
+    /// macOS 헤더 "솔루션 ▾" 고르기 메뉴 열림 상태.
+    #[cfg(target_os = "macos")]
+    mode_menu_open: bool,
     /// 프로젝트를 바꿀 때마다 증가해 이전 프로젝트의 지연 응답을 버린다.
     generation: u64,
 }
@@ -132,6 +137,9 @@ impl ProjectPanel {
             loading: HashSet::new(),
             selected: None,
             error: None,
+            panel_hovered: false,
+            #[cfg(target_os = "macos")]
+            mode_menu_open: false,
             generation: 0,
         }
     }
@@ -152,6 +160,10 @@ impl ProjectPanel {
         self.loading.clear();
         self.selected = None;
         self.error = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.mode_menu_open = false;
+        }
         self.expanded.insert(root.clone());
         self.load_dir(root, cx);
         cx.notify();
@@ -476,57 +488,191 @@ impl ProjectPanel {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_solution = self.solution.is_some();
         let mode = self.mode;
+        #[cfg(target_os = "macos")]
+        let show_actions = self.project.is_some() && (self.panel_hovered || self.mode_menu_open);
+        #[cfg(not(target_os = "macos"))]
+        let show_actions = self.project.is_some() && self.panel_hovered;
 
-        div()
+        let mut bar = div()
             .flex_shrink_0()
-            .h(px(34.))
+            .h(px(PANEL_HEADER_H))
             .px_2p5()
-            .border_b_1()
-            .border_color(rgb(SEAM))
             .flex()
             .items_center()
-            .gap_1()
-            // 상단 탭: `.sln`이 있으면 "솔루션 / 파일" 두 탭, 없으면 "파일" 탭만 표시.
-            .when(has_solution, |d| {
-                d.child(mode_tab_button(
-                    "project-tab-solution",
-                    "솔루션",
-                    mode == ProjectViewMode::Solution,
-                    cx.listener(|this, _, _, cx| {
-                        this.set_mode(ProjectViewMode::Solution, cx);
-                    }),
-                ))
-            })
-            .child(mode_tab_button(
-                "project-tab-files",
-                "파일",
-                mode == ProjectViewMode::Files || !has_solution,
-                cx.listener(|this, _, _, cx| {
-                    this.set_mode(ProjectViewMode::Files, cx);
-                }),
-            ))
-            .child(div().flex_1())
-            .when(self.project.is_some(), |d| {
-                d.child(
-                    header_action(
-                        "project-locate",
-                        IconName::Crosshair,
-                        keymap::tooltip_with_shortcut(
-                            "열린 파일 위치 찾기",
-                            ShortcutId::LocateCurrentFile,
+            .gap_1();
+
+        // macOS Rider: 굵은 "솔루션 ▾" 고르기 메뉴 (솔루션이 없으면 "파일").
+        #[cfg(target_os = "macos")]
+        {
+            let active_label = if has_solution && mode == ProjectViewMode::Solution {
+                "솔루션"
+            } else {
+                "파일"
+            };
+            if has_solution {
+                let menu_open = self.mode_menu_open;
+                bar = bar.child(
+                    div()
+                        .id("project-mode-dropdown")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .when(menu_open, |d| d.bg(hover_overlay()))
+                        .hover(|s| s.bg(hover_overlay()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mode_menu_open = !this.mode_menu_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .child(active_label),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size_3()
+                                .text_color(rgb(MUTED)),
                         ),
-                    )
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(ProjectPanelEvent::RequestLocateCurrentFile);
-                    })),
+                );
+            } else {
+                bar = bar.child(
+                    div()
+                        .px_2()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(active_label),
+                );
+            }
+        }
+
+        // Windows Rider: "솔루션 / 파일" 두 탭 유지 (구분선 없음).
+        #[cfg(not(target_os = "macos"))]
+        {
+            bar = bar
+                .when(has_solution, |d| {
+                    d.child(mode_tab_button(
+                        "project-tab-solution",
+                        "솔루션",
+                        mode == ProjectViewMode::Solution,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_mode(ProjectViewMode::Solution, cx);
+                        }),
+                    ))
+                })
+                .child(mode_tab_button(
+                    "project-tab-files",
+                    "파일",
+                    mode == ProjectViewMode::Files || !has_solution,
+                    cx.listener(|this, _, _, cx| {
+                        this.set_mode(ProjectViewMode::Files, cx);
+                    }),
+                ));
+        }
+
+        bar.child(div().flex_1()).when(show_actions, |d| {
+            d.child(
+                header_action(
+                    "project-locate",
+                    IconName::Crosshair,
+                    keymap::tooltip_with_shortcut(
+                        "열린 파일 위치 찾기",
+                        ShortcutId::LocateCurrentFile,
+                    ),
+                )
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(ProjectPanelEvent::RequestLocateCurrentFile);
+                })),
+            )
+            .child(
+                header_action("project-refresh", IconName::RefreshCw, "새로고침".into()).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.refresh_expanded(cx);
+                    }),
+                ),
+            )
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mode_dropdown_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.mode_menu_open || self.solution.is_none() {
+            return None;
+        }
+        let mode = self.mode;
+        let items = [
+            ("project-menu-solution", "솔루션", ProjectViewMode::Solution),
+            ("project-menu-files", "파일", ProjectViewMode::Files),
+        ];
+
+        Some(
+            div()
+                .id("project-mode-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.mode_menu_open = false;
+                        cx.notify();
+                    }),
                 )
                 .child(
-                    header_action("project-refresh", IconName::RefreshCw, "새로고침".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_expanded(cx);
+                    div()
+                        .id("project-mode-menu-card")
+                        .absolute()
+                        .top(px(PANEL_HEADER_H - 2.))
+                        .left(px(8.))
+                        .w(px(148.))
+                        .p_1()
+                        .rounded(px(CONTROL_RADIUS))
+                        .bg(rgb(SURFACE_BG))
+                        .border_1()
+                        .border_color(rgb(SEAM))
+                        .shadow_lg()
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .children(items.into_iter().map(|(id, label, target_mode)| {
+                            let active = mode == target_mode;
+                            div()
+                                .id(id)
+                                .h(px(26.))
+                                .px_2()
+                                .rounded(px(5.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .text_size(px(FONT))
+                                .text_color(rgb(TEXT))
+                                .when(active, |d| d.bg(rgb(SELECTED_BG)))
+                                .when(!active, |d| d.hover(|s| s.bg(hover_overlay())))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mode_menu_open = false;
+                                    this.set_mode(target_mode, cx);
+                                }))
+                                .child(if active {
+                                    Icon::new(IconName::Check)
+                                        .size_3p5()
+                                        .text_color(rgb(TEXT))
+                                        .into_any_element()
+                                } else {
+                                    div().w(px(14.)).flex_shrink_0().into_any_element()
+                                })
+                                .child(label)
                         })),
                 )
-            })
+                .into_any_element(),
+        )
     }
 
     fn render_empty_project(&self, cx: &mut Context<Self>) -> Div {
@@ -901,18 +1047,42 @@ impl Render for ProjectPanel {
             }
         };
 
-        div()
+        #[cfg(target_os = "macos")]
+        let mode_menu = self.mode_dropdown_overlay(cx);
+
+        let root_div = div()
             .id("project-panel-root")
+            .relative()
             .track_focus(&self.focus_handle)
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                if this.panel_hovered != *hovered {
+                    this.panel_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(ISLAND_BG))
             .child(self.header(cx))
-            .child(content)
+            .child(content);
+
+        #[cfg(target_os = "macos")]
+        let root_div = root_div
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.mode_menu_open && event.keystroke.key == "escape" {
+                    this.mode_menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .when_some(mode_menu, |d, menu| d.child(menu));
+
+        root_div
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn mode_tab_button(
     id: &'static str,
     label: &'static str,
@@ -1104,7 +1274,7 @@ pub(crate) fn relative_norm_for_solution(root: &Path, abs_or_rel: &Path) -> Stri
     if let Ok(rel) = abs_or_rel.strip_prefix(root) {
         return normalize_rel_path(rel);
     }
-    if !abs_or_rel.is_absolute() {
+    if !abs_or_rel.is_absolute() && !abs_or_rel.has_root() {
         return normalize_rel_path(abs_or_rel);
     }
     // 루트 바깥 경로(예: `../ShareDir/proto/x.proto`)가 절대 경로로 들어온 경우 상대 경로로 맞춘다.
@@ -1120,7 +1290,7 @@ fn diff_relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
     let mut common = 0;
     while common < base_comps.len()
         && common < target_comps.len()
-        && base_comps[common] == target_comps[common]
+        && path_components_match(base_comps[common], target_comps[common])
     {
         common += 1;
     }
@@ -1135,6 +1305,16 @@ fn diff_relative_path(base: &Path, target: &Path) -> Option<PathBuf> {
         out.push(comp.as_os_str());
     }
     Some(out)
+}
+
+fn path_components_match(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    if cfg!(windows) {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    } else {
+        a == b
+    }
 }
 
 fn paths_eq_for_solution(a: &str, b: &str) -> bool {
@@ -1643,14 +1823,15 @@ mod tests {
             SolutionRowKind::Project { loaded: false, .. }
         ));
 
-        // 루트 바깥(`..`) 경로 합치기·상대 경로 왕복 정규화 확인
-        let root = Path::new("/workspace/game");
-        let resolved_outside = super::resolve_path(root, Path::new("../ShareDir/proto/x.proto"));
+        // 루트 바깥(`..`) 경로 합치기·상대 경로 왕복 정규화 확인 (macOS/Windows 공통 절대 경로 사용)
+        let base = std::env::temp_dir().join("ide_solution_workspace");
+        let root = base.join("game");
+        let resolved_outside = super::resolve_path(&root, Path::new("../ShareDir/proto/x.proto"));
         assert_eq!(
             resolved_outside,
-            PathBuf::from("/workspace/ShareDir/proto/x.proto")
+            base.join("ShareDir").join("proto").join("x.proto")
         );
-        let rel = relative_norm_for_solution(root, &resolved_outside);
+        let rel = relative_norm_for_solution(&root, &resolved_outside);
         assert_eq!(rel, "../ShareDir/proto/x.proto");
     }
 

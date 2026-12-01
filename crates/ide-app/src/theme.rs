@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, FontFallbacks, Global, Hsla, px, rgb, rgba};
+use gpui_kit::{App, FontFallbacks, FontFeatures, Global, Hsla, px, rgb, rgba};
 
 /// 앱에 포함한 JetBrains Mono 정식 글꼴 파일 (SIL OFL 1.1, `assets/fonts/OFL.txt`).
 const JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -55,8 +55,8 @@ pub const TAB_INACTIVE_WIN_BORDER: u32 = 0x40434a;
 /// 안 고른 탭 글자 불투명도 (`EditorTabs.unselectedAlpha`).
 pub const TAB_UNSELECTED_ALPHA: f32 = 0.75;
 
-/// 도구 막대 고른 버튼 바탕 (`ToolWindow.Button.selected*`).
-pub const STRIPE_ACTIVE_BG: u32 = 0x3871e1;
+/// 도구 막대 고른 버튼 바탕 (맥·Windows Rider 실제 화면 실측: 회색 둥근 사각 `#3F4144`).
+pub const STRIPE_ACTIVE_BG: u32 = 0x3f4144;
 
 /// UI 기본 글자 (`*.foreground`).
 pub const TEXT: u32 = 0xd1d3d9;
@@ -98,14 +98,58 @@ pub const ICON_SOURCE: u32 = 0x548af7;
 pub const ICON_PROJECT: u32 = 0xc77dff;
 pub const ICON_OTHER: u32 = 0x9fa2a8;
 
-/// Islands Dark 치수 (docs/rider-ui-contract.md 2-2, 2-3).
+/// Islands Dark OS별 치수 (docs/rider-ui-contract.md 2-3, 3장 G 실측 표).
+/// macOS는 맥 Rider(1920×1080 1배), Windows는 Windows Rider(1080p 100%) 기준.
+#[cfg(target_os = "macos")]
+pub const TITLE_BAR_H: f32 = 42.;
+#[cfg(not(target_os = "macos"))]
 pub const TITLE_BAR_H: f32 = 34.;
+
+#[cfg(target_os = "macos")]
+pub const TAB_BAR_H: f32 = 40.;
+#[cfg(not(target_os = "macos"))]
 pub const TAB_BAR_H: f32 = 31.;
+
+#[cfg(target_os = "macos")]
+pub const TAB_ITEM_H: f32 = 28.;
+#[cfg(not(target_os = "macos"))]
+pub const TAB_ITEM_H: f32 = 24.;
+
+#[cfg(target_os = "macos")]
+pub const PANEL_HEADER_H: f32 = 40.;
+#[cfg(not(target_os = "macos"))]
+pub const PANEL_HEADER_H: f32 = 32.;
+
+#[cfg(target_os = "macos")]
+pub const STATUS_BAR_H: f32 = 29.;
+#[cfg(not(target_os = "macos"))]
 pub const STATUS_BAR_H: f32 = 24.;
+
+#[cfg(target_os = "macos")]
+pub const STRIPE_W: f32 = 40.;
+#[cfg(not(target_os = "macos"))]
 pub const STRIPE_W: f32 = 35.;
+
+#[cfg(target_os = "macos")]
+pub const STRIPE_BTN_SIZE: f32 = 30.;
+#[cfg(not(target_os = "macos"))]
+pub const STRIPE_BTN_SIZE: f32 = 27.;
+
+#[cfg(target_os = "macos")]
+pub const ISLAND_GAP: f32 = 5.;
+#[cfg(not(target_os = "macos"))]
 pub const ISLAND_GAP: f32 = 3.;
-pub const ISLAND_RADIUS: f32 = 16.;
+
+#[cfg(target_os = "macos")]
+pub const ISLAND_RADIUS: f32 = 8.;
+#[cfg(not(target_os = "macos"))]
+pub const ISLAND_RADIUS: f32 = 7.;
+
 pub const CONTROL_RADIUS: f32 = 8.;
+
+#[cfg(target_os = "macos")]
+pub const TREE_ROW_H: f32 = 24.;
+#[cfg(not(target_os = "macos"))]
 pub const TREE_ROW_H: f32 = 22.;
 
 /// 기본 UI 글자 크기 (Rider New UI 기본 13px).
@@ -187,6 +231,16 @@ pub fn editor_font_fallbacks(cx: &App) -> FontFallbacks {
         .unwrap_or_else(|| FontFallbacks::from_fonts(vec![os_korean_font_name().to_string()]))
 }
 
+/// 편집기·비교 화면에서 `->`, `!=`, `==` 등의 글꼴 합자(ligature)를 끈다.
+/// macOS CoreText와 Windows DirectWrite 모두 `calt=0`·`liga=0`·`dlig=0`을 적용해야 꺼진다.
+pub fn editor_no_ligatures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![
+        ("calt".into(), 0),
+        ("liga".into(), 0),
+        ("dlig".into(), 0),
+    ]))
+}
+
 /// `gpui-component` 테마를 Islands Dark + Visual Assist Dark로 맞춘다.
 ///
 /// `Theme::global_mut`이 아니라 `Theme::update`를 쓴다. 그래야 라이브러리 안의 두 번째 색 사본(tokens)과
@@ -221,7 +275,7 @@ pub fn apply(cx: &mut App) {
         c.secondary = hsla(ISLAND_BG);
         c.secondary_hover = hsla(HOVER_BG);
         c.secondary_active = hsla(SELECTED_BG);
-        c.primary = hsla(STRIPE_ACTIVE_BG);
+        c.primary = hsla(ACCENT);
         theme.highlight_theme = Arc::new(visual_assist_dark());
     });
 }
@@ -341,5 +395,15 @@ mod tests {
             super::resolve_korean_fallback_names(&without_netmarble),
             vec![super::os_korean_font_name().to_string()]
         );
+    }
+
+    #[test]
+    fn editor_ligatures_disable_calt_liga_and_dlig() {
+        let features = super::editor_no_ligatures();
+        assert_eq!(features.is_calt_enabled(), Some(false));
+        let tags = features.tag_value_list();
+        assert!(tags.iter().any(|(t, v)| t == "calt" && *v == 0));
+        assert!(tags.iter().any(|(t, v)| t == "liga" && *v == 0));
+        assert!(tags.iter().any(|(t, v)| t == "dlig" && *v == 0));
     }
 }

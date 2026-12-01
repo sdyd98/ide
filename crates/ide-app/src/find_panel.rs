@@ -260,7 +260,7 @@ impl FindPanel {
 
         div()
             .flex_shrink_0()
-            .h(px(36.))
+            .h(px(PANEL_HEADER_H))
             .px_3()
             .border_b_1()
             .border_color(rgb(SEAM))
@@ -378,10 +378,7 @@ impl FindPanel {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .rounded(px(4.))
-                        .bg(rgb(EDITOR_BG))
-                        .p_0p5()
-                        .gap_0p5()
+                        .gap_1()
                         .child(
                             mode_pill("find-mode-usages", "참조 전체", is_usages_mode).on_click(
                                 cx.listener(|this, _, _, cx| {
@@ -774,16 +771,23 @@ fn default_collapsed_groups() -> HashSet<String> {
 fn mode_pill(id: &'static str, label: &'static str, active: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .px_2()
-        .py_0p5()
-        .rounded(px(3.))
+        .h(px(24.))
+        .px_2p5()
+        .rounded(px(6.))
+        .border_1()
+        .flex()
+        .items_center()
         .cursor_pointer()
-        .text_size(px(11.))
+        .text_size(px(FONT_SMALL))
         .when(active, |d| {
-            d.bg(rgb(TOGGLE_ACTIVE_BG)).text_color(rgb(TEXT))
+            d.bg(rgb(TAB_ACTIVE_BG))
+                .border_color(rgb(TAB_ACTIVE_BORDER))
+                .text_color(rgb(TEXT))
         })
         .when(!active, |d| {
-            d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER_BG)))
+            d.border_color(transparent_black())
+                .text_color(rgb(MUTED))
+                .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
         })
         .child(label)
 }

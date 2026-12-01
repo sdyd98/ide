@@ -207,7 +207,7 @@ impl ChangesPanel {
 
         div()
             .flex_shrink_0()
-            .h(px(36.))
+            .h(px(PANEL_HEADER_H))
             .px_3()
             .flex()
             .items_center()

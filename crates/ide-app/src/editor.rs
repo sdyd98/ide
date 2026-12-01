@@ -1928,10 +1928,10 @@ impl EditorWorkspace {
             .id("editor-tab-bar")
             .flex_shrink_0()
             .h(px(TAB_BAR_H))
-            .px_1p5()
+            .px_2()
             .bg(rgb(ISLAND_BG))
             .border_b_1()
-            .border_color(rgb(SEAM))
+            .border_color(rgb(CANVAS_BG))
             .flex()
             .items_center()
             .gap_1()
@@ -1978,7 +1978,7 @@ impl EditorWorkspace {
                 div()
                     .id(("editor-tab", ix))
                     .flex_shrink_0()
-                    .h(px(24.))
+                    .h(px(TAB_ITEM_H))
                     .px_2()
                     .rounded(px(4.))
                     .border_1()
@@ -2585,6 +2585,7 @@ impl EditorWorkspace {
                         }),
                 );
                 wrapper.style().text.font_fallbacks = Some(theme::editor_font_fallbacks(cx));
+                wrapper.style().text.font_features = Some(theme::editor_no_ligatures());
                 wrapper.into_any_element()
             }
         }
@@ -3268,6 +3269,7 @@ impl Render for EditorWorkspace {
                                     .readonly(readonly)
                                     .text_color(rgb(EDITOR_TEXT))
                                     .font_family(EDITOR_FONT_FAMILY)
+                                    .font_features(theme::editor_no_ligatures())
                                     .text_size(px(EDITOR_FONT_SIZE))
                                     .line_height(px(EDITOR_LINE_HEIGHT))
                                     .gutter_style(
@@ -3487,6 +3489,7 @@ fn editor_guides_overlay(
                 len: 1,
                 font: Font {
                     family: EDITOR_FONT_FAMILY.into(),
+                    features: theme::editor_no_ligatures(),
                     ..Default::default()
                 },
                 color: Hsla::transparent_black(),
