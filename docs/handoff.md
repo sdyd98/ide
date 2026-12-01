@@ -4,6 +4,41 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 4단계 엔진 병합 및 화면 통합 (`stage4-ui` 브랜치)
+
+### 한 일
+- `stage4-engine`(`c65be94`)을 `stage4-ui`에 병합(`d0ccebd`, `docs/handoff.md` 양쪽 기록 유지)해 `ide-core::symbols` 실구현과 연결.
+- 엔진 인계 사항 반영 및 실제 동작 검증 중 발견한 점 수정 (`crates/ide-app`만 수정):
+  - **심볼 검색 60ms 디바운스 (`quick_open.rs`)**: `GoToSymbol`·`GoToClass`·`SearchEverywhere`에서 타이핑(`InputEvent::Change`) 시 백그라운드 `SymbolIndex::search` 호출 전 60ms 디바운스 + 세대 번호 취소 적용(처음 열기·색인 완료 직후는 즉시 검색).
+  - **정의+선언 중복 후보 정리 (`symbols_ui.rs`, `main.rs`)**: `dedup_targets_preferring_definitions` 추가. `PacketHandler::OnLogin` 안 `Send(...)`처럼 사용처 `lookup`이 같은 심볼의 정의(`.cpp`)와 선언(`.h`)을 함께 돌려줄 때 선택 팝업을 띄우지 않고 정의로 바로 이동하며, `ambiguous` 선택 팝업에서도 각 클래스당 정의 1건씩만 보여 주도록 정리.
+  - **`Lookup::here` & `SymbolKind::Local` 통합 확인**: 선언·정의 위에서 반대쪽이 비었을 때(`class GAME_API PacketHandler`, 지역 변수 선언 등) `lookup.here`로 바로 `usages_of`를 부르도록 연동 검증.
+  - **4단계 엔진-화면 통합 테스트 (`editor.rs`)**: `samples/game-server` 임시 복사본(원본 샘플에 `.ide/` 미생성)으로 매크로 설정 없이 `class GAME_API PacketHandler` 자동 인식 → `OnLogin` 안 `Send(...)` F12 단일 정의 이동(`PacketHandler::Send`, `Session::Send` 아님) → `PacketHandler::Send` 참조 찾기(`hidden_other_class >= 1`, `group_usages` 4묶음, `group_incoming_calls` `OnLogin`/`OnChat` 호출자 묶음) → 정의↔선언 오가기 및 `class` 정의 `lookup.here` 참조 전환 → `SymbolKind::Local` 지역 변수 정의·참조 → `.ide/macros.txt`에 `DECLARE_PACKET(struct 1)`+`END_PACKET()` 추가·재색인 후 `CS_Login` → `Packets.h` 이동 → `outline`+`active_outline_index` → `PacketHandler.h`↔`.cpp` 전환 → `ReviewRepo` 패치 + `extract_changed_line_ranges` + `symbols_in_lines` 비교 탭 "바뀐 함수" 칩 파이프라인까지 전 과정 검증(`stage4_end_to_end_symbols_navigation_usages_macros_and_diff_chips_on_temp_sample`).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 53개 전체 통과
+- `cargo test -p ide-core` 66개 전체 통과 (ignored 1개: `perf_with_large_generated_file`)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `samples/game-server`에 `.ide/` 미생성, 병합 외 `crates/ide-core`·`crates/herdr-client`·`Cargo.toml` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- macOS 실제 창에서 `⌥O`/`⌥\`/`⌥3`/`⇧⌥F`가 한글 입력 상태와 에디터 입력보다 먼저 잡히는지 확인.
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `stage4-ui`에서 실제 창을 띄워(`samples/game-server` 복사본 권장) 6장 완료 기준 확인:
+  1. 상태바 심볼 색인 진행률(`심볼 색인 중 N/M`) 및 매크로 설정 없이 `class GAME_API PacketHandler` 인식
+  2. `PacketHandler::OnLogin` 안 `Send(...)`에서 `F12` / `⌘+클릭` → `PacketHandler::Send` 정의로 바로 이동
+  3. `PacketHandler::Send` 참조 찾기(`⇧F12`), 사용처 팝업(`⇧⌥F` → `"찾기 창으로 열기"`), 호출하는 곳(`⌥⌘F`, `OnLogin`/`OnChat` 묶음, `"다른 클래스의 같은 이름 N건은 뺐어요"`)
+  4. `⇧` 두 번 → `"매크로 목록 열기"` → `.ide/macros.txt`에 `DECLARE_PACKET(struct 1)`·`END_PACKET()` 저장 → 재색인 후 `CS_Login`에서 `F12` → `Packets.h` 이동
+  5. 구조 창(`⌥⌘T`), 파일 멤버 팝업(`⌥\`), 심볼로 이동(`⌥⌘;`), 클래스로 이동(`⌥⌘K`), 헤더↔소스(`⌥O`), 뒤로/앞으로(`⌘-`/`⇧⌘-`, 마우스 4·5번 버튼), 비교 탭 `"바뀐 함수"` 칩(클릭 이동 / 우클릭·돋보기 참조 찾기)
+  6. macOS 한글 입력 상태에서 `⌥` 단축키 동작 확인.
+
+---
+
 ## 2026-12-01 · Antigravity · 4단계 화면 (`stage4-ui` 브랜치)
 
 ### 한 일 (`docs/stage4-contract.md` 4장·5장 전체 구현, `bf293a1` `Local`/`here` 반영)

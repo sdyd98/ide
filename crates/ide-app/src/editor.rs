@@ -4022,4 +4022,206 @@ mod tests {
         reloaded.save().unwrap();
         assert_eq!(reloaded.get(id1).unwrap().status, NoteStatus::Resolved);
     }
+
+    /// 4단계 엔진(`SymbolIndex`, `MacroRules`, `counterparts`)과 화면 판정·묶음 로직
+    /// (`resolve_goto_decision`, `group_usages`, `group_incoming_calls`, `active_outline_index`,
+    /// `extract_changed_line_ranges`)을 `samples/game-server` 임시 복사본으로 통합 확인한다.
+    #[test]
+    fn stage4_end_to_end_symbols_navigation_usages_macros_and_diff_chips_on_temp_sample() {
+        use ide_core::symbols::{MacroRules, SymbolFilter, SymbolIndex, SymbolKind, counterparts};
+
+        use crate::changes_panel::normalize_rel_path;
+        use crate::find_panel::{group_incoming_calls, group_usages};
+        use crate::symbols_ui::{
+            GotoDecision, active_outline_index, extract_changed_line_ranges, resolve_goto_decision,
+        };
+
+        fn find_pos(text: &str, needle_line: &str, word: &str) -> (u32, u32) {
+            for (idx, line) in text.lines().enumerate() {
+                if let Some(base) = line.find(needle_line) {
+                    let off = line[base..].find(word).unwrap();
+                    return ((idx + 1) as u32, (base + off) as u32);
+                }
+            }
+            panic!("문장을 찾지 못함: {needle_line} ({word})");
+        }
+
+        let sample_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("samples")
+            .join("game-server");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("ide-stage4-ui-test-{}-{nonce}", std::process::id()));
+        let _guard = TempDirGuard(tmp.clone());
+        copy_sample_tree(&sample_root, &tmp);
+
+        let project = Project::open(&tmp).expect("임시 샘플 프로젝트 열기 실패");
+        let file_index = project.scan_files();
+
+        // 1) 매크로 설정 없이 전체 색인 → `class GAME_API PacketHandler` 자동 인식
+        let (rules, warns) = MacroRules::load(&project).unwrap();
+        assert!(warns.is_empty());
+        let index = SymbolIndex::new(&project, rules);
+        let mut last_progress = (0usize, 0usize);
+        index.build(|done, total| {
+            last_progress = (done, total);
+        });
+        assert!(index.is_ready());
+        assert!(last_progress.1 > 0 && last_progress.0 == last_progress.1);
+
+        let type_hits = index.search("PacketHandler", SymbolFilter::Types, 10);
+        assert!(
+            type_hits
+                .iter()
+                .any(|m| m.symbol.name == "PacketHandler" && m.symbol.kind == SymbolKind::Class),
+            "GAME_API 클래스 자동 인식 실패: {type_hits:?}"
+        );
+
+        // 2) PacketHandler::OnLogin 안의 `Send(...)`에서 F12 → 단일 이동으로 PacketHandler::Send 정의
+        let cpp_rel = PathBuf::from("src/net/PacketHandler.cpp");
+        let h_rel = PathBuf::from("src/net/PacketHandler.h");
+        let cpp_text = text::load(&project.root().join(&cpp_rel)).unwrap().text;
+        let h_text = text::load(&project.root().join(&h_rel)).unwrap().text;
+
+        let (send_line, send_col) = find_pos(&cpp_text, "Send(SC_LoginResult::kId", "Send");
+        let lk_send = index
+            .lookup(&cpp_rel, &cpp_text, send_line, send_col)
+            .unwrap();
+        let send_def = match resolve_goto_decision(&lk_send, &cpp_rel, send_line) {
+            GotoDecision::Jump(sym) => sym,
+            other => panic!("단일 정의 이동이어야 함: {other:?}"),
+        };
+        assert_eq!(send_def.qualified_name(), "PacketHandler::Send");
+        assert!(send_def.is_definition);
+        assert_eq!(
+            normalize_rel_path(&send_def.path),
+            "src/net/PacketHandler.cpp"
+        );
+
+        // 3) PacketHandler::Send 참조 찾기 + 호출하는 곳 묶음 (`session_.Send` 제외)
+        let usages = index.usages_of(&send_def);
+        assert!(
+            usages.hidden_other_class >= 1,
+            "다른 클래스(Session::Send) 제외 개수가 1 이상이어야 함: {usages:#?}"
+        );
+        let grouped = group_usages(&usages.items);
+        assert!(grouped.calls.len() >= 2);
+        assert!(!grouped.defs_decls.is_empty());
+
+        let incoming = group_incoming_calls(&usages.items);
+        let caller_names: Vec<&str> = incoming.callers.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(caller_names.contains(&"PacketHandler::OnLogin"));
+        assert!(caller_names.contains(&"PacketHandler::OnChat"));
+
+        // 4) 정의↔선언 오가기 및 클래스 정의 위 → lookup.here로 참조 찾기 전환
+        let (on_login_line, on_login_col) =
+            find_pos(&cpp_text, "void PacketHandler::OnLogin", "OnLogin");
+        let lk_def = index
+            .lookup(&cpp_rel, &cpp_text, on_login_line, on_login_col)
+            .unwrap();
+        match resolve_goto_decision(&lk_def, &cpp_rel, on_login_line) {
+            GotoDecision::Jump(sym) => {
+                assert_eq!(normalize_rel_path(&sym.path), "src/net/PacketHandler.h");
+                assert!(!sym.is_definition);
+            }
+            other => panic!("정의에서 선언으로 이동해야 함: {other:?}"),
+        }
+
+        let (cls_line, cls_col) =
+            find_pos(&h_text, "class GAME_API PacketHandler", "PacketHandler");
+        let lk_cls = index.lookup(&h_rel, &h_text, cls_line, cls_col).unwrap();
+        match resolve_goto_decision(&lk_cls, &h_rel, cls_line) {
+            GotoDecision::FallbackToUsages(Some(here)) => {
+                assert_eq!(here.name, "PacketHandler");
+            }
+            other => panic!("클래스 정의 위에서는 here로 참조 찾기 전환이어야 함: {other:?}"),
+        }
+
+        // 5) 지역 변수(SymbolKind::Local) 정의 이동 & 선언 위 참조 찾기
+        let (local_use_line, local_use_col) = find_pos(&cpp_text, "result.playerId =", "result");
+        let lk_local = index
+            .lookup(&cpp_rel, &cpp_text, local_use_line, local_use_col)
+            .unwrap();
+        let local_sym = match resolve_goto_decision(&lk_local, &cpp_rel, local_use_line) {
+            GotoDecision::Jump(sym) => sym,
+            other => panic!("지역 변수 선언으로 바로 이동해야 함: {other:?}"),
+        };
+        assert_eq!(local_sym.kind, SymbolKind::Local);
+        let local_usages = index.usages_of(&local_sym);
+        assert!(local_usages.items.len() >= 4);
+
+        // 6) `.ide/macros.txt` 생성 → `DECLARE_PACKET(struct 1)` + `END_PACKET()` 저장 → 재색인 → `CS_Login` F12
+        let macros_path = MacroRules::ensure_file(&project).unwrap();
+        assert!(macros_path.exists());
+        let mut macro_text = std::fs::read_to_string(&macros_path).unwrap();
+        macro_text.push_str("\nDECLARE_PACKET(struct 1)\nEND_PACKET()\n");
+        std::fs::write(&macros_path, macro_text).unwrap();
+
+        let (new_rules, new_warns) = MacroRules::load(&project).unwrap();
+        assert!(new_warns.is_empty(), "매크로 경고 없음 기대: {new_warns:?}");
+        index.set_rules(new_rules);
+        index.build(|_, _| {});
+
+        let (pkt_line, pkt_col) = find_pos(&cpp_text, "const CS_Login& packet", "CS_Login");
+        let lk_pkt = index
+            .lookup(&cpp_rel, &cpp_text, pkt_line, pkt_col)
+            .unwrap();
+        let pkt_sym = match resolve_goto_decision(&lk_pkt, &cpp_rel, pkt_line) {
+            GotoDecision::Jump(sym) => sym,
+            other => {
+                panic!("CS_Login은 Packets.h의 DECLARE_PACKET 줄로 바로 이동해야 함: {other:?}")
+            }
+        };
+        assert_eq!(normalize_rel_path(&pkt_sym.path), "src/net/Packets.h");
+        assert!(pkt_sym.from_macro);
+
+        // 7) 구조(outline) + 활성 커서 항목 강조
+        let outline = index.outline(&h_rel, &h_text);
+        assert!(outline.iter().any(|i| i.symbol.name == "PacketHandler"));
+        let (decl_login_line, _) = find_pos(&h_text, "void OnLogin", "OnLogin");
+        let active_ix = active_outline_index(&outline, decl_login_line).unwrap();
+        assert_eq!(outline[active_ix].symbol.name, "OnLogin");
+
+        // 8) 헤더↔소스 전환
+        let h_pairs = counterparts(&file_index, &h_rel);
+        assert_eq!(
+            h_pairs.first().map(|p| normalize_rel_path(p)).as_deref(),
+            Some("src/net/PacketHandler.cpp")
+        );
+        let cpp_pairs = counterparts(&file_index, &cpp_rel);
+        assert_eq!(
+            cpp_pairs.first().map(|p| normalize_rel_path(p)).as_deref(),
+            Some("src/net/PacketHandler.h")
+        );
+
+        // 9) 비교 탭 "바뀐 함수" 칩 파이프라인 (ReviewRepo 패치 → extract_changed_line_ranges → symbols_in_lines)
+        let repo = ReviewRepo::open(&project).unwrap();
+        let loaded = text::load(&project.root().join(&cpp_rel)).unwrap();
+        let edited = loaded.text.replace(
+            "result.playerId = result.result == 0 ? session_.Id() : 0;",
+            "result.playerId = result.result == 0 ? session_.Id() : 0; // 4단계 변경",
+        );
+        assert_ne!(edited, loaded.text);
+        text::save(&project.root().join(&cpp_rel), &edited, &loaded.format).unwrap();
+        index.update_file(&cpp_rel);
+
+        let changes = repo.changes().unwrap();
+        let patch = repo
+            .file_patch(&changes, &cpp_rel, default_diff_options())
+            .unwrap();
+        let ranges = extract_changed_line_ranges(&patch.patch);
+        assert!(!ranges.is_empty());
+        let changed_syms = index.symbols_in_lines(&cpp_rel, &edited, &ranges);
+        assert!(
+            changed_syms
+                .iter()
+                .any(|s| s.qualified_name() == "PacketHandler::OnLogin"),
+            "바뀐 함수에 PacketHandler::OnLogin이 잡혀야 함: {changed_syms:?}"
+        );
+    }
 }

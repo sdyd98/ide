@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -25,6 +26,8 @@ const FILE_RESULT_LIMIT: usize = 50;
 const SYMBOL_RESULT_LIMIT: usize = 50;
 const EVERYWHERE_FILE_LIMIT: usize = 15;
 const EVERYWHERE_SYMBOL_LIMIT: usize = 25;
+/// 입력할 때마다 넓은 심볼 검색이 겹치지 않도록 기다리는 디바운스 시간.
+const SYMBOL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(60);
 
 /// 팝업 모드.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +203,7 @@ impl QuickOpenModal {
             window,
             |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
-                    this.refresh_results(cx);
+                    this.refresh_results(true, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -233,7 +236,7 @@ impl QuickOpenModal {
             selected: 0,
             _subscriptions: vec![sub],
         };
-        modal.refresh_results(cx);
+        modal.refresh_results(false, cx);
         modal
     }
 
@@ -251,7 +254,7 @@ impl QuickOpenModal {
     pub fn set_index(&mut self, index: Arc<FileIndex>, cx: &mut Context<Self>) {
         self.file_index = Some(index);
         self.file_indexing = false;
-        self.refresh_results(cx);
+        self.refresh_results(false, cx);
         cx.notify();
     }
 
@@ -268,7 +271,7 @@ impl QuickOpenModal {
             self.mode,
             QuickOpenMode::SearchEverywhere | QuickOpenMode::GoToSymbol | QuickOpenMode::GoToClass
         ) {
-            self.refresh_results(cx);
+            self.refresh_results(false, cx);
         }
         cx.notify();
     }
@@ -277,12 +280,12 @@ impl QuickOpenModal {
     pub fn set_outline_items(&mut self, items: Vec<OutlineItem>, cx: &mut Context<Self>) {
         self.outline_items = items;
         if self.mode == QuickOpenMode::FileStructure {
-            self.refresh_results(cx);
+            self.refresh_results(false, cx);
             cx.notify();
         }
     }
 
-    fn refresh_results(&mut self, cx: &mut Context<Self>) {
+    fn refresh_results(&mut self, debounce_symbols: bool, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().to_string();
         match self.mode {
             QuickOpenMode::GoToSymbol | QuickOpenMode::GoToClass => {
@@ -291,7 +294,7 @@ impl QuickOpenModal {
                 } else {
                     SymbolFilter::All
                 };
-                self.spawn_symbol_search(query, filter, SYMBOL_RESULT_LIMIT, cx);
+                self.spawn_symbol_search(query, filter, SYMBOL_RESULT_LIMIT, debounce_symbols, cx);
             }
             QuickOpenMode::SearchEverywhere => {
                 self.rebuild_entries(&query);
@@ -301,7 +304,13 @@ impl QuickOpenModal {
                     self.symbol_matches.clear();
                     self.rebuild_entries(&query);
                 } else {
-                    self.spawn_symbol_search(query, SymbolFilter::All, EVERYWHERE_SYMBOL_LIMIT, cx);
+                    self.spawn_symbol_search(
+                        query,
+                        SymbolFilter::All,
+                        EVERYWHERE_SYMBOL_LIMIT,
+                        debounce_symbols,
+                        cx,
+                    );
                 }
             }
             QuickOpenMode::GoToFile | QuickOpenMode::RecentFiles | QuickOpenMode::FileStructure => {
@@ -315,6 +324,7 @@ impl QuickOpenModal {
         query: String,
         filter: SymbolFilter,
         limit: usize,
+        debounce: bool,
         cx: &mut Context<Self>,
     ) {
         self.search_generation = self.search_generation.wrapping_add(1);
@@ -328,6 +338,15 @@ impl QuickOpenModal {
         self.searching_symbols = true;
         let q_for_bg = query.clone();
         cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(SYMBOL_SEARCH_DEBOUNCE).await;
+                let still_current = this
+                    .read_with(cx, |modal, _| modal.search_generation == search_gen)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
+            }
             let matches = cx
                 .background_executor()
                 .spawn(async move { index.search(&q_for_bg, filter, limit) })

@@ -77,10 +77,30 @@ pub enum GotoDecision {
     NotFound,
 }
 
+/// 같은 `(qualified_name, kind)`에 정의(`is_definition == true`)가 있으면 선언 항목을 접어
+/// 단일 정의로 바로 이동하거나 중복 없는 후보 목록을 만든다.
+pub fn dedup_targets_preferring_definitions(targets: &[Symbol]) -> Vec<Symbol> {
+    let mut has_def = std::collections::HashSet::new();
+    for sym in targets {
+        if sym.is_definition {
+            has_def.insert((sym.qualified_name(), sym.kind));
+        }
+    }
+    let mut out = Vec::new();
+    for sym in targets {
+        if !sym.is_definition && has_def.contains(&(sym.qualified_name(), sym.kind)) {
+            continue;
+        }
+        out.push(sym.clone());
+    }
+    out
+}
+
 /// `SymbolIndex::lookup` 결과를 바탕으로 정의로 이동 동작을 판정한다.
 ///
-/// 커서가 선언·정의 위(`on_declaration == true`)이고 반대쪽이 없으면 `lookup.here`(없으면
-/// `targets`의 첫 항목)를 사용해 참조 찾기로 전환한다.
+/// - 커서가 선언·정의 위(`on_declaration == true`)이고 반대쪽이 없으면 `lookup.here`로 참조 찾기로 전환한다.
+/// - 사용처(`on_declaration == false`)에서는 같은 심볼의 정의+선언이 함께 돌아와도 정의로 바로 이동하고,
+///   오버로드·다른 클래스처럼 정의 후보가 여럿일 때만 선택 팝업을 띄운다.
 pub fn resolve_goto_decision(
     lookup: &Lookup,
     current_rel_path: &Path,
@@ -106,10 +126,11 @@ pub fn resolve_goto_decision(
         };
     }
 
-    match lookup.targets.len() {
+    let preferred = dedup_targets_preferring_definitions(&lookup.targets);
+    match preferred.len() {
         0 => GotoDecision::NotFound,
-        1 => GotoDecision::Jump(lookup.targets[0].clone()),
-        _ => GotoDecision::Pick(lookup.targets.clone()),
+        1 => GotoDecision::Jump(preferred.into_iter().next().unwrap()),
+        _ => GotoDecision::Pick(preferred),
     }
 }
 
@@ -293,11 +314,13 @@ mod tests {
             14,
             false,
         );
+        let session_def = make_symbol("Send", Some("Session"), "src/net/Session.cpp", 20, 28, true);
+        let session_decl = make_symbol("Send", Some("Session"), "src/net/Session.h", 11, 11, false);
 
-        // 사용처 → 단일 정의
+        // 사용처에서 같은 심볼의 정의+선언이 같이 오면 정의로 바로 이동한다.
         let l1 = Lookup {
             name: "Send".into(),
-            targets: vec![def.clone()],
+            targets: vec![def.clone(), decl.clone()],
             on_declaration: false,
             here: None,
             ambiguous: false,
@@ -307,17 +330,17 @@ mod tests {
             GotoDecision::Jump(def.clone())
         );
 
-        // 사용처 → 후보 여럿
+        // 다른 클래스 후보가 섞여 있으면 각 클래스의 정의만 모아 선택 팝업을 띄운다.
         let l2 = Lookup {
             name: "Send".into(),
-            targets: vec![def.clone(), decl.clone()],
+            targets: vec![def.clone(), session_def.clone(), decl.clone(), session_decl],
             on_declaration: false,
             here: None,
             ambiguous: true,
         };
         assert_eq!(
             resolve_goto_decision(&l2, Path::new("src/main.cpp"), 10),
-            GotoDecision::Pick(vec![def.clone(), decl.clone()])
+            GotoDecision::Pick(vec![def.clone(), session_def])
         );
 
         // 정의 위에서 선언이 있으면 선언으로 이동

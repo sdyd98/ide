@@ -59,7 +59,10 @@ use project_tree::{ProjectPanel, ProjectPanelEvent};
 use quick_open::{QuickCommand, QuickOpenEvent, QuickOpenInit, QuickOpenModal, QuickOpenMode};
 use structure_panel::{StructurePanel, StructurePanelEvent};
 use symbol_popup::{SymbolPopup, SymbolPopupEvent, SymbolPopupKind, UsageFollowUp};
-use symbols_ui::{GotoDecision, find_outline_symbol_at, resolve_goto_decision};
+use symbols_ui::{
+    GotoDecision, dedup_targets_preferring_definitions, find_outline_symbol_at,
+    resolve_goto_decision,
+};
 use theme::*;
 
 // 기본 아이콘 묶음에 없는 Lucide 아이콘만 골라서 넣는다 (gpui-kit-assets 안내 방식).
@@ -2228,11 +2231,13 @@ impl Workbench {
                 .background_executor()
                 .spawn(async move {
                     let lookup = index.lookup(&rel_path, &text, line, col)?;
-                    if lookup.ambiguous && lookup.targets.len() > 1 {
-                        return Some((lookup.name, lookup.targets, true));
+                    let deduped = dedup_targets_preferring_definitions(&lookup.targets);
+                    if lookup.ambiguous && deduped.len() > 1 {
+                        return Some((lookup.name, deduped, true));
                     }
                     let target = lookup
                         .here
+                        .or_else(|| deduped.into_iter().next())
                         .or_else(|| lookup.targets.into_iter().next())
                         .or_else(|| {
                             if lookup.on_declaration {
