@@ -62,6 +62,30 @@
 
 ---
 
+## 2026-12-01 · Claude · 4단계 엔진 (`stage4-engine` 브랜치)
+
+### 한 일 (`crates/ide-core/src/symbols.rs`, 약속 문서 3장 전부)
+- 매크로 지우기: 자동(`class GAME_API Foo`) + `.ide/macros.txt` (이름 / 괄호까지 / n번째 값을 심볼로). 같은 길이 공백으로 바꿔 줄·열 유지. 전처리 줄·주석·문자열은 건드리지 않는다.
+- 색인: 여러 스레드로 전체 색인(진행 콜백), `update_file`/`remove_file`, 색인 중에도 질의 가능, `build`를 다시 부르면 예전 것은 버린다.
+- `lookup`: 한정 이름(`A::f`), 멤버 접근(매개변수·지역 변수·멤버 변수 선언으로 받는 쪽 타입을 찾음, 스마트 포인터 안쪽 포함), 감싼 클래스로 후보를 좁힌다. 정의↔선언 오가기, 지역 변수·매개변수(`Local`). 클래스 정의 위에서는 앞선 선언으로 가지 않는다 (약속 문서 2장에 한 줄 추가).
+- `usages_of`: 단어로 파일을 고르고 구문 노드로 호출/정의/선언/사용 분류. 다른 클래스의 같은 이름은 빼고 개수만. 받는 쪽 타입을 모르면(`auto`) `sure: false`.
+- `outline`, `search`(타입만 걸러 보기, 정의를 대표로 한 항목), `symbols_in_lines`, `counterparts`.
+
+### 확인한 것
+- macOS·winbox 둘 다: fmt, clippy(경고 0), `cargo test --workspace` 통과. 새 테스트 17개 (약속 문서 6장 완료 기준 전부 포함).
+- 성능 (release, 10만 줄 생성 파일 포함, macOS / Windows): 보통 파일 다시 색인 0.5 / 0.7ms, 정의 찾기 7 / 15ms, 참조 찾기 7 / 15ms, 검색 2~30 / 2~56ms, 전체 색인 0.4 / 0.8초. 10만 줄 파일 하나를 다시 색인하거나 그 안 이름의 참조를 찾을 때는 0.4~0.9초 (파싱 시간). 재는 법: `cargo test -p ide-core --release perf_with_large_generated_file -- --ignored --nocapture`
+
+### 화면 쪽 참고
+- 모두 블로킹. `search`는 넓은 검색어에서 수십 ms라 입력마다 백그라운드 + 디바운스 권장.
+- `lookup`의 `here`: 선언 위에서 `targets`가 비면 이걸로 `usages_of`.
+- 매크로 규칙 없이도 `class GAME_API Foo`는 잡힌다. 샘플에서 `CS_Login` 같은 패킷까지 보려면 샘플 복사본의 `.ide/macros.txt`에 `DECLARE_PACKET(struct 1)`과 `END_PACKET()`을 적는다.
+
+### 다음 할 일
+- Antigravity: `stage4-engine`을 `stage4-ui`에 합쳐 실제 연결.
+- Claude: 화면이 붙으면 실제 창으로 완료 기준 확인 (샘플 복사본).
+
+---
+
 ## 2026-12-01 · Claude · 4단계 약속 (`main`)
 
 ### 한 일
