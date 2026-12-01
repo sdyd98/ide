@@ -4,6 +4,42 @@
 
 ---
 
+## 2026-12-02 · Antigravity · 1단계 단축키 Rider 맞춤 및 마우스 가운데 클릭 정의 이동 (`keys-rider` 브랜치)
+
+### 한 일 (`docs/rider-keymap-check.md` '맞추기' 표 반영, `crates/ide-app`만 수정)
+- **단축키 바인딩·표시 단일 출처 갱신 (`crates/ide-app/src/keymap.rs`)**:
+  - **파일로 이동 (`GoToFile`)**: `⌥⌘L` / `Ctrl+Alt+L`로 변경 (`⇧⌘T` / `Ctrl+Shift+T` 제거).
+  - **탐색기(프로젝트) 창 (`ToggleProjectPanel`)**: `⌥1` / `Alt+1`로 변경 (`⌥⌘L` / `Ctrl+Alt+L`은 파일로 이동으로 이전).
+  - **어디서나 검색 (`SearchEverywhere`)**: `⌥⌘J` / `Ctrl+Alt+J` 키 바인딩 추가(`make_binding` 연결), 기존 단독 `Shift 두 번` 유지, 표기 `⌥⌘J / ⇧ 두 번` · `Ctrl+Alt+J / Shift 두 번`.
+  - **탭 닫기 (`CloseTab`)**: `⌥⌘W` / `Ctrl+Alt+W`로 변경. macOS 관례 `⌘W`는 보조 바인딩(`mac_alt_binding`)으로 함께 유지(`⌥⌘W / ⌘W`), Windows `Ctrl+F4`는 제거.
+  - 양쪽 OS 전체 바인딩 중복 없음·기대 바인딩 일치·제거된 구 키 부재를 단위 테스트(`all_binding_strings_parse_for_both_platforms`)로 고정.
+- **마우스 가운데 버튼 클릭 정의 이동 (`crates/ide-app/src/editor.rs`)**:
+  - C/C++ 편집 탭에서 수식 키 없는 마우스 가운데 클릭(`MouseButton::Middle`, 4px 미만 단순 클릭) 시 `EditorState::hit_test`로 클릭한 텍스트 위치(`InputHitArea::Text { offset, .. }`)를 찾아 커서를 옮긴 뒤 `GoToDefinitionRequested`를 발생(거터·지시 입력 팝업·비C++ 파일에서는 무시).
+  - `is_plain_middle_click`·`is_click_within_tolerance` 단위 테스트 추가.
+- **화면 키 안내·툴팁·명령 목록 정리 (`editor.rs`, `quick_open.rs`, `main.rs`, `symbol_popup.rs`)**:
+  - 시작 화면 안내(`EMPTY_EDITOR_HINTS`) 우측 열 폭을 넓혀(`190px`, `whitespace_nowrap`) `Ctrl+Alt+J / Shift 두 번`이 줄바꿈 없이 보이도록 조정.
+  - 탭 닫기(`X`) 버튼에 `keymap::tooltip_with_shortcut("탭 닫기", ShortcutId::CloseTab)` 툴팁 추가.
+  - 어디서나 검색 명령 목록(`QUICK_COMMANDS`)에 단축키 배지(`keymap::display`) 표시 지원 추가(`헤더↔소스 전환` 등), 빠른 열기 헤더 배지·상단 툴바·왼쪽 막대·우클릭 메뉴는 모두 `keymap` 단일 출처로 새 키 자동 반영.
+  - 코드 주석의 구 단축키 표기 정리.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 59개 전체 통과 (단축키 중복/매핑 검증 보강, 마우스 가운데 클릭 판정 테스트 추가)
+- `cargo test -p ide-core` 66개 전체 통과 (ignored 1개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정, 구 단축키 문자열 잔존 없음 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- macOS 한글 입력 상태에서 `⌥1`·`⌥⌘L`·`⌥⌘J`·`⌥⌘W`·`⌘W`와 마우스 가운데 클릭 정의 이동 실제 창 동작, Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `keys-rider` 브랜치를 실제 창에서 확인(macOS 한글 입력 상태 `⌥1`/`⌥⌘L`/`⌥⌘J`/`⌥⌘W`/`⌘W`, 에디터 가운데 클릭 정의 이동, 시작 화면·툴팁·빠른 열기 배지 새 키 표시, Windows `Alt+1`/`Ctrl+Alt+L`/`Ctrl+Alt+J`/`Ctrl+Alt+W` 및 `Ctrl+F4` 비동작) 후 `main`에 병합.
+
+---
+
 ## 2026-12-02 · Claude · 4단계 실제 창 확인, main에 합침
 
 - 첫 검토(`docs/review-stage4-ui-claude.md`): 6장 완료 기준을 샘플 복사본 실제 창에서 한글 입력 상태로 확인. 한글 입력 상태에서 편집기의 ⌥ 단축키가 글자로 들어가는 문제(1번)를 찾음.

@@ -22,8 +22,8 @@ use gpui_kit::component::diff::{
     DiffSide, DiffState,
 };
 use gpui_kit::component::input::{
-    Editor, EditorState, InputEvent, LineDecorationCollection, Position, RopeExt as _, Textarea,
-    TextareaState, default_context_menu,
+    Editor, EditorState, InputEvent, InputHitArea, LineDecorationCollection, Position,
+    RopeExt as _, Textarea, TextareaState, default_context_menu,
 };
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
@@ -99,7 +99,7 @@ pub enum EditorWorkspaceEvent {
     FileSaved(PathBuf),
     /// 활성 파일 버퍼 내용이 편집되거나 자동 리로드됨 (구조 창 디바운스 갱신용).
     ActiveBufferEdited,
-    /// 에디터에서 `⌘/Ctrl+클릭`으로 정의로 이동 요청.
+    /// 에디터에서 `⌘/Ctrl+클릭` 또는 마우스 가운데 클릭으로 정의로 이동 요청.
     GoToDefinitionRequested { anchor: Option<Point<Pixels>> },
     /// C/C++ 비교 탭 패치가 준비됨 ("바뀐 함수" 계산 요청).
     DiffPatchLoaded {
@@ -324,6 +324,8 @@ pub struct EditorWorkspace {
     recently_saved: HashMap<PathBuf, Instant>,
     /// `⌘/Ctrl+클릭` 누름 좌표(드래그와 단순 클릭을 구분).
     cmd_click_down: Option<Point<Pixels>>,
+    /// 마우스 가운데 버튼 클릭 누름 좌표(정의로 이동용, 드래그와 단순 클릭 구분).
+    middle_click_down: Option<Point<Pixels>>,
     /// 비교 탭 표시 방식 (기본 좌우 Split, docs/stage2-contract.md 4-2).
     diff_mode: DiffMode,
     /// 공백·줄바꿈 무시 옵션 (워크벤치·변경 도구 창과 동기화).
@@ -354,6 +356,7 @@ impl EditorWorkspace {
             pending_locations: HashMap::new(),
             recently_saved: HashMap::new(),
             cmd_click_down: None,
+            middle_click_down: None,
             diff_mode: DiffMode::Split,
             diff_options: default_diff_options(),
             notes: Vec::new(),
@@ -676,6 +679,7 @@ impl EditorWorkspace {
         self.pending_locations.clear();
         self.recently_saved.clear();
         self.cmd_click_down = None;
+        self.middle_click_down = None;
         self.notes.clear();
         self.diff_composer = None;
         self.diff_editing = None;
@@ -1164,6 +1168,8 @@ impl EditorWorkspace {
             self.diff_composer = None;
             self.diff_editing = None;
             self.editor_popup = None;
+            self.cmd_click_down = None;
+            self.middle_click_down = None;
         }
         self.active = Some(ix);
         if let Some(file_tab) = self.tabs[ix].as_file() {
@@ -1176,7 +1182,7 @@ impl EditorWorkspace {
         cx.notify();
     }
 
-    /// 활성 탭을 닫는다 (`⌘W` / `Ctrl+F4`). `EditorState`/`DiffState`를 즉시 drop해 메모리를 회수한다.
+    /// 활성 탭을 닫는다 (`⌥⌘W`·`⌘W` / `Ctrl+Alt+W`). `EditorState`/`DiffState`를 즉시 drop해 메모리를 회수한다.
     pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.active {
             self.close_tab(ix, window, cx);
@@ -1854,6 +1860,13 @@ impl EditorWorkspace {
                             .justify_center()
                             .text_color(rgb(SUBTLE))
                             .hover(|s| s.bg(rgb(SELECTED_BG)).text_color(rgb(TEXT)))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(keymap::tooltip_with_shortcut(
+                                    "탭 닫기",
+                                    keymap::ShortcutId::CloseTab,
+                                ))
+                                .build(window, cx)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -2706,6 +2719,12 @@ impl EditorWorkspace {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Middle, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     if this.editor_popup.take().is_some() {
                         cx.notify();
@@ -2944,13 +2963,19 @@ impl EditorWorkspace {
                     .gap_3()
                     .child(
                         div()
-                            .w(px(120.))
+                            .w(px(140.))
                             .flex()
                             .justify_end()
                             .text_color(rgb(MUTED))
                             .child(s.label),
                     )
-                    .child(div().w(px(120.)).text_color(rgb(LINK)).child(s.display()))
+                    .child(
+                        div()
+                            .w(px(190.))
+                            .whitespace_nowrap()
+                            .text_color(rgb(LINK))
+                            .child(s.display()),
+                    )
             }))
     }
 }
@@ -2974,6 +2999,8 @@ impl Render for EditorWorkspace {
                 let editor_for_menu = editor_entity.clone();
                 let editor_for_down = editor_entity.clone();
                 let editor_for_up = editor_entity.clone();
+                let editor_for_mid_down = editor_entity.clone();
+                let editor_for_mid_up = editor_entity.clone();
                 let last_context_row = Rc::clone(&active_tab.last_context_row);
                 let banners = self.tab_banners(active_tab, cx);
                 let notes_strip = self.file_notes_strip(active_tab, cx);
@@ -3018,10 +3045,46 @@ impl Render for EditorWorkspace {
                                         && event.modifiers.secondary(cx)
                                         && !event.modifiers.alt
                                         && !event.modifiers.shift
-                                        && (event.position.x - down_pos.x).abs() < px(4.)
-                                        && (event.position.y - down_pos.y).abs() < px(4.)
+                                        && is_click_within_tolerance(down_pos, event.position)
                                         && editor_for_up.read(cx).selected_range().is_empty()
                                     {
+                                        cx.emit(EditorWorkspaceEvent::GoToDefinitionRequested {
+                                            anchor: Some(event.position),
+                                        });
+                                    }
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    if is_cpp
+                                        && is_plain_middle_click(&event.modifiers)
+                                        && matches!(
+                                            editor_for_mid_down.read(cx).hit_test(event.position),
+                                            Some(hit) if matches!(hit.area, InputHitArea::Text { .. })
+                                        )
+                                    {
+                                        this.middle_click_down = Some(event.position);
+                                    } else {
+                                        this.middle_click_down = None;
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Middle,
+                                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                                    if let Some(down_pos) = this.middle_click_down.take()
+                                        && is_plain_middle_click(&event.modifiers)
+                                        && is_click_within_tolerance(down_pos, event.position)
+                                        && let Some(hit) =
+                                            editor_for_mid_up.read(cx).hit_test(event.position)
+                                        && let InputHitArea::Text { offset, .. } = hit.area
+                                    {
+                                        editor_for_mid_up.update(cx, |state, cx| {
+                                            let pos = state.text().offset_to_position(offset);
+                                            state.set_cursor_position(pos, window, cx);
+                                        });
+                                        this.emit_status_if_changed(cx);
                                         cx.emit(EditorWorkspaceEvent::GoToDefinitionRequested {
                                             anchor: Some(event.position),
                                         });
@@ -3525,6 +3588,20 @@ fn diff_toggle_button(
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .when_some(icon, |d, ic| d.child(Icon::new(ic).size_3()))
         .child(label)
+}
+
+/// 수식 키가 전혀 눌리지 않은 순수 마우스 가운데 버튼 클릭인지 판정한다.
+fn is_plain_middle_click(modifiers: &Modifiers) -> bool {
+    !modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && !modifiers.function
+}
+
+/// 마우스 누름·뗌 좌표가 단순 클릭으로 인정할 허용 거리(4px 미만) 안인지 판정한다.
+fn is_click_within_tolerance(down: Point<Pixels>, up: Point<Pixels>) -> bool {
+    (up.x - down.x).abs() < px(4.) && (up.y - down.y).abs() < px(4.)
 }
 
 /// 대상 줄(`display_row`)이 화면 위쪽 1/3 부근에 오도록 세로 스크롤 오프셋(`<= 0.0`)을 계산한다.
@@ -4402,5 +4479,31 @@ mod tests {
             compute_target_scroll_y(2, 20.0, 600.0, -500.0, false),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn validates_plain_middle_click_and_click_tolerance() {
+        use gpui_kit::{Modifiers, point, px};
+
+        use super::{is_click_within_tolerance, is_plain_middle_click};
+
+        assert!(is_plain_middle_click(&Modifiers::none()));
+        assert!(!is_plain_middle_click(&Modifiers {
+            control: true,
+            ..Modifiers::none()
+        }));
+        assert!(!is_plain_middle_click(&Modifiers {
+            alt: true,
+            ..Modifiers::none()
+        }));
+        assert!(!is_plain_middle_click(&Modifiers {
+            platform: true,
+            ..Modifiers::none()
+        }));
+
+        let p0 = point(px(100.), px(200.));
+        assert!(is_click_within_tolerance(p0, point(px(103.), px(197.))));
+        assert!(!is_click_within_tolerance(p0, point(px(105.), px(200.))));
+        assert!(!is_click_within_tolerance(p0, point(px(100.), px(204.))));
     }
 }
