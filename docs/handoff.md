@@ -4,6 +4,18 @@
 
 ---
 
+## 2026-12-02 · Claude · 4단계 실제 창 확인, main에 합침
+
+- 첫 검토(`docs/review-stage4-ui-claude.md`): 6장 완료 기준을 샘플 복사본 실제 창에서 한글 입력 상태로 확인. 한글 입력 상태에서 편집기의 ⌥ 단축키가 글자로 들어가는 문제(1번)를 찾음.
+- 1번은 GPUI `gpui-pre-macos`를 한 줄 고친 사본(`vendor/gpui-pre-macos`, `[patch.crates-io]`)으로 해결 (사용자 결정, `docs/decisions.md`, `vendor/README.md`).
+- 검토 반영 뒤 다시 확인 (한글 입력 상태): `⌥O` cpp↔h 왕복, `⌥\`, `⇧⌥F`, `⌥3` 정상이고 글자 안 들어감. 비교 탭 칩 → 함수 → `⌘-`로 비교 탭 복귀, `⇧⌘-`로 다시 함수. 이동한 줄이 화면 위쪽 1/3에 옴. 심볼로 이동 목록에서 ↓를 눌러도 선택이 보이게 따라 스크롤. 모두 정상.
+- 검사: macOS·Windows(winbox) 둘 다 fmt·clippy·전체 테스트 통과 (ide-app 58, ide-core 66/65 + 1 ignored).
+- 사용자 결정으로 `main`에 합침. 작업 브랜치와 `.worktrees/engine`은 지움.
+- 남은 확인: Windows 실제 창 전부(한글 입력 상태의 Alt 단축키 포함), 마우스 4·5번 버튼 뒤로/앞으로, 늦은 결과 버리기(3번)·찾기 창 로딩(4번)은 테스트와 코드로만 확인.
+- 미뤄 둔 것: 1단계 단축키 중 Rider와 다른 것(파일로 이동, 프로젝트 창 등) 맞추기 ("나중에 따로").
+
+---
+
 ## 2026-12-01 · Antigravity · 4단계 화면 검토 반영(2~9번) (`stage4-ui` 브랜치)
 
 ### 한 일 (`docs/review-stage4-ui-claude.md` 2~9번 수정, 1번·`Cargo.toml`·`Cargo.lock`·`ide-core` 미수정)
