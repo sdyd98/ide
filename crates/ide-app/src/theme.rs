@@ -1,6 +1,9 @@
 //! Rider New UI(다크)와 비슷한 느낌의 색.
 //! JetBrains 테마 파일을 가져온 것이 아니라, 같은 계열로 맞춘 자체 값이다.
 
+use std::sync::Arc;
+
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, px, rgb};
 
@@ -62,5 +65,75 @@ pub fn apply(cx: &mut App) {
         c.secondary_hover = hsla(HOVER_BG);
         c.secondary_active = hsla(SELECTED_BG);
         c.primary = hsla(ACCENT);
+        theme.highlight_theme = Arc::new(visual_assist_dark());
     });
+}
+
+/// 코드 색: Visual Assist(Visual Studio 다크) 느낌 (사용자 결정).
+///
+/// Visual Assist 자체 기본값은 공식 문서에 숫자로 나와 있지 않아서, Visual Assist를 본뜬 공개 테마
+/// (github.com/artem-ogre/visual-assist-theme-qtcreator, `visual-assist-enhanced-syntax.xml`)의 값을 쓰고,
+/// 바탕·일반 글자·줄 번호는 Visual Studio 다크 값을 쓴다.
+///
+/// | 대상 | 색 |
+/// | :-- | :-- |
+/// | 클래스·구조체·타입·네임스페이스 | 금색 `#FFD700` |
+/// | 함수·메서드 | 주황 `#FF8000` |
+/// | 변수·멤버 변수 | 카키 `#BDB76B` |
+/// | 매크로·대문자 상수 | 보라 `#BD63C5` |
+/// | 키워드 | 파랑 `#569CD6` |
+/// | 전처리 지시어 | 회색 `#9B9B9B` |
+/// | 문자열 / 숫자 / 주석 | `#D69D85` / `#B5CEA8` / `#57A64A` |
+///
+/// 한계: tree-sitter는 의미 분석을 하지 않아서 매개변수와 지역 변수, 멤버 변수를 Visual Assist만큼
+/// 나눠 칠하지 못한다. 더 정확한 색은 clangd 의미 토큰(6단계)으로 보강할 수 있다.
+pub fn visual_assist_dark() -> HighlightTheme {
+    let theme = serde_json::json!({
+        "name": "Visual Assist Dark",
+        "appearance": "dark",
+        "style": {
+            "editor.background": "#1E1E1E",
+            "editor.foreground": "#DCDCDC",
+            "editor.active_line.background": "#FFFFFF0A",
+            "editor.line_number": "#2B91AF",
+            "editor.active_line_number": "#DCDCDC",
+            "editor.invisible": "#3B3B3B",
+            "syntax": {
+                "type": { "color": "#FFD700" },
+                "constructor": { "color": "#FFD700" },
+                "enum": { "color": "#FFD700" },
+                "function": { "color": "#FF8000" },
+                "variable": { "color": "#BDB76B" },
+                "property": { "color": "#BDB76B" },
+                "variable.special": { "color": "#569CD6" },
+                "constant": { "color": "#BD63C5" },
+                "variant": { "color": "#BD63C5" },
+                "keyword": { "color": "#569CD6" },
+                "boolean": { "color": "#569CD6" },
+                "preproc": { "color": "#9B9B9B" },
+                "string": { "color": "#D69D85" },
+                "string.escape": { "color": "#FFD68F" },
+                "number": { "color": "#B5CEA8" },
+                "comment": { "color": "#57A64A" },
+                "comment.doc": { "color": "#608B4E" },
+                "operator": { "color": "#B4B4B4" },
+                "punctuation": { "color": "#B4B4B4" },
+                "punctuation.bracket": { "color": "#B4B4B4" },
+                "punctuation.delimiter": { "color": "#B4B4B4" },
+                "label": { "color": "#C8C8C8" },
+                "attribute": { "color": "#9B9B9B" }
+            }
+        }
+    });
+    serde_json::from_value(theme).expect("Visual Assist 색 설정이 잘못됨")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn visual_assist_theme_parses() {
+        let theme = super::visual_assist_dark();
+        assert!(theme.style.syntax.function.is_some());
+        assert!(theme.style.syntax.type_.is_some());
+    }
 }

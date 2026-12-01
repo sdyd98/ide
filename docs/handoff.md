@@ -4,6 +4,21 @@
 
 ---
 
+## 2026-12-01 · Claude · 0.5단계 스파이크 (macOS) + Visual Assist 코드 색
+
+### 한 일
+- `samples/game-server`: 사용자 요청("직접 간단하게 만들어")으로 만든 샘플 게임 서버. Windows `.sln`/`.vcxproj`와 Linux `CMakeLists.txt`가 따로 있고, CP949·BOM·CRLF 파일, 매크로, 대소문자 틀린 include, 한쪽 빌드 파일에만 있는 파일 같은 시험 거리를 일부러 넣음 (`samples/game-server/README.md`).
+- 스파이크 프로그램 2개(`crates/ide-app/examples/spike_editor.rs`, `spike_diff.rs`). 결과와 결정은 `docs/spike-0.5.md`.
+- `crates/ide-app/src/syntax.rs`: C++ 강조 규칙 보강(라이브러리 기본 규칙의 빠진 C 규칙 + Visual Assist처럼 보이는 규칙) + 규칙이 C++ 문법에서 읽히는지 테스트.
+- `crates/ide-app/src/theme.rs`: 코드 색을 Visual Assist 느낌으로 (사용자 결정).
+
+### 다음 할 일
+- Antigravity: 스파이크 결과(`docs/spike-0.5.md`)와 결정 검토.
+- 사용자: 직접 한글 입력해 보기(조합 중 표시), Windows 확인.
+- 1단계 시작 전: 도구 창 크기 조절 방식, `AgentsPanel` 분리, `keymap.rs`, macOS 키맵 확인, 큰 파일 첫 화면 691ms 원인 분리.
+
+---
+
 ## 2026-12-01 · Claude · 화면 검토 반영 (`docs/review-ui-antigravity.md`)
 
 | # | 지적 | 처리 |

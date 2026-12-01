@@ -1,2 +1,4 @@
 /target
 .DS_Store
+# 샘플의 큰 파일은 스크립트로 만든다 (samples/game-server/make_large_file.py)
+samples/game-server/src/generated/

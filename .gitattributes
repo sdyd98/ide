@@ -3,3 +3,5 @@
 # 테스트 샘플은 바이트 그대로 둔다 (CRLF, CP949, BOM 샘플이 들어갈 예정).
 fixtures/** -text
 *.png binary
+# 샘플 프로젝트도 바이트 그대로 둔다 (CP949, BOM, CRLF 파일이 들어 있음).
+samples/** -text

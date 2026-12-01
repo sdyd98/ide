@@ -97,7 +97,7 @@
 | 오른쪽 막대: AI Assistant 등 | 에이전트(herdr, 0단계부터), 지시 기록(3단계) |
 | 가운데 에디터 탭, 빈 화면의 단축키 안내 | 같음 |
 | 상태바: 경로, 줄:열, 줄바꿈, 인코딩 | 같음. 인코딩(CP949 등)과 줄바꿈(CRLF/LF)을 3-7과 연결해 보여 준다. herdr 연결 상태도 표시 |
-| 색: New UI Dark | 같은 계열의 자체 색 토큰(`ide-app/src/theme.rs`). `gpui-component` 테마 색도 맞춘다 |
+| 색: New UI Dark | 화면 틀은 같은 계열의 자체 색 토큰(`ide-app/src/theme.rs`). **코드 색은 Visual Assist(Visual Studio 다크) 느낌** (사용자 결정, `docs/spike-0.5.md`) |
 | 아이콘 | Lucide(공개 라이선스, `gpui-kit-assets`). JetBrains 아이콘·로고는 쓰지 않는다 |
 | 단축키: Rider 키맵 | 아래 표. 기능이 생기는 단계에서 함께 붙인다 |
 | 검색·이동: Search Everywhere, Recent Files, File Structure | 같음. 파일은 1단계, 심볼은 4단계 |
@@ -145,6 +145,7 @@ macOS 값과 빠진 항목은 1단계 시작 전에 사용자의 Rider(설정 > 
 
 **진행 상황** (자세한 내용은 `docs/handoff.md`)
 - 0단계: macOS 완료(2026-12-01). Windows 실제 확인 남음.
+- 0.5단계: macOS 완료(2026-12-01), 결과는 `docs/spike-0.5.md`. Windows 확인 남음.
 
 | 단계 | 내용 | 완료 기준 |
 | :-- | :-- | :-- |

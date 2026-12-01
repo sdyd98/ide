@@ -8,6 +8,7 @@
 //! 나머지 도구 창은 어느 단계에서 채워지는지 안내만 한다.
 
 mod agents;
+mod syntax;
 mod theme;
 
 use std::time::Instant;
@@ -526,6 +527,7 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             theme::apply(cx);
+            syntax::register_cpp();
 
             // macOS에서 GPUI는 마지막 창을 닫아도 계속 실행된다. 이 IDE는 창이 하나라서 그때 종료한다.
             cx.on_window_closed(|cx, _| {
