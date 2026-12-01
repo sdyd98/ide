@@ -50,6 +50,15 @@ const SELF_SAVE_GRACE: Duration = Duration::from_secs(1);
 /// 최근 파일 목록 최대 보관 수.
 const MAX_RECENT_FILES: usize = 50;
 
+/// 활성 편집 탭의 가벼운 경로·커서 메타 정보 (본문 텍스트 복사 없음, 구조 창 커서 추적·가드용).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveFileMeta {
+    pub abs_path: PathBuf,
+    pub file_name: String,
+    /// 1-based 줄 번호.
+    pub line: u32,
+}
+
 /// 활성 편집 탭의 커서·버퍼 스냅샷 (4단계 심볼 탐색 입력용).
 #[derive(Debug, Clone)]
 pub struct ActiveFileContext {
@@ -386,7 +395,23 @@ impl EditorWorkspace {
         }
     }
 
-    /// 현재 활성 편집 탭의 커서 위치(`NavLocation`)를 돌려준다 (뒤로/앞으로 기록용).
+    /// 현재 활성 탭(편집 탭 또는 비교 탭)의 탐색 위치(`NavLocation`)를 돌려준다 (뒤로/앞으로 기록용).
+    pub fn active_nav_location(&self, cx: &App) -> Option<NavLocation> {
+        match self.active.and_then(|ix| self.tabs.get(ix))? {
+            WorkspaceTab::File(tab) => {
+                let state = tab.editor.read(cx);
+                let pt = state.text().offset_to_point(state.cursor());
+                Some(NavLocation::file(
+                    tab.path.clone(),
+                    (pt.row as u32).saturating_add(1),
+                    pt.column as u32,
+                ))
+            }
+            WorkspaceTab::Diff(tab) => Some(NavLocation::diff(tab.relative_path.clone())),
+        }
+    }
+
+    /// 현재 활성 편집 탭의 커서 위치만 돌려준다 (비교 탭이면 `None`).
     pub fn active_cursor_location(&self, cx: &App) -> Option<NavLocation> {
         let tab = self
             .active
@@ -394,11 +419,57 @@ impl EditorWorkspace {
             .and_then(WorkspaceTab::as_file)?;
         let state = tab.editor.read(cx);
         let pt = state.text().offset_to_point(state.cursor());
-        Some(NavLocation::new(
+        Some(NavLocation::file(
             tab.path.clone(),
             (pt.row as u32).saturating_add(1),
             pt.column as u32,
         ))
+    }
+
+    /// 현재 활성 편집 탭의 경로·파일명·커서 줄만 본문 복사 없이 읽는다.
+    pub fn active_file_meta(&self, cx: &App) -> Option<ActiveFileMeta> {
+        let tab = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)?;
+        let state = tab.editor.read(cx);
+        let pt = state.text().offset_to_point(state.cursor());
+        Some(ActiveFileMeta {
+            abs_path: tab.path.clone(),
+            file_name: tab.name.clone(),
+            line: (pt.row as u32).saturating_add(1),
+        })
+    }
+
+    /// 현재 활성 편집 탭의 커서 화면 좌표만 본문 복사 없이 돌려준다.
+    pub fn active_caret_anchor(&self, cx: &App) -> Option<Point<Pixels>> {
+        let tab = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)?;
+        tab.editor
+            .read(cx)
+            .prepaint_caret_geometry()
+            .map(|g| g.cursor_bounds().origin)
+    }
+
+    /// 이미 열려 있는 비교 탭을 찾아 활성화한다. 열려 있지 않으면 `false`.
+    pub fn activate_diff_tab(
+        &mut self,
+        relative_path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = normalize_rel_path(relative_path);
+        let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| t.as_diff().is_some_and(|d| d.display_path == key))
+        else {
+            return false;
+        };
+        self.activate_tab(ix, window, cx);
+        true
     }
 
     /// 현재 활성 편집 탭의 커서·텍스트·화면 좌표 스냅샷을 돌려준다 (4단계 탐색용).
@@ -647,7 +718,7 @@ impl EditorWorkspace {
                 && let Some(tab) = self.tabs[ix].as_file()
             {
                 let editor = tab.editor.clone();
-                jump_to_location(&editor, target_line, target_col, window, cx);
+                jump_to_location(&editor, target_line, target_col, false, window, cx);
                 self.emit_status_if_changed(cx);
             }
             return;
@@ -970,7 +1041,7 @@ impl EditorWorkspace {
                 && let Some(tab) = self.tabs[ix].as_file()
             {
                 let editor = tab.editor.clone();
-                jump_to_location(&editor, line, col, window, cx);
+                jump_to_location(&editor, line, col, false, window, cx);
             }
             return;
         }
@@ -1042,7 +1113,7 @@ impl EditorWorkspace {
         self.record_recent(path);
         self.activate_tab(ix, window, cx);
         if let Some((line, col)) = target_loc {
-            jump_to_location(&editor, line, col, window, cx);
+            jump_to_location(&editor, line, col, true, window, cx);
             self.emit_status_if_changed(cx);
         }
     }
@@ -2556,7 +2627,7 @@ impl EditorWorkspace {
                                     }
                                     let handle = ed_for_jump.focus_handle(cx);
                                     window.focus(&handle, cx);
-                                    jump_to_location(&ed_for_jump, line, 0, window, cx);
+                                    jump_to_location(&ed_for_jump, line, 0, false, window, cx);
                                 }))
                                 .child(div().size(px(5.)).rounded_full().bg(rgb(color)))
                                 .child(label)
@@ -3456,12 +3527,68 @@ fn diff_toggle_button(
         .child(label)
 }
 
+/// 대상 줄(`display_row`)이 화면 위쪽 1/3 부근에 오도록 세로 스크롤 오프셋(`<= 0.0`)을 계산한다.
+///
+/// 이미 현재 화면의 편안한 영역(위 15% ~ 아래 75%) 안에 들어 있고 강제 재정렬(`force_recenter`)이
+/// 아니면 불필요한 스크롤 점프를 피하기 위해 `None`을 돌려준다.
+pub fn compute_target_scroll_y(
+    display_row: usize,
+    line_height: f64,
+    viewport_height: f64,
+    current_scroll_y: f64,
+    force_recenter: bool,
+) -> Option<f64> {
+    if line_height <= 0.0 || viewport_height <= line_height {
+        return None;
+    }
+    let row_y = (display_row as f64) * line_height;
+    let visible_top = (-current_scroll_y).max(0.0);
+    let comfort_top = visible_top + viewport_height * 0.15;
+    let comfort_bottom = visible_top + viewport_height * 0.75 - line_height;
+
+    if !force_recenter && row_y >= comfort_top && row_y <= comfort_bottom {
+        return None;
+    }
+    let desired_top = (row_y - viewport_height / 3.0).max(0.0);
+    Some(-desired_top)
+}
+
+/// 에디터의 세로 스크롤을 대상 0-based 버퍼 줄(`row`) 기준 화면 위쪽 1/3에 맞춘다.
+/// 레이아웃 정보가 아직 준비되지 않았으면 `false`를 돌려준다.
+fn recenter_editor_row(
+    state: &mut EditorState,
+    row: usize,
+    force_recenter: bool,
+    cx: &mut Context<EditorState>,
+) -> bool {
+    let Some(line_height) = state.line_height() else {
+        return false;
+    };
+    let bounds = state.text_bounds().unwrap_or_else(|| state.input_bounds());
+    let viewport_h = f64::from(f32::from(bounds.size.height));
+    let line_h = f64::from(f32::from(line_height));
+    if viewport_h <= line_h || line_h <= 0.0 {
+        return false;
+    }
+    let display_row = state.display_map().buffer_line_to_display_row(row);
+    let current_y = state.scroll_y_f64();
+    if let Some(target_y) =
+        compute_target_scroll_y(display_row, line_h, viewport_h, current_y, force_recenter)
+    {
+        state.set_scroll_y_f64(target_y, cx);
+    }
+    true
+}
+
 /// 에디터 커서와 스크롤을 1-based `line`, 0-based UTF-8 바이트 `col_bytes`로 옮긴다.
-/// 새로 연 탭은 첫 프레임 전까지 레이아웃이 없어 스크롤이 생략되므로, 다음 프레임에도 한 번 더 맞춰 준다.
+///
+/// 이동한 줄이 화면 맨 아래에 걸리지 않고 위쪽 1/3 부근에 오도록 스크롤을 맞춘다
+/// (새로 연 탭은 첫 레이아웃이 끝난 다음 프레임에 한 번 더 맞춘다).
 fn jump_to_location(
     editor: &Entity<EditorState>,
     line: usize,
     col_bytes: u32,
+    newly_opened: bool,
     window: &mut Window,
     cx: &mut Context<EditorWorkspace>,
 ) {
@@ -3474,15 +3601,33 @@ fn jump_to_location(
         byte_col_to_char_col(&line_str, col_bytes)
     };
     let pos = Position::new(row as u32, char_col);
-    editor.update(cx, |state, cx| {
+    let centered_now = editor.update(cx, |state, cx| {
         state.set_cursor_position(pos, window, cx);
+        recenter_editor_row(state, row, newly_opened, cx)
     });
-    let weak_editor = editor.downgrade();
-    window.on_next_frame(move |window, cx| {
-        let _ = weak_editor.update(cx, |state, cx| {
-            state.set_cursor_position(pos, window, cx);
+    if !centered_now {
+        let weak_editor = editor.downgrade();
+        window.on_next_frame(move |window, cx| {
+            let centered = weak_editor
+                .update(cx, |state, cx| {
+                    if state.cursor_position().line != pos.line {
+                        return true;
+                    }
+                    recenter_editor_row(state, row, true, cx)
+                })
+                .unwrap_or(true);
+            if !centered {
+                let weak_again = weak_editor.clone();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak_again.update(cx, |state, cx| {
+                        if state.cursor_position().line == pos.line {
+                            recenter_editor_row(state, row, true, cx);
+                        }
+                    });
+                });
+            }
         });
-    });
+    }
 }
 
 /// unified diff 패치에 실제 변경 덩어리(`@@ ... @@`)가 있는지 확인한다.
@@ -4222,6 +4367,40 @@ mod tests {
                 .iter()
                 .any(|s| s.qualified_name() == "PacketHandler::OnLogin"),
             "바뀐 함수에 PacketHandler::OnLogin이 잡혀야 함: {changed_syms:?}"
+        );
+    }
+
+    #[test]
+    fn computes_top_third_scroll_y_for_jumped_lines() {
+        use super::compute_target_scroll_y;
+
+        // 줄 높이 20px, 화면 높이 600px (30줄), 현재 맨 위(scroll_y = 0)
+        // 이미 안전 구간(상단 15%~85%, 즉 90px~510px) 안인 10번 행(200px)이면 이동 안 함
+        assert_eq!(compute_target_scroll_y(10, 20.0, 600.0, 0.0, false), None);
+
+        // force_recenter=true(새 파일 열기 직후)이면 안전 구간 안이어도 상단 1/3(200px)에 맞춤
+        // 10번 행(200px) → desired_top = 0 → scroll_y = 0.0
+        assert_eq!(
+            compute_target_scroll_y(10, 20.0, 600.0, 0.0, true),
+            Some(0.0)
+        );
+
+        // 화면 밖 50번 행(1000px)으로 점프 → desired_top = 1000 - 200 = 800 → scroll_y = -800.0
+        assert_eq!(
+            compute_target_scroll_y(50, 20.0, 600.0, 0.0, false),
+            Some(-800.0)
+        );
+
+        // 맨 아래 가장자리 근처(28번 행 = 560px > 510px)여도 상단 1/3으로 재배치
+        assert_eq!(
+            compute_target_scroll_y(28, 20.0, 600.0, 0.0, false),
+            Some(-360.0)
+        );
+
+        // 파일 맨 위쪽(2번 행 = 40px)으로 점프하면 음수가 되지 않고 0.0으로 클램프
+        assert_eq!(
+            compute_target_scroll_y(2, 20.0, 600.0, -500.0, false),
+            Some(0.0)
         );
     }
 }

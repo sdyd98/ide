@@ -189,6 +189,7 @@ pub struct QuickOpenModal {
     /// `SearchEverywhere`에서 파일·심볼·명령 섹션 헤더를 끼운 표시 행.
     display_rows: Vec<DisplayRow>,
     selected: usize,
+    scroll_handle: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -234,6 +235,7 @@ impl QuickOpenModal {
             entries: Vec::new(),
             display_rows: Vec::new(),
             selected: 0,
+            scroll_handle: ScrollHandle::new(),
             _subscriptions: vec![sub],
         };
         modal.refresh_results(false, cx);
@@ -470,6 +472,13 @@ impl QuickOpenModal {
 
         if !self.entries.is_empty() {
             self.selected = self.selected.min(self.entries.len() - 1);
+            self.scroll_selected_into_view();
+        }
+    }
+
+    fn scroll_selected_into_view(&self) {
+        if let Some(child_ix) = selected_scroll_child_index(&self.display_rows, self.selected) {
+            self.scroll_handle.scroll_to_item(child_ix);
         }
     }
 
@@ -508,6 +517,7 @@ impl QuickOpenModal {
         }
         let next = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
         self.selected = next;
+        self.scroll_selected_into_view();
         cx.notify();
     }
 
@@ -612,6 +622,7 @@ impl QuickOpenModal {
                 let spans = split_highlighted_spans(display_path, indices);
                 div()
                     .id(("quick-open-row", ix))
+                    .flex_shrink_0()
                     .h(px(28.))
                     .mx_1()
                     .px_2p5()
@@ -651,6 +662,7 @@ impl QuickOpenModal {
 
                 div()
                     .id(("quick-open-row", ix))
+                    .flex_shrink_0()
                     .h(px(28.))
                     .mx_1()
                     .pl(left_pad)
@@ -700,6 +712,7 @@ impl QuickOpenModal {
                 let spans = split_highlighted_spans(label, indices);
                 div()
                     .id(("quick-open-row", ix))
+                    .flex_shrink_0()
                     .h(px(28.))
                     .mx_1()
                     .px_2p5()
@@ -840,36 +853,41 @@ impl Render for QuickOpenModal {
                             .id("quick-open-list")
                             .flex_1()
                             .min_h_0()
+                            .flex()
+                            .flex_col()
                             .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
                             .py_1()
-                            .child(if self.entries.is_empty() {
-                                div()
-                                    .px_4()
-                                    .py_6()
-                                    .flex()
-                                    .justify_center()
-                                    .text_color(rgb(MUTED))
-                                    .child(self.empty_hint())
-                            } else {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .children(self.display_rows.iter().map(|row| {
-                                        match row {
-                                            DisplayRow::SectionHeader(title) => div()
-                                                .px_3()
-                                                .pt_1p5()
-                                                .pb_0p5()
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(SUBTLE))
-                                                .child(*title)
-                                                .into_any_element(),
-                                            DisplayRow::Entry(ix) => self
-                                                .render_entry(*ix, &self.entries[*ix], cx)
-                                                .into_any_element(),
-                                        }
-                                    }))
+                            .when(self.entries.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_4()
+                                        .py_6()
+                                        .flex()
+                                        .justify_center()
+                                        .text_color(rgb(MUTED))
+                                        .child(self.empty_hint()),
+                                )
+                            })
+                            .when(!self.entries.is_empty(), |d| {
+                                d.children(self.display_rows.iter().map(|row| {
+                                    match row {
+                                        DisplayRow::SectionHeader(title) => div()
+                                            .flex_shrink_0()
+                                            .px_3()
+                                            .pt_1p5()
+                                            .pb_0p5()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(SUBTLE))
+                                            .child(*title)
+                                            .into_any_element(),
+                                        DisplayRow::Entry(ix) => self
+                                            .render_entry(*ix, &self.entries[*ix], cx)
+                                            .into_any_element(),
+                                    }
+                                }))
                             }),
                     )
                     .child(
@@ -890,6 +908,13 @@ impl Render for QuickOpenModal {
                     ),
             )
     }
+}
+
+/// `ScrollHandle::scroll_to_item`에 넘길 직계 자식 인덱스를 계산한다 (`SectionHeader` 건너뜀).
+fn selected_scroll_child_index(display_rows: &[DisplayRow], selected: usize) -> Option<usize> {
+    display_rows
+        .iter()
+        .position(|row| matches!(row, DisplayRow::Entry(ix) if *ix == selected))
 }
 
 fn render_highlighted_spans(spans: Vec<(String, bool)>) -> Div {
@@ -1025,8 +1050,8 @@ mod tests {
     use ide_core::symbols::{OutlineItem, Symbol, SymbolKind};
 
     use super::{
-        QuickCommand, filter_commands, filter_outline_items, filter_recent_files,
-        split_highlighted_spans,
+        DisplayRow, QuickCommand, filter_commands, filter_outline_items, filter_recent_files,
+        selected_scroll_child_index, split_highlighted_spans,
     };
 
     #[test]
@@ -1110,5 +1135,23 @@ mod tests {
         let filtered = filter_outline_items(&items, "onl");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].0.symbol.name, "OnLogin");
+    }
+
+    #[test]
+    fn maps_selected_entry_to_scroll_child_index_skipping_section_headers() {
+        let rows = vec![
+            DisplayRow::SectionHeader("파일"),
+            DisplayRow::Entry(0),
+            DisplayRow::Entry(1),
+            DisplayRow::SectionHeader("심볼"),
+            DisplayRow::Entry(2),
+            DisplayRow::SectionHeader("명령"),
+            DisplayRow::Entry(3),
+        ];
+        assert_eq!(selected_scroll_child_index(&rows, 0), Some(1));
+        assert_eq!(selected_scroll_child_index(&rows, 1), Some(2));
+        assert_eq!(selected_scroll_child_index(&rows, 2), Some(4));
+        assert_eq!(selected_scroll_child_index(&rows, 3), Some(6));
+        assert_eq!(selected_scroll_child_index(&rows, 4), None);
     }
 }

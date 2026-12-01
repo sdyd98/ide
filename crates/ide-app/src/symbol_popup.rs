@@ -80,6 +80,7 @@ pub struct SymbolPopup {
     kind: SymbolPopupKind,
     anchor: Option<Point<Pixels>>,
     selected: usize,
+    scroll_handle: ScrollHandle,
 }
 
 impl EventEmitter<SymbolPopupEvent> for SymbolPopup {}
@@ -98,6 +99,7 @@ impl SymbolPopup {
             kind,
             anchor,
             selected: 0,
+            scroll_handle: ScrollHandle::new(),
         }
     }
 
@@ -128,7 +130,14 @@ impl SymbolPopup {
             return;
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.scroll_selected_into_view();
         cx.notify();
+    }
+
+    fn scroll_selected_into_view(&self) {
+        if let Some(child_ix) = selected_scroll_child_index(&self.kind, self.selected) {
+            self.scroll_handle.scroll_to_item(child_ix);
+        }
     }
 
     fn confirm_selected(&mut self, cx: &mut Context<Self>) {
@@ -374,7 +383,7 @@ impl SymbolPopup {
         }
     }
 
-    fn body(&self, cx: &mut Context<Self>) -> Div {
+    fn body_children(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match &self.kind {
             SymbolPopupKind::DefinitionCandidates { symbols, .. } => {
                 self.render_symbol_rows(symbols, None, cx)
@@ -391,11 +400,12 @@ impl SymbolPopup {
                 let uncertain_count = usages.items.len().saturating_sub(sure_count);
                 let can_toggle_uncertain = sure_count > 0 && uncertain_count > 0;
 
-                let mut box_div = div().py_1().flex().flex_col();
+                let mut children: Vec<AnyElement> = Vec::new();
 
                 if usages.hidden_other_class > 0 {
-                    box_div = box_div.child(
+                    children.push(
                         div()
+                            .flex_shrink_0()
                             .mx_2()
                             .mb_1()
                             .px_2()
@@ -407,23 +417,27 @@ impl SymbolPopup {
                             .child(format!(
                                 "다른 클래스의 같은 이름 {}건은 뺐어요",
                                 usages.hidden_other_class
-                            )),
+                            ))
+                            .into_any_element(),
                     );
                 }
 
                 if visible.is_empty() {
-                    return box_div.child(
+                    children.push(
                         div()
+                            .flex_shrink_0()
                             .px_4()
                             .py_5()
                             .flex()
                             .justify_center()
                             .text_color(rgb(MUTED))
-                            .child("사용처를 찾지 못했어요"),
+                            .child("사용처를 찾지 못했어요")
+                            .into_any_element(),
                     );
+                    return children;
                 }
 
-                box_div = box_div.children(visible.into_iter().enumerate().map(|(ix, usage)| {
+                children.extend(visible.into_iter().enumerate().map(|(ix, usage)| {
                     let is_selected = ix == self.selected;
                     let path = usage.path.clone();
                     let line = usage.line;
@@ -434,6 +448,7 @@ impl SymbolPopup {
 
                     div()
                         .id(("usage-popup-row", ix))
+                        .flex_shrink_0()
                         .h(px(28.))
                         .mx_1()
                         .px_2()
@@ -477,12 +492,14 @@ impl SymbolPopup {
                                 .text_color(rgb(if usage.sure { TEXT } else { MUTED }))
                                 .child(usage.line_text.clone()),
                         )
+                        .into_any_element()
                 }));
 
                 if can_toggle_uncertain {
-                    box_div = box_div.child(
+                    children.push(
                         div()
                             .id("usage-popup-toggle-uncertain")
+                            .flex_shrink_0()
                             .mx_2()
                             .mt_1()
                             .px_2()
@@ -499,6 +516,7 @@ impl SymbolPopup {
                                     *show_uncertain = !*show_uncertain;
                                     let max_ix = this.item_count().saturating_sub(1);
                                     this.selected = this.selected.min(max_ix);
+                                    this.scroll_selected_into_view();
                                     cx.notify();
                                 }
                             }))
@@ -506,52 +524,53 @@ impl SymbolPopup {
                                 format!("확실하지 않은 항목 {uncertain_count}건 접기")
                             } else {
                                 format!("확실하지 않은 항목 {uncertain_count}건 함께 보기")
-                            }),
+                            })
+                            .into_any_element(),
                     );
                 }
 
-                box_div
+                children
             }
-            SymbolPopupKind::Counterparts { files, .. } => {
-                div()
-                    .py_1()
-                    .flex()
-                    .flex_col()
-                    .children(files.iter().enumerate().map(|(ix, path)| {
-                        let is_selected = ix == self.selected;
-                        let display = normalize_rel_path(path);
-                        let p = path.clone();
-                        div()
-                            .id(("counterpart-row", ix))
-                            .h(px(28.))
-                            .mx_1()
-                            .px_2p5()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(is_selected, |d| d.bg(rgb(SELECTED_BG)))
-                            .when(!is_selected, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(SymbolPopupEvent::SelectFile(p.clone()));
-                            }))
-                            .child(
-                                Icon::new(IconName::FileCode)
-                                    .size_3p5()
-                                    .text_color(rgb(MUTED)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(FONT_SMALL))
-                                    .text_color(rgb(TEXT))
-                                    .child(display),
-                            )
-                    }))
-            }
+            SymbolPopupKind::Counterparts { files, .. } => files
+                .iter()
+                .enumerate()
+                .map(|(ix, path)| {
+                    let is_selected = ix == self.selected;
+                    let display = normalize_rel_path(path);
+                    let p = path.clone();
+                    div()
+                        .id(("counterpart-row", ix))
+                        .flex_shrink_0()
+                        .h(px(28.))
+                        .mx_1()
+                        .px_2p5()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(is_selected, |d| d.bg(rgb(SELECTED_BG)))
+                        .when(!is_selected, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SymbolPopupEvent::SelectFile(p.clone()));
+                        }))
+                        .child(
+                            Icon::new(IconName::FileCode)
+                                .size_3p5()
+                                .text_color(rgb(MUTED)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(FONT_SMALL))
+                                .text_color(rgb(TEXT))
+                                .child(display),
+                        )
+                        .into_any_element()
+                })
+                .collect(),
         }
     }
 
@@ -560,13 +579,12 @@ impl SymbolPopup {
         symbols: &[Symbol],
         follow_up: Option<UsageFollowUp>,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Vec<AnyElement> {
         let anchor = self.anchor;
-        div()
-            .py_1()
-            .flex()
-            .flex_col()
-            .children(symbols.iter().enumerate().map(|(ix, sym)| {
+        symbols
+            .iter()
+            .enumerate()
+            .map(|(ix, sym)| {
                 let is_selected = ix == self.selected;
                 let (icon, color) = symbol_kind_visual(sym.kind);
                 let loc = format_symbol_location(&sym.path, sym.line);
@@ -574,6 +592,7 @@ impl SymbolPopup {
 
                 div()
                     .id(("symbol-picker-row", ix))
+                    .flex_shrink_0()
                     .h(px(30.))
                     .mx_1()
                     .px_2p5()
@@ -635,7 +654,9 @@ impl SymbolPopup {
                             .text_color(rgb(SUBTLE))
                             .child(loc),
                     )
-            }))
+                    .into_any_element()
+            })
+            .collect()
     }
 }
 
@@ -683,8 +704,12 @@ impl Render for SymbolPopup {
                             .id("symbol-popup-list")
                             .flex_1()
                             .min_h_0()
+                            .py_1()
+                            .flex()
+                            .flex_col()
                             .overflow_y_scroll()
-                            .child(self.body(cx)),
+                            .track_scroll(&self.scroll_handle)
+                            .children(self.body_children(cx)),
                     )
                     .child(
                         div()
@@ -703,6 +728,28 @@ impl Render for SymbolPopup {
                             .child("Esc 닫기"),
                     ),
             )
+    }
+}
+
+/// `ScrollHandle::scroll_to_item`에 넘길 `#symbol-popup-list`의 직계 자식 인덱스를 계산한다.
+fn selected_scroll_child_index(kind: &SymbolPopupKind, selected: usize) -> Option<usize> {
+    match kind {
+        SymbolPopupKind::DefinitionCandidates { symbols, .. }
+        | SymbolPopupKind::AmbiguousTarget { symbols, .. } => {
+            (selected < symbols.len()).then_some(selected)
+        }
+        SymbolPopupKind::UsagesList {
+            usages,
+            show_uncertain,
+        } => {
+            let len = SymbolPopup::visible_usages(usages, *show_uncertain).len();
+            if selected >= len {
+                return None;
+            }
+            let banner_offset = usize::from(usages.hidden_other_class > 0);
+            Some(banner_offset + selected)
+        }
+        SymbolPopupKind::Counterparts { files, .. } => (selected < files.len()).then_some(selected),
     }
 }
 
@@ -737,9 +784,12 @@ pub fn compute_popup_position(
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{point, px, size};
+    use std::path::PathBuf;
 
-    use super::compute_popup_position;
+    use gpui_kit::{point, px, size};
+    use ide_core::symbols::{Symbol, SymbolKind, Usage, UsageKind, Usages};
+
+    use super::{SymbolPopupKind, compute_popup_position, selected_scroll_child_index};
 
     #[test]
     fn clamps_popup_position_inside_viewport() {
@@ -765,5 +815,53 @@ mod tests {
         let p4 = compute_popup_position(None, viewport, w, h);
         assert_eq!(p4.x, px(390.));
         assert_eq!(p4.y, px(84.));
+    }
+
+    #[test]
+    fn maps_popup_selected_index_accounting_for_hidden_other_class_banner() {
+        let target = Symbol {
+            name: "Send".into(),
+            scope: Some("PacketHandler".into()),
+            kind: SymbolKind::Method,
+            path: PathBuf::from("src/net/PacketHandler.cpp"),
+            line: 10,
+            col: 0,
+            end_line: 20,
+            is_definition: true,
+            from_macro: false,
+        };
+        let make_usage = |line| Usage {
+            path: PathBuf::from("src/net/PacketHandler.cpp"),
+            line,
+            col: 4,
+            len: 4,
+            kind: UsageKind::Call,
+            line_text: "Send();".into(),
+            container: Some("PacketHandler::OnLogin".into()),
+            sure: true,
+        };
+        let usages_with_banner = Usages {
+            target: target.clone(),
+            items: vec![make_usage(30), make_usage(40)],
+            hidden_other_class: 2,
+        };
+        let kind_banner = SymbolPopupKind::UsagesList {
+            usages: usages_with_banner,
+            show_uncertain: false,
+        };
+        assert_eq!(selected_scroll_child_index(&kind_banner, 0), Some(1));
+        assert_eq!(selected_scroll_child_index(&kind_banner, 1), Some(2));
+        assert_eq!(selected_scroll_child_index(&kind_banner, 2), None);
+
+        let usages_plain = Usages {
+            target,
+            items: vec![make_usage(30)],
+            hidden_other_class: 0,
+        };
+        let kind_plain = SymbolPopupKind::UsagesList {
+            usages: usages_plain,
+            show_uncertain: false,
+        };
+        assert_eq!(selected_scroll_child_index(&kind_plain, 0), Some(0));
     }
 }

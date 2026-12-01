@@ -4,6 +4,51 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 4단계 화면 검토 반영(2~9번) (`stage4-ui` 브랜치)
+
+### 한 일 (`docs/review-stage4-ui-claude.md` 2~9번 수정, 1번·`Cargo.toml`·`Cargo.lock`·`ide-core` 미수정)
+- **2번 [중요] 비교 탭 뒤로/앞으로 기록 (`nav_history.rs`, `editor.rs`, `main.rs`)**:
+  - `NavLocation`을 `File { path, line, col }` / `Diff { relative_path }` 열거형으로 확장하고, `EditorWorkspace::active_nav_location`과 `activate_diff_tab` 추가.
+  - 비교 탭에서 `"바뀐 함수"` 칩 클릭·줄 클릭·다른 파일 열기·비교 탭 열기 시 출발 비교 탭을 `NavHistory`에 기록하고, 비교 탭에서 `⌘-`를 눌러도 앞으로 스택에 현재 비교 탭이 들어가도록 수정.
+  - 뒤로/앞으로 복귀 시 열려 있는 비교 탭을 활성화하고, 닫혔더라도 `changeset`에 남아 있으면 다시 열며, 검토 완료로 사라졌으면 원본 파일을 열도록 처리.
+- **3번 [중요] 늦게 도착한 정의/사용처 결과 방어 (`main.rs`)**:
+  - `goto_generation`과 `usages_popup_generation` 세대를 도입하고 요청 시점의 활성 파일·커서(`origin_loc`/`origin_nav`)를 저장해 `should_apply_cursor_request`로 검증.
+  - `F12`/`⌘+클릭`, `⇧F12`/`⌥⌘F`의 `lookup`, `⇧⌥F` 사용처 팝업의 `usages_of` 결과가 늦게 도착했을 때 요청 세대가 바뀌었거나(새 요청·편집·이동·팝업 열기), 빠른 열기가 떠 있거나, 활성 탭·커서가 달라졌으면 적용하지 않고 버린다(`⇧⌥F`의 자체 `"찾는 중…"` 안내도 함께 정리).
+- **4번 찾기 창 `"검색 중…"` 멈춤 방지 (`main.rs`)**:
+  - 하단 찾기 창용 `find_panel_generation`과 커서 옆 사용처 팝업용 `usages_popup_generation`을 분리해 `⇧F12` 직후 `⇧⌥F`를 눌러도 찾기 창 결과가 버려져 `loading_name`이 남지 않도록 수정(`OpenInFindPanel` 시에도 `find_panel_generation` 증가).
+- **5번 비교 탭 `"바뀐 함수"` 디스크 텍스트 통일 (`main.rs`)**:
+  - `compute_diff_changed_symbols`가 미저장 열린 버퍼 대신 패치와 같은 기준인 디스크 파일(`text::load`)을 읽어 `symbols_in_lines`에 넘기도록 수정.
+- **6번 헤더↔소스 다중 후보 커서 유지 (`main.rs`, `editor.rs`)**:
+  - `SymbolPopupEvent::SelectFile`에서 `navigate_to_location(path, 1, 0)` 대신 `open_file_in_editor`를 호출해 이미 열린 탭의 커서 위치를 유지. `on_switch_header_source`도 `active_caret_anchor`로 본문 복사 없이 팝업 위치만 읽도록 정리.
+- **7번 팝업 키보드 스크롤 추적 (`quick_open.rs`, `symbol_popup.rs`)**:
+  - `QuickOpenModal`과 `SymbolPopup`에 `ScrollHandle`을 붙이고 각 행(섹션 헤더·배너 포함)을 스크롤 컨테이너(`#quick-open-list`, `#symbol-popup-list`)의 직계 자식(`.flex_shrink_0()`)으로 평탄화.
+  - `↑↓` 이동, `⌥\` 처음 열기/비동기 `outline` 주입 시 미리 고른 현재 커서 항목, `show_uncertain` 토글 시 모두 `scroll_to_item`으로 선택 행이 목록 안에 보이도록 추적.
+- **8번 [성능] 구조 창 지연 파싱 및 커서 이동 무복사 (`editor.rs`, `main.rs`)**:
+  - 본문 텍스트를 복사하지 않는 `EditorWorkspace::active_file_meta` 추가 및 `outline_dirty`·`is_structure_visible` 도입.
+  - 구조 창(`LeftTool::Structure`)과 파일 멤버 팝업(`⌥\`)이 모두 닫혀 있으면 탭 전환·커서 이동·편집·심볼 색인 완료 시 `outline_dirty`만 표시하고 버퍼 복사·250ms `outline` 파싱을 생략, 창이나 `⌥\`를 열 때 한 번만 파싱해 캐시 공유. 구조 창이 열려 있을 때도 커서만 움직이면 `set_cursor_line`만 갱신.
+- **9번 이동한 줄 화면 위쪽 1/3 정렬 (`editor.rs`)**:
+  - `compute_target_scroll_y`·`recenter_editor_row` 추가. `jump_to_location`에서 대상 줄이 현재 화면 안전 구간(상단 15%~75%) 밖이거나 새로 연 탭이면 `display_map().buffer_line_to_display_row` + `set_scroll_y_f64`로 화면 위쪽 1/3에 맞춤(첫 레이아웃 전 새 탭은 `on_next_frame`에서 커서가 그대로일 때만 재정렬).
+- 검토 문서 `docs/review-stage4-ui-claude.md`를 수정 커밋에 함께 포함.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 58개 전체 통과 (신규 단위 테스트 5개 추가: 비교 탭 `NavHistory` 왕복, `should_apply_cursor_request` 지연 결과 거절, `QuickOpenModal` 섹션 헤더 건너뛴 스크롤 인덱스, `SymbolPopup` 다른 클래스 배너 포함 스크롤 인덱스, `compute_target_scroll_y` 위쪽 1/3 스크롤 계산)
+- `cargo test -p ide-core` 66개 전체 통과 (ignored 1개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`crates/ide-core`·`crates/herdr-client` 미수정, `samples/game-server/.ide` 미생성 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- 1번(한글 입력 상태 `⌥` 단축키)은 안내대로 손대지 않음(Claude가 `vendor/` + `Cargo.toml`로 별도 처리).
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: 1번(`vendor/gpui-pre-macos` 패치 및 `docs/decisions.md` 기록) 처리 후, 실제 창에서 이번 2~9번 수정(비교 탭 칩 → `⌘-`/`⇧⌘-` 복귀, `⌥\`/`⇧⌥F` 키보드 스크롤, `⌥⌘;` 이동 후 위쪽 1/3 정렬, `⇧F12` 직후 `⇧⌥F` 찾기 창 로딩 해제)과 Windows 실기 확인.
+
+---
+
 ## 2026-12-01 · Antigravity · 4단계 엔진 병합 및 화면 통합 (`stage4-ui` 브랜치)
 
 ### 한 일

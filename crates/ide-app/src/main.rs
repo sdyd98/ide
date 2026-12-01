@@ -198,8 +198,14 @@ struct Workbench {
     outline_generation: u64,
     outline_last_file: Option<PathBuf>,
     outline_refresh_pending: bool,
-    /// 참조 찾기·호출하는 곳 비동기 검색 세대.
-    find_generation: u64,
+    /// 구조 창이 닫혀 있는 동안 탭 전환·편집·재색인이 일어났으면 `true`로 표시해 열릴 때 다시 파싱한다.
+    outline_dirty: bool,
+    /// 커서 기반 비동기 탐색(`F12`, `⇧F12`, `⇧⌥F`, `⌥⌘F`의 `lookup`) 세대.
+    goto_generation: u64,
+    /// 하단 찾기 도구 창(`⇧F12`, `⌥⌘F`) 비동기 `usages_of` 세대.
+    find_panel_generation: u64,
+    /// 커서 옆 사용처 팝업(`⇧⌥F`) 비동기 `usages_of` 세대.
+    usages_popup_generation: u64,
     /// 뒤로/앞으로 탐색 위치 기록 (4단계 8번).
     nav_history: NavHistory,
     /// 검토 기준점 그림자 저장소 (2단계).
@@ -292,7 +298,12 @@ impl Workbench {
                     this.handle_file_saved(saved_path.clone(), cx);
                 }
                 EditorWorkspaceEvent::ActiveBufferEdited => {
-                    this.schedule_outline_refresh(cx);
+                    this.goto_generation = this.goto_generation.wrapping_add(1);
+                    this.usages_popup_generation = this.usages_popup_generation.wrapping_add(1);
+                    this.outline_dirty = true;
+                    if this.is_structure_visible(cx) {
+                        this.schedule_outline_refresh(cx);
+                    }
                 }
                 EditorWorkspaceEvent::GoToDefinitionRequested { anchor } => {
                     this.trigger_go_to_definition(*anchor, window, cx);
@@ -515,7 +526,10 @@ impl Workbench {
             outline_generation: 0,
             outline_last_file: None,
             outline_refresh_pending: false,
-            find_generation: 0,
+            outline_dirty: false,
+            goto_generation: 0,
+            find_panel_generation: 0,
+            usages_popup_generation: 0,
             nav_history: NavHistory::new(),
             review_repo: None,
             changeset: None,
@@ -599,7 +613,10 @@ impl Workbench {
         self.outline_generation = self.outline_generation.wrapping_add(1);
         self.outline_last_file = None;
         self.outline_refresh_pending = false;
-        self.find_generation = self.find_generation.wrapping_add(1);
+        self.outline_dirty = false;
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
+        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
         self.nav_history.clear();
         self.review_repo = None;
         self.changeset = None;
@@ -1352,6 +1369,22 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_diff_for_change_inner(change, true, window, cx);
+    }
+
+    fn open_diff_for_change_inner(
+        &mut self,
+        change: FileChange,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+        if record_history && let Some(from) = self.editor.read(cx).active_nav_location(cx) {
+            let to = NavLocation::diff(change.path.clone());
+            self.nav_history.record_jump(from, &to);
+        }
         let root = self.project.as_ref().map(|p| p.root().to_path_buf());
         let is_binary = change.binary;
         let rel_path = change.path.clone();
@@ -1361,6 +1394,7 @@ impl Workbench {
         if !is_binary {
             self.fetch_diff_patch(rel_path, tab_gen, cx);
         }
+        cx.notify();
     }
 
     fn reload_single_diff(&mut self, rel_path: PathBuf, cx: &mut Context<Self>) {
@@ -1610,6 +1644,13 @@ impl Workbench {
             match &event {
                 FileEvent::Changed(p) => {
                     let abs = project_tree::resolve_path(root, p);
+                    if self
+                        .outline_last_file
+                        .as_ref()
+                        .is_some_and(|last| paths_match(last, &abs))
+                    {
+                        self.outline_dirty = true;
+                    }
                     if let Ok(rel) = abs.strip_prefix(root) {
                         let rel_buf = rel.to_path_buf();
                         self.pending_relocate_paths.insert(rel_buf.clone());
@@ -1623,6 +1664,13 @@ impl Workbench {
                 }
                 FileEvent::Created(p) => {
                     let abs = project_tree::resolve_path(root, p);
+                    if self
+                        .outline_last_file
+                        .as_ref()
+                        .is_some_and(|last| paths_match(last, &abs))
+                    {
+                        self.outline_dirty = true;
+                    }
                     if let Ok(rel) = abs.strip_prefix(root) {
                         let rel_buf = rel.to_path_buf();
                         self.pending_relocate_paths.insert(rel_buf.clone());
@@ -1670,7 +1718,7 @@ impl Workbench {
         self.schedule_symbol_updates(cx);
     }
 
-    fn set_transient_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+    fn set_transient_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) -> u64 {
         self.status_notice_generation = self.status_notice_generation.wrapping_add(1);
         let notice_gen = self.status_notice_generation;
         self.status_notice = Some(msg.into());
@@ -1686,6 +1734,7 @@ impl Workbench {
             });
         })
         .detach();
+        notice_gen
     }
 
     /// 프로젝트를 열었을 때 `.ide/macros.txt`를 읽고 백그라운드에서 전체 심볼 색인을 시작한다 (4단계 1번).
@@ -1776,7 +1825,11 @@ impl Workbench {
                         m.set_symbol_indexing(wb.symbol_index.clone(), false, cx);
                     });
                 }
-                wb.refresh_structure_outline(cx);
+                wb.outline_dirty = true;
+                if wb.is_structure_visible(cx) {
+                    wb.outline_dirty = false;
+                    wb.refresh_structure_outline(cx);
+                }
                 wb.refresh_open_diff_changed_symbols(cx);
                 cx.notify();
             });
@@ -1909,45 +1962,77 @@ impl Workbench {
         self.start_symbol_index(project, project_gen, cx);
     }
 
+    /// 구조 도구 창이나 파일 멤버 팝업(`⌥\`)이 열려 있어 `outline`을 유지해야 하는지 확인한다.
+    fn is_structure_visible(&self, cx: &App) -> bool {
+        self.left == Some(LeftTool::Structure)
+            || self
+                .quick_open
+                .as_ref()
+                .is_some_and(|m| m.read(cx).mode() == QuickOpenMode::FileStructure)
+    }
+
     /// 활성 탭이나 커서가 바뀔 때 구조 도구 창을 맞춘다.
+    /// 구조 창이 닫혀 있거나 커서만 움직였을 때는 버퍼 본문을 복사하거나 파싱하지 않는다.
     fn sync_structure_for_active_tab(&mut self, cx: &mut Context<Self>) {
-        if let Some(ctx) = self.editor.read(cx).active_file_context(cx) {
-            if !symbols::is_cpp_file(&ctx.abs_path) {
-                self.outline_last_file = Some(ctx.abs_path);
-                self.structure_panel
-                    .update(cx, |p, cx| p.set_unsupported_file(ctx.file_name, cx));
+        if let Some(meta) = self.editor.read(cx).active_file_meta(cx) {
+            if !self.is_structure_visible(cx) {
+                if self.outline_last_file.as_ref() != Some(&meta.abs_path) {
+                    self.outline_dirty = true;
+                }
                 return;
             }
-            if self.outline_last_file.as_ref() == Some(&ctx.abs_path) {
+            if !symbols::is_cpp_file(&meta.abs_path) {
+                self.outline_last_file = Some(meta.abs_path);
+                self.outline_dirty = false;
                 self.structure_panel
-                    .update(cx, |p, cx| p.set_cursor_line(ctx.line, cx));
+                    .update(cx, |p, cx| p.set_unsupported_file(meta.file_name, cx));
                 return;
             }
-            self.outline_last_file = Some(ctx.abs_path);
+            if self.outline_last_file.as_ref() == Some(&meta.abs_path) && !self.outline_dirty {
+                self.structure_panel
+                    .update(cx, |p, cx| p.set_cursor_line(meta.line, cx));
+                return;
+            }
+            self.outline_last_file = Some(meta.abs_path);
+            self.outline_dirty = false;
             self.refresh_structure_outline(cx);
         } else if let Some((abs_path, _rel, file_name)) =
             self.editor.read(cx).active_diff_file_info()
         {
+            if !self.is_structure_visible(cx) {
+                if self.outline_last_file.as_ref() != Some(&abs_path) {
+                    self.outline_dirty = true;
+                }
+                return;
+            }
             if !symbols::is_cpp_file(&abs_path) {
                 self.outline_last_file = Some(abs_path);
+                self.outline_dirty = false;
                 self.structure_panel
                     .update(cx, |p, cx| p.set_unsupported_file(file_name, cx));
                 return;
             }
-            if self.outline_last_file.as_ref() == Some(&abs_path) {
+            if self.outline_last_file.as_ref() == Some(&abs_path) && !self.outline_dirty {
                 return;
             }
             self.outline_last_file = Some(abs_path);
+            self.outline_dirty = false;
             self.refresh_structure_outline(cx);
         } else {
             self.outline_last_file = None;
-            self.structure_panel.update(cx, |p, cx| p.set_no_file(cx));
+            self.outline_dirty = false;
+            if self.is_structure_visible(cx) {
+                self.structure_panel.update(cx, |p, cx| p.set_no_file(cx));
+            }
         }
     }
 
-    /// 편집 중 `outline` 호출을 250ms 디바운스한다.
+    /// 편집 중 `outline` 호출을 250ms 디바운스한다. 구조 창이 보일 때만 실행한다.
     fn schedule_outline_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.outline_refresh_pending || self.symbol_index.is_none() {
+        if self.outline_refresh_pending
+            || self.symbol_index.is_none()
+            || !self.is_structure_visible(cx)
+        {
             return;
         }
         self.outline_refresh_pending = true;
@@ -1961,7 +2046,10 @@ impl Workbench {
                     return;
                 }
                 wb.outline_refresh_pending = false;
-                wb.refresh_structure_outline(cx);
+                if wb.is_structure_visible(cx) {
+                    wb.outline_dirty = false;
+                    wb.refresh_structure_outline(cx);
+                }
             });
         })
         .detach();
@@ -2004,10 +2092,16 @@ impl Workbench {
                     let latest_line = wb
                         .editor
                         .read(cx)
-                        .active_file_context(cx)
-                        .filter(|c| c.abs_path == abs_path)
-                        .map(|c| c.line)
+                        .active_file_meta(cx)
+                        .filter(|m| m.abs_path == abs_path)
+                        .map(|m| m.line)
                         .unwrap_or(cursor_line);
+                    if let Some(modal) = &wb.quick_open
+                        && modal.read(cx).mode() == QuickOpenMode::FileStructure
+                    {
+                        let items_for_modal = items.clone();
+                        modal.update(cx, |m, cx| m.set_outline_items(items_for_modal, cx));
+                    }
                     wb.structure_panel.update(cx, |p, cx| {
                         p.set_outline(file_name, abs_path, items, latest_line, cx);
                     });
@@ -2055,6 +2149,7 @@ impl Workbench {
     }
 
     /// 비교 탭의 바뀐 줄 범위에 걸친 함수 목록(`symbols_in_lines`)을 백그라운드에서 구한다 (4단계 9번).
+    /// 패치가 디스크 파일 기준이므로 열린 미저장 버퍼가 아니라 디스크 텍스트로 줄 번호를 맞춘다.
     fn compute_diff_changed_symbols(
         &self,
         relative_path: PathBuf,
@@ -2069,19 +2164,15 @@ impl Workbench {
             return;
         }
         let project_gen = self.project_generation;
-        let open_buf = self.editor.read(cx).open_buffer_text(&relative_path, cx);
         let rel_for_bg = relative_path.clone();
 
         cx.spawn(async move |this, cx| {
             let syms = cx
                 .background_executor()
                 .spawn(async move {
-                    let content = match open_buf {
-                        Some(t) => t,
-                        None => text::load(&project.root().join(&rel_for_bg))
-                            .map(|d| d.text)
-                            .unwrap_or_default(),
-                    };
+                    let content = text::load(&project.root().join(&rel_for_bg))
+                        .map(|d| d.text)
+                        .unwrap_or_default();
                     if content.is_empty() {
                         return Vec::new();
                     }
@@ -2133,6 +2224,10 @@ impl Workbench {
         }
         let anchor = anchor_override.or(ctx.caret_anchor);
         let project_gen = self.project_generation;
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        let goto_gen = self.goto_generation;
+        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+        let origin_loc = Some(NavLocation::file(ctx.abs_path.clone(), ctx.line, ctx.col));
         let rel_path = ctx.relative_path.clone();
         let line = ctx.line;
         let col = ctx.col;
@@ -2157,7 +2252,16 @@ impl Workbench {
                 .await;
 
             let _ = this.update_in(cx, |wb, window, cx| {
-                if wb.project_generation != project_gen {
+                let current_loc = wb.editor.read(cx).active_cursor_location(cx);
+                if !should_apply_cursor_request(
+                    project_gen,
+                    wb.project_generation,
+                    goto_gen,
+                    wb.goto_generation,
+                    origin_loc.as_ref(),
+                    current_loc.as_ref(),
+                    wb.quick_open.is_some(),
+                ) {
                     return;
                 }
                 let Some((name, decision, fallback_sym)) = outcome else {
@@ -2221,6 +2325,12 @@ impl Workbench {
         }
         let anchor = ctx.caret_anchor;
         let project_gen = self.project_generation;
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        let goto_gen = self.goto_generation;
+        if follow_up == UsageFollowUp::ShowUsagesPopup {
+            self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+        }
+        let origin_loc = Some(NavLocation::file(ctx.abs_path.clone(), ctx.line, ctx.col));
         let rel_path = ctx.relative_path;
         let line = ctx.line;
         let col = ctx.col;
@@ -2252,7 +2362,16 @@ impl Workbench {
                 .await;
 
             let _ = this.update_in(cx, |wb, window, cx| {
-                if wb.project_generation != project_gen {
+                let current_loc = wb.editor.read(cx).active_cursor_location(cx);
+                if !should_apply_cursor_request(
+                    project_gen,
+                    wb.project_generation,
+                    goto_gen,
+                    wb.goto_generation,
+                    origin_loc.as_ref(),
+                    current_loc.as_ref(),
+                    wb.quick_open.is_some(),
+                ) {
                     return;
                 }
                 let Some((name, targets, ambiguous)) = resolved else {
@@ -2291,29 +2410,38 @@ impl Workbench {
             return;
         };
         let project_gen = self.project_generation;
-        self.find_generation = self.find_generation.wrapping_add(1);
-        let find_gen = self.find_generation;
         let target_name = target.qualified_name();
 
-        match follow_up {
+        let (req_gen, origin_nav, notice_gen) = match follow_up {
             UsageFollowUp::FindPanelUsages => {
+                self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
+                let panel_gen = self.find_panel_generation;
                 self.bottom = Some(BottomTool::Find);
                 self.find_panel.update(cx, |p, cx| {
                     p.set_loading(target_name.clone(), FindViewMode::Usages, cx);
                 });
                 cx.notify();
+                (panel_gen, None, None)
             }
             UsageFollowUp::IncomingCalls => {
+                self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
+                let panel_gen = self.find_panel_generation;
                 self.bottom = Some(BottomTool::Find);
                 self.find_panel.update(cx, |p, cx| {
                     p.set_loading(target_name.clone(), FindViewMode::IncomingCalls, cx);
                 });
                 cx.notify();
+                (panel_gen, None, None)
             }
             UsageFollowUp::ShowUsagesPopup => {
-                self.set_transient_notice(format!("'{target_name}' 사용처를 찾는 중…"), cx);
+                self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+                let popup_gen = self.usages_popup_generation;
+                let origin = self.editor.read(cx).active_nav_location(cx);
+                let notice =
+                    self.set_transient_notice(format!("'{target_name}' 사용처를 찾는 중…"), cx);
+                (popup_gen, origin, Some(notice))
             }
-        }
+        };
 
         let started = Instant::now();
         cx.spawn_in(window, async move |this, cx| {
@@ -2323,8 +2451,32 @@ impl Workbench {
                 .await;
 
             let _ = this.update_in(cx, |wb, window, cx| {
-                if wb.project_generation != project_gen || wb.find_generation != find_gen {
-                    return;
+                match follow_up {
+                    UsageFollowUp::FindPanelUsages | UsageFollowUp::IncomingCalls => {
+                        if wb.project_generation != project_gen
+                            || wb.find_panel_generation != req_gen
+                        {
+                            return;
+                        }
+                    }
+                    UsageFollowUp::ShowUsagesPopup => {
+                        let current_nav = wb.editor.read(cx).active_nav_location(cx);
+                        if !should_apply_cursor_request(
+                            project_gen,
+                            wb.project_generation,
+                            req_gen,
+                            wb.usages_popup_generation,
+                            origin_nav.as_ref(),
+                            current_nav.as_ref(),
+                            wb.quick_open.is_some(),
+                        ) {
+                            if notice_gen.is_some_and(|g| wb.status_notice_generation == g) {
+                                wb.status_notice = None;
+                                cx.notify();
+                            }
+                            return;
+                        }
+                    }
                 }
                 eprintln!(
                     "[ide] 참조 찾기 완료: {} ({}건, 다른 클래스 제외 {}건, {}ms)",
@@ -2349,7 +2501,9 @@ impl Workbench {
                         cx.notify();
                     }
                     UsageFollowUp::ShowUsagesPopup => {
-                        wb.status_notice = None;
+                        if notice_gen.is_some_and(|g| wb.status_notice_generation == g) {
+                            wb.status_notice = None;
+                        }
                         wb.open_symbol_popup(
                             SymbolPopupKind::UsagesList {
                                 usages,
@@ -2374,6 +2528,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.close_quick_open(window, cx);
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
         let popup = cx.new(|cx| SymbolPopup::new(kind, anchor, window, cx));
         let sub = cx.subscribe_in(
             &popup,
@@ -2400,6 +2556,7 @@ impl Workbench {
                 SymbolPopupEvent::OpenInFindPanel(usages) => {
                     let usages = usages.clone();
                     this.close_symbol_popup(window, cx);
+                    this.find_panel_generation = this.find_panel_generation.wrapping_add(1);
                     this.bottom = Some(BottomTool::Find);
                     this.find_panel.update(cx, |p, cx| {
                         p.set_result(usages, FindViewMode::Usages, cx);
@@ -2409,7 +2566,7 @@ impl Workbench {
                 SymbolPopupEvent::SelectFile(path) => {
                     let path = path.clone();
                     this.close_symbol_popup(window, cx);
-                    this.navigate_to_location(path, 1, 0, true, window, cx);
+                    this.open_file_in_editor(path, window, cx);
                 }
                 SymbolPopupEvent::Close => {
                     this.close_symbol_popup(window, cx);
@@ -2434,6 +2591,60 @@ impl Workbench {
         }
     }
 
+    /// 뒤로/앞으로 탐색 기록 항목(`NavLocation`)으로 이동한다 (편집 탭·비교 탭 모두 지원).
+    fn navigate_to_nav_location(
+        &mut self,
+        target: NavLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            NavLocation::File { path, line, col } => {
+                self.navigate_to_location(path, line, col, false, window, cx);
+            }
+            NavLocation::Diff { relative_path } => {
+                self.navigate_to_diff(relative_path, window, cx);
+            }
+        }
+    }
+
+    fn navigate_to_diff(
+        &mut self,
+        relative_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+        if self.editor.update(cx, |ed, cx| {
+            ed.activate_diff_tab(&relative_path, window, cx)
+        }) {
+            cx.notify();
+            return;
+        }
+        let target_norm = changes_panel::normalize_rel_path(&relative_path);
+        if let Some(change) = self.changeset.as_ref().and_then(|cs| {
+            cs.files
+                .iter()
+                .find(|f| changes_panel::normalize_rel_path(&f.path) == target_norm)
+                .cloned()
+        }) {
+            self.open_diff_for_change_inner(change, false, window, cx);
+            return;
+        }
+        // 비교 탭이 닫혔고 검토 완료로 변경 목록에서도 빠졌다면 원본 파일을 연다.
+        let root = self.project.as_ref().map(|p| p.root().to_path_buf());
+        let resolved = match &root {
+            Some(r) => project_tree::resolve_path(r, &relative_path),
+            None => relative_path,
+        };
+        self.editor.update(cx, |ed, cx| {
+            ed.open_file_at_line(resolved, root, None, window, cx);
+        });
+        self.set_transient_notice("비교 탭이 닫혀 있어 파일을 열었어요", cx);
+        cx.notify();
+    }
+
     /// 지정 파일·줄·열로 이동하며 필요 시 뒤로/앞으로 기록(`nav_history`)에 출발 위치를 남긴다.
     fn navigate_to_location(
         &mut self,
@@ -2444,13 +2655,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
         let root = self.project.as_ref().map(|p| p.root().to_path_buf());
         let resolved = match &root {
             Some(r) => project_tree::resolve_path(r, &path),
             None => path,
         };
-        if record_history && let Some(from) = self.editor.read(cx).active_cursor_location(cx) {
-            let to = NavLocation::new(resolved.clone(), line, col);
+        if record_history && let Some(from) = self.editor.read(cx).active_nav_location(cx) {
+            let to = NavLocation::file(resolved.clone(), line, col);
             self.nav_history.record_jump(from, &to);
         }
         self.editor.update(cx, |ed, cx| {
@@ -2466,14 +2679,20 @@ impl Workbench {
     }
 
     fn open_file_in_editor(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
         let root = self.project.as_ref().map(|p| p.root().to_path_buf());
         let resolved = match &root {
             Some(r) => project_tree::resolve_path(r, &path),
             None => path,
         };
-        if let Some(from) = self.editor.read(cx).active_cursor_location(cx) {
-            let to = NavLocation::new(resolved.clone(), 1, 0);
-            self.nav_history.record_jump(from, &to);
+        if let Some(from) = self.editor.read(cx).active_nav_location(cx) {
+            let same_active_file =
+                matches!(&from, NavLocation::File { path, .. } if paths_match(path, &resolved));
+            if !same_active_file {
+                let to = NavLocation::file(resolved.clone(), 1, 0);
+                self.nav_history.record_jump(from, &to);
+            }
         }
         self.editor.update(cx, |ed, cx| {
             ed.open_file_at_line(resolved, root, None, window, cx);
@@ -2505,34 +2724,47 @@ impl Workbench {
 
         let (outline_items, outline_file_name, cursor_line, pending_outline_job) =
             if mode == QuickOpenMode::FileStructure {
-                if let Some(ctx) = self.editor.read(cx).active_file_context(cx) {
-                    if !symbols::is_cpp_file(&ctx.abs_path) {
-                        self.set_transient_notice("C/C++ 파일에서만 파일 멤버를 볼 수 있어요", cx);
-                        return;
-                    }
-                    let cached = self
-                        .structure_panel
-                        .read(cx)
-                        .current_items_for(&ctx.abs_path)
-                        .map(|s| s.to_vec());
-                    let job = if cached.is_none() {
-                        Some((ctx.relative_path, ctx.text))
-                    } else {
-                        None
-                    };
-                    (
-                        cached.unwrap_or_default(),
-                        Some(ctx.file_name),
-                        ctx.line,
-                        job,
-                    )
-                } else {
+                let Some(meta) = self.editor.read(cx).active_file_meta(cx) else {
                     self.set_transient_notice("먼저 C/C++ 파일을 열어 주세요", cx);
                     return;
+                };
+                if !symbols::is_cpp_file(&meta.abs_path) {
+                    self.set_transient_notice("C/C++ 파일에서만 파일 멤버를 볼 수 있어요", cx);
+                    return;
                 }
+                let cached = (!self.outline_dirty)
+                    .then(|| {
+                        self.structure_panel
+                            .read(cx)
+                            .current_items_for(&meta.abs_path)
+                            .map(|s| s.to_vec())
+                    })
+                    .flatten();
+                let job = if cached.is_none() {
+                    self.editor.read(cx).active_file_context(cx).map(|ctx| {
+                        (
+                            ctx.abs_path,
+                            ctx.relative_path,
+                            ctx.file_name,
+                            ctx.text,
+                            ctx.line,
+                        )
+                    })
+                } else {
+                    None
+                };
+                (
+                    cached.unwrap_or_default(),
+                    Some(meta.file_name),
+                    meta.line,
+                    job,
+                )
             } else {
                 (Vec::new(), None, 1, None)
             };
+
+        self.goto_generation = self.goto_generation.wrapping_add(1);
+        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
 
         let init = QuickOpenInit {
             mode,
@@ -2580,14 +2812,38 @@ impl Workbench {
             },
         );
 
-        if let (Some((rel_path, text)), Some(idx)) = (pending_outline_job, symbol_index) {
+        if let (Some((abs_path, rel_path, file_name, text, line)), Some(idx)) =
+            (pending_outline_job, symbol_index)
+        {
+            let project_gen = self.project_generation;
+            self.outline_generation = self.outline_generation.wrapping_add(1);
+            let outline_gen = self.outline_generation;
             let weak_modal = modal.downgrade();
-            cx.spawn(async move |_, cx| {
+            cx.spawn(async move |this, cx| {
                 let items = cx
                     .background_executor()
                     .spawn(async move { idx.outline(&rel_path, &text) })
                     .await;
+                let items_for_panel = items.clone();
                 let _ = weak_modal.update(cx, |m, cx| m.set_outline_items(items, cx));
+                let _ = this.update(cx, |wb, cx| {
+                    if wb.project_generation != project_gen || wb.outline_generation != outline_gen
+                    {
+                        return;
+                    }
+                    let latest_line = wb
+                        .editor
+                        .read(cx)
+                        .active_file_meta(cx)
+                        .filter(|m| m.abs_path == abs_path)
+                        .map(|m| m.line)
+                        .unwrap_or(line);
+                    wb.outline_last_file = Some(abs_path.clone());
+                    wb.outline_dirty = false;
+                    wb.structure_panel.update(cx, |p, cx| {
+                        p.set_outline(file_name, abs_path, items_for_panel, latest_line, cx);
+                    });
+                });
             })
             .detach();
         }
@@ -2801,11 +3057,7 @@ impl Workbench {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| changes_panel::normalize_rel_path(&rel_path));
-                let anchor = self
-                    .editor
-                    .read(cx)
-                    .active_file_context(cx)
-                    .and_then(|c| c.caret_anchor);
+                let anchor = self.editor.read(cx).active_caret_anchor(cx);
                 self.open_symbol_popup(
                     SymbolPopupKind::Counterparts {
                         current_name,
@@ -2820,9 +3072,9 @@ impl Workbench {
     }
 
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.editor.read(cx).active_cursor_location(cx);
+        let current = self.editor.read(cx).active_nav_location(cx);
         if let Some(target) = self.nav_history.go_back(current) {
-            self.navigate_to_location(target.path, target.line, target.col, false, window, cx);
+            self.navigate_to_nav_location(target, window, cx);
         }
     }
 
@@ -2832,9 +3084,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.editor.read(cx).active_cursor_location(cx);
+        let current = self.editor.read(cx).active_nav_location(cx);
         if let Some(target) = self.nav_history.go_forward(current) {
-            self.navigate_to_location(target.path, target.line, target.col, false, window, cx);
+            self.navigate_to_nav_location(target, window, cx);
         }
     }
 
@@ -3632,6 +3884,24 @@ impl Render for Workbench {
     }
 }
 
+/// 비동기 커서 기반 탐색(`F12`, `⇧F12`, `⇧⌥F`, `⌥⌘F`) 결과가 도착했을 때 적용해도 되는지 판정한다.
+/// 프로젝트나 요청 세대가 바뀌었거나, 빠른 열기가 열렸거나, 활성 파일·커서가 요청 때와 달라졌으면 버린다.
+fn should_apply_cursor_request(
+    expected_project_gen: u64,
+    current_project_gen: u64,
+    expected_req_gen: u64,
+    current_req_gen: u64,
+    origin_loc: Option<&NavLocation>,
+    current_loc: Option<&NavLocation>,
+    quick_open_active: bool,
+) -> bool {
+    expected_project_gen == current_project_gen
+        && expected_req_gen == current_req_gen
+        && !quick_open_active
+        && origin_loc.is_some()
+        && origin_loc == current_loc
+}
+
 /// 저장된 경로가 프로젝트의 `.ide/macros.txt`인지 OS 구분자·대소문자(Windows)를 고려해 판정한다.
 fn is_macro_rules_path(
     saved: &std::path::Path,
@@ -3812,7 +4082,7 @@ mod tests {
     use gpui_kit::AssetSource;
     use gpui_kit::assets::IconName;
 
-    use super::{AppAssets, is_macro_rules_path};
+    use super::{AppAssets, NavLocation, is_macro_rules_path, should_apply_cursor_request};
 
     /// 화면에서 쓰는 모든 Lucide 아이콘 SVG가 `AppAssets`에 등록되어 있는지 확인한다.
     #[test]
@@ -3900,6 +4170,63 @@ mod tests {
             Path::new("/proj/game-server/src/main.cpp"),
             root,
             None
+        ));
+    }
+
+    #[test]
+    fn rejects_stale_async_cursor_requests_when_gen_or_cursor_changed() {
+        let origin = NavLocation::file("/proj/src/A.cpp".into(), 42, 8);
+        let moved = NavLocation::file("/proj/src/A.cpp".into(), 43, 8);
+        let diff = NavLocation::diff("src/A.cpp".into());
+
+        assert!(should_apply_cursor_request(
+            1,
+            1,
+            5,
+            5,
+            Some(&origin),
+            Some(&origin),
+            false
+        ));
+        // 요청 세대가 바뀌면(다른 F12·편집·이동 등) 버린다
+        assert!(!should_apply_cursor_request(
+            1,
+            1,
+            5,
+            6,
+            Some(&origin),
+            Some(&origin),
+            false
+        ));
+        // 커서가 이동하면 버린다
+        assert!(!should_apply_cursor_request(
+            1,
+            1,
+            5,
+            5,
+            Some(&origin),
+            Some(&moved),
+            false
+        ));
+        // 비교 탭으로 바뀌어도 버린다
+        assert!(!should_apply_cursor_request(
+            1,
+            1,
+            5,
+            5,
+            Some(&origin),
+            Some(&diff),
+            false
+        ));
+        // 빠른 열기가 떠 있으면 포커스를 뺏지 않도록 버린다
+        assert!(!should_apply_cursor_request(
+            1,
+            1,
+            5,
+            5,
+            Some(&origin),
+            Some(&origin),
+            true
         ));
     }
 }
