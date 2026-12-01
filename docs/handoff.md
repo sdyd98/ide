@@ -4,6 +4,102 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 2단계 엔진 병합 및 화면 통합 (`stage2-ui` 브랜치)
+
+### 한 일
+- `stage2-engine`(`059653a`)을 `stage2-ui`에 병합(`ca1d36d`, `docs/handoff.md` 양쪽 기록 유지).
+- 엔진 쪽 안내 사항 반영 (`crates/ide-app`만 수정):
+  - **처음 기준점 생성 진행 표시 (`main.rs`, `changes_panel.rs`)**: 백그라운드에서 `.ide/shadow.git/refs/ide/baseline` 존재 여부를 먼저 확인해 처음 여는 프로젝트면 툴바(`처음 기준점을 찍는 중…`)·왼쪽 막대 툴팁·변경 도구 창에 진행 안내를 표시. 두 번째 열기부터는 기존 `변경 확인 중…` → 바로 결과 표시.
+  - **`@@` 없는 패치 안내 (`editor.rs`)**: `patch_has_hunks` + `classify_hunkless_patch` 추가. 공백·줄바꿈 무시로 인해 `@@` 없이 헤더만 온 패치는 `"공백 또는 줄바꿈만 바뀌었어요"`와 한 번에 끌 수 있는 `"무시 끄고 보기"` 버튼 표시. 내용 변경 없는 이름 바뀜(`RenamedOnly`), 빈 파일 추가/삭제(`EmptyAdded`/`EmptyDeleted`), 변경 없음(`NoChanges`)도 각각 한국어로 구분 표시.
+  - **2단계 엔진-화면 통합 테스트 (`editor.rs`)**: `samples/game-server`를 임시 폴더에 복사해(원본 샘플 폴더에 `.ide/` 미생성) 실제 `ReviewRepo::open` → CP949 파일(`OldItem.cpp`) 한글 수정 패치 + `DiffFile` 파싱 + `"cpp"` 언어 지정 → 공백만 바꾼 `.h` 파일의 `ignore_whitespace` 켜기/끄기 전환 → 빌드 파일 미등록 신규 `.cpp`의 `.vcxproj`/`CMakeLists.txt` 누락 경고 및 `issues_for_change` 매칭 → `mark_reviewed()` 초기화까지 전 과정을 검증(`stage2_end_to_end_review_diff_and_buildfiles_on_temp_sample`).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 39개 전체 통과
+- `cargo test -p ide-app` 28개 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `samples/game-server`에 `.ide/` 미생성, `crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행 (`cargo run -p ide-app`): 샌드박스 Metal 제한으로 직접 창 띄우기 불가.
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `stage2-ui`에서 실제 창을 띄워 (샘플 복사본 권장) 처음 기준점 진행 표시, 변경 목록, 비교 탭(좌우/한 줄, Visual Assist C++ 색, CP949 한글 비교), 줄 클릭 → 편집기 이동, 공백/줄바꿈 무시 토글("공백 또는 줄바꿈만 바뀌었어요" + "무시 끄고 보기"), 300ms 자동 갱신, 빌드 파일 경고(변경 창·문제 창 클릭 → 빌드 파일 열기), "검토 완료" 동작 확인.
+
+---
+
+## 2026-12-01 · Claude · 2단계 엔진 (`stage2-engine` 브랜치)
+
+### 한 일 (약속 문서 `docs/stage2-contract.md` 3장 그대로)
+- `ide-core::review`: 그림자 저장소(`.ide/shadow.git`)로 검토 기준점 찍기, 바뀐 파일 목록(추가/수정/삭제/이름 바뀜, +/− 줄 수, 바이너리), 파일별 패치(CP949는 한글로 변환, `\r`·BOM 제거), 공백·줄바꿈 무시 옵션, "검토 완료", 지난 기준점 20개 유지, 5MB 넘는 파일·빌드 폴더 제외, 사용자 git 저장소의 `info/exclude`에 `/.ide/` 한 번 추가.
+- `ide-core::buildfiles`: 추가·삭제·이름 바뀐 C++ 파일의 `.vcxproj` / `.vcxproj.filters` / `CMakeLists.txt` 짝 검사. `.vcxproj`는 대소문자 무시, CMake `GLOB`은 폴더 전체 포함, `.ide/build-pairs-ignore.txt` 예외.
+- `crates/ide-core/examples/review_bench.rs`: 속도 재기.
+
+### 확인한 것
+- `ide-core` 테스트 39개 (2단계 새 테스트 18개, 샘플 게임 서버 복사본으로 실제 git 실행) 두 번 연속 통과. clippy (macOS, Windows 대상) 통과.
+- 속도: 약속 문서 2장 아래 참고. **처음 열기만 느림 (1만 3천 개 파일에 9초)** → 화면에 진행 표시 필요.
+
+### 화면 쪽에 알릴 것
+- `ReviewRepo::open`은 처음에 오래 걸릴 수 있다 (프로젝트당 한 번). 백그라운드에서 부르고 진행 표시.
+- `changes()`는 부를 때마다 지금 상태를 찍는다 (보통 0.1초 안쪽). 파일 감시 이벤트를 300ms 모아서 부르면 된다.
+- 패치가 비어 있거나 `@@`가 없으면 "공백(또는 줄바꿈)만 바뀜" 같은 안내를 보여 주면 좋다.
+
+### 확인 못 한 것
+- Windows 실기 (git 경로, 긴 경로).
+
+---
+
+## 2026-12-01 · Antigravity · 2단계 화면 (`stage2-ui` 브랜치)
+
+### 한 일 (`docs/stage2-contract.md` 4장 전체 구현)
+- **변경 도구 창 (`crates/ide-app/src/changes_panel.rs`)**:
+  - `Entity<ChangesPanel>` 독립 엔티티 구현.
+  - 기준점 이후 바뀐 파일 목록(상태 배지 `A`/`M`/`D`/`R` + 색, 파일명·상위 폴더·이름 바뀜 `원래 → 새이름`, `+N`/`-M` 또는 `바이너리` 표시).
+  - 해당 파일(`path` 및 이름 바뀜의 `old_path`)에 걸린 `BuildFileIssue` 경고 아이콘과 클릭 가능한 경고 칩(누르면 해당 빌드 파일 열기).
+  - 상단 `"검토 완료"` 버튼(`mark_reviewed`), 새로고침 버튼, `공백 무시`(기본 끔) / `줄바꿈 무시`(기본 켬) 토글.
+- **비교 탭 (`crates/ide-app/src/editor.rs`)**:
+  - `EditorWorkspace` 탭 모델을 일반 편집 탭(`File`) + 비교 탭(`Diff`) 통합 구조로 확장.
+  - `gpui-component` `Diff` 연결: 기본 좌우(`DiffMode::Split`), 한 줄(`DiffMode::Unified`) 전환, `soft_wrap(false)`, `syntax_highlight(true)` + `.h`/`.inl`/`.ipp`/`.tpp`에 `.with_language("cpp")` 명시(Visual Assist 색 유지).
+  - 비교 탭 상단 바: 상태·경로·+/-·인코딩, `[좌우 | 한 줄]`, `[공백 무시]`, `[줄바꿈 무시]`, `[이전 변경 ▲] [다음 변경 ▼]`, `[파일 열기]`.
+  - 비교 탭 줄 클릭(`Diff::on_line_click`) → `resolve_editor_line`(원본 쪽 줄 클릭 시 대응 수정 줄 번호 보정 포함) → `open_file_at_line`(즉시 커서 이동 + 첫 프레임 뒤 스크롤 보정)으로 편집 탭 열고 해당 줄로 이동. 삭제된 파일 클릭 시 안전 안내 표시.
+  - 3단계 지시 메모(`annotations`, `on_add_annotation`) 자리는 주석으로 비워 둠.
+- **문제 도구 창 (`crates/ide-app/src/problems_panel.rs`)**:
+  - `Entity<ProblemsPanel>` 독립 엔티티 구현.
+  - 빌드 파일 짝 검사 경고 목록(누락/잔존 태그, 메시지, 빌드 파일 경로, 원인 C++ 파일 경로). 행 클릭 시 해당 빌드 파일 열기, 누락(`Missing`) 항목에는 보조 `"소스 열기"` 버튼 제공.
+- **워크벤치 통합 (`crates/ide-app/src/main.rs`, `theme.rs`)**:
+  - 프로젝트 열기 시 백그라운드 `ReviewRepo::open` → `changes()` → `buildfiles::check()` 연결.
+  - `FileEvent` 수신 및 파일 저장(`⌘S`) 시 300ms 디바운스로 백그라운드 `changes()`·`buildfiles::check()` 및 열린 비교 탭 자동 갱신.
+  - 툴바에 `"검토 후 변경 N개"`(클릭 시 변경 창 열기) 및 빌드 파일 경고 있을 때 `"빌드 파일 경고 M개"`(클릭 시 문제 창 열기) 표시. 왼쪽 막대 `"변경"`·`"문제"` 아이콘 배지 연동.
+  - 상태바에 활성 비교 탭 요약(상대 경로·상태·`+/-`·인코딩) 표시.
+  - `ExtraIcons`에 2단계 아이콘(`CheckCheck`, `Columns2`, `Rows2`, `FilePlus`, `FilePen`, `FileMinus`) 등록 및 전체 사용 아이콘 로드 단위 테스트 추가.
+  - `AGENTS.md` GPUI 콜백 규칙 점검 완료 (`observe*`/`subscribe*` 안 자기 자신 `WeakEntity::update` 없음).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 21개 전체 통과
+- `cargo test -p ide-app` 26개 전체 통과 (신규 8개: 기본 비교 옵션, Win/Mac 경로 정규화, 이름 바뀜 빌드 파일 경고 매칭, 기준점 상대 시각, C++ 헤더 비교 파싱·언어 지정·줄 번호 매핑 2개, 문제 라벨, 사용 아이콘 전체 SVG 로드)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-core`와 `crates/herdr-client`는 일절 수정하지 않음.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `stage2-engine` 실구현 연동 동작 (현재 `stage2-ui` 브랜치의 `ide_core::{review, buildfiles}`는 `todo!()` 뼈대 상태이며, 샌드박스 Metal 제한으로 직접 창 띄우기 불가).
+- Windows 실기 확인.
+
+### 엔진(`stage2-engine`) 쪽 참고
+- 약속 문서(`docs/stage2-contract.md`) 시그니처 그대로 연결해 두어 병합 시 별도 변경 없이 바로 붙습니다.
+- 파일에 공백/줄바꿈 차이만 있어 `DiffOptions`로 인해 패치가 비어 올 때 `FilePatch { patch: String::new(), binary: false, .. }`로 주시면 화면에서 "표시할 변경 내용이 없어요 (공백·줄바꿈 무시 설정으로 숨겨진 차이만 있을 수 있어요)"로 안내합니다.
+
+### 다음 할 일
+1. Claude가 `stage2-engine` 완료 후 알려 주면 `stage2-ui`에 `git merge stage2-engine`으로 병합하고, `samples/game-server` 임시 복사본 기준 통합 테스트를 추가·확인.
+2. Claude가 실제 창에서 변경 목록, 비교 탭(좌우/한 줄, C++ Visual Assist 색, CP949 한글 비교), 줄 클릭 → 편집기 이동, 공백/줄바꿈 토글, 300ms 자동 갱신, 검토 완료, 빌드 파일 누락 경고(문제 창)를 확인.
+
+---
+
 ## 2026-12-01 · Claude · 1단계 main에 합침
 
 - 사용자 결정으로 `stage1-ui`(엔진 포함)를 `main`에 합쳤다 (`38279d3`). 작업 브랜치와 `.worktrees/engine`은 지웠다.
