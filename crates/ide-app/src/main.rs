@@ -2204,7 +2204,7 @@ impl Workbench {
         }
     }
 
-    /// 정의로 이동 (`F12`, `⌘/Ctrl+클릭`, 4단계 2번).
+    /// 정의로 이동 (`F12`, `⌘/Ctrl+클릭`, 마우스 가운데 클릭, 4단계 2번).
     fn trigger_go_to_definition(
         &mut self,
         anchor_override: Option<Point<Pixels>>,

@@ -13,13 +13,13 @@ pub const WORKBENCH_CONTEXT: &str = "Workbench";
 actions!(
     ide,
     [
-        /// 어디서나 검색 (⇧ 두 번). 파일·심볼·명령을 함께 찾는다.
+        /// 어디서나 검색 (⌥⌘J / Ctrl+Alt+J, ⇧ 두 번). 파일·심볼·명령을 함께 찾는다.
         SearchEverywhere,
-        /// 파일로 이동 (⇧⌘T / Ctrl+Shift+T).
+        /// 파일로 이동 (⌥⌘L / Ctrl+Alt+L).
         GoToFile,
         /// 최근 파일 (⌘, / Ctrl+,).
         RecentFiles,
-        /// 프로젝트(탐색기) 도구 창 열고 닫기 (⌥⌘L / Ctrl+Alt+L).
+        /// 프로젝트(탐색기) 도구 창 열고 닫기 (⌥1 / Alt+1).
         ToggleProjectPanel,
         /// 탐색기에서 현재 열린 파일 위치 찾기 (⌥⇧L / Alt+Shift+L).
         LocateCurrentFile,
@@ -27,13 +27,13 @@ actions!(
         OpenProject,
         /// 현재 열린 파일 저장 (⌘S / Ctrl+S).
         SaveFile,
-        /// 현재 탭 닫기 (⌘W / Ctrl+F4).
+        /// 현재 탭 닫기 (⌥⌘W·⌘W / Ctrl+Alt+W).
         CloseTab,
         /// 선택 줄에 지시 메모 추가 (⇧⌘M / Ctrl+Shift+M).
         AddNote,
         /// 팝업 닫기 / 에디터로 포커스 복귀 (Esc).
         FocusEditor,
-        /// 정의로 이동 (F12, ⌘/Ctrl+클릭).
+        /// 정의로 이동 (F12, ⌘/Ctrl+클릭, 마우스 가운데 클릭).
         GoToDefinition,
         /// 참조 찾기 → 아래 찾기 도구 창 (⇧F12 / Shift+F12).
         FindUsages,
@@ -96,33 +96,33 @@ pub struct ShortcutSpec {
     pub label: &'static str,
     pub mac_display: &'static str,
     pub win_display: &'static str,
-    /// GPUI `KeyBinding` 문자열. 단독 `Shift` 두 번처럼 일반 바인딩이 아닌 경우 `None`.
+    /// GPUI `KeyBinding` 문자열. 일반 바인딩이 없는 경우 `None`.
     pub mac_binding: Option<&'static str>,
     pub win_binding: Option<&'static str>,
-    /// 키보드 레이아웃 차이(예: Shift+- → `_`)를 함께 잡기 위한 보조 바인딩.
+    /// 보조 GPUI `KeyBinding` 문자열 (레이아웃 차이 `Shift+-` → `_`, macOS `⌘W` 관례 병행 등).
     pub mac_alt_binding: Option<&'static str>,
     pub win_alt_binding: Option<&'static str>,
 }
 
-/// 워크벤치 단축키 단일 출처 표.
+/// 워크벤치 단축키 단일 출처 표 (docs/rider-keymap-check.md 기준).
 pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutId::SearchEverywhere,
         label: "어디서나 검색",
-        mac_display: "⇧ 두 번",
-        win_display: "Shift 두 번",
-        mac_binding: None,
-        win_binding: None,
+        mac_display: "⌥⌘J / ⇧ 두 번",
+        win_display: "Ctrl+Alt+J / Shift 두 번",
+        mac_binding: Some("cmd-alt-j"),
+        win_binding: Some("ctrl-alt-j"),
         mac_alt_binding: None,
         win_alt_binding: None,
     },
     ShortcutSpec {
         id: ShortcutId::GoToFile,
         label: "파일로 이동",
-        mac_display: "⇧⌘T",
-        win_display: "Ctrl+Shift+T",
-        mac_binding: Some("cmd-shift-t"),
-        win_binding: Some("ctrl-shift-t"),
+        mac_display: "⌥⌘L",
+        win_display: "Ctrl+Alt+L",
+        mac_binding: Some("cmd-alt-l"),
+        win_binding: Some("ctrl-alt-l"),
         mac_alt_binding: None,
         win_alt_binding: None,
     },
@@ -139,10 +139,10 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutId::ToggleProjectPanel,
         label: "탐색기 창",
-        mac_display: "⌥⌘L",
-        win_display: "Ctrl+Alt+L",
-        mac_binding: Some("cmd-alt-l"),
-        win_binding: Some("ctrl-alt-l"),
+        mac_display: "⌥1",
+        win_display: "Alt+1",
+        mac_binding: Some("alt-1"),
+        win_binding: Some("alt-1"),
         mac_alt_binding: None,
         win_alt_binding: None,
     },
@@ -179,11 +179,12 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutId::CloseTab,
         label: "탭 닫기",
-        mac_display: "⌘W",
-        win_display: "Ctrl+F4",
-        mac_binding: Some("cmd-w"),
-        win_binding: Some("ctrl-f4"),
-        mac_alt_binding: None,
+        mac_display: "⌥⌘W / ⌘W",
+        win_display: "Ctrl+Alt+W",
+        mac_binding: Some("cmd-alt-w"),
+        win_binding: Some("ctrl-alt-w"),
+        // macOS는 관례인 ⌘W도 함께 유지하고, Windows의 Ctrl+F4는 제거한다.
+        mac_alt_binding: Some("cmd-w"),
         win_alt_binding: None,
     },
     ShortcutSpec {
@@ -378,7 +379,7 @@ pub fn spec(id: ShortcutId) -> &'static ShortcutSpec {
         .expect("ShortcutId가 SHORTCUTS 표에 없음")
 }
 
-/// 현재 OS에 맞는 단축키 표시 문자열 (예: `⇧⌘T`, `Ctrl+Shift+T`).
+/// 현재 OS에 맞는 단축키 표시 문자열 (예: `⌥⌘L`, `Ctrl+Alt+L`).
 pub fn display(id: ShortcutId) -> &'static str {
     spec(id).display()
 }
@@ -394,7 +395,7 @@ fn make_binding(
     ctx: Option<&'static str>,
 ) -> Option<KeyBinding> {
     Some(match id {
-        ShortcutId::SearchEverywhere => return None,
+        ShortcutId::SearchEverywhere => KeyBinding::new(keys, SearchEverywhere, ctx),
         ShortcutId::GoToFile => KeyBinding::new(keys, GoToFile, ctx),
         ShortcutId::RecentFiles => KeyBinding::new(keys, RecentFiles, ctx),
         ShortcutId::ToggleProjectPanel => KeyBinding::new(keys, ToggleProjectPanel, ctx),
@@ -585,6 +586,54 @@ mod tests {
         let sym_key = Keystroke::parse("cmd-alt-;").unwrap();
         assert!(sym_key.modifiers.platform && sym_key.modifiers.alt);
         assert_eq!(sym_key.key, ";");
+
+        // Rider 맞춤 1단계 단축키가 양쪽 OS에서 중복 없이 기대한 키로 바인딩되는지 검증한다.
+        let mut mac_seen = std::collections::HashSet::new();
+        let mut win_seen = std::collections::HashSet::new();
+        for item in SHORTCUTS {
+            for k in [item.mac_binding, item.mac_alt_binding]
+                .into_iter()
+                .flatten()
+            {
+                assert!(mac_seen.insert(k), "macOS 단축키 중복: {k}");
+                assert!(make_binding(item.id, k, Some(WORKBENCH_CONTEXT)).is_some());
+            }
+            for k in [item.win_binding, item.win_alt_binding]
+                .into_iter()
+                .flatten()
+            {
+                assert!(win_seen.insert(k), "Windows 단축키 중복: {k}");
+                assert!(make_binding(item.id, k, Some(WORKBENCH_CONTEXT)).is_some());
+            }
+        }
+
+        assert_eq!(spec(ShortcutId::GoToFile).mac_binding, Some("cmd-alt-l"));
+        assert_eq!(spec(ShortcutId::GoToFile).win_binding, Some("ctrl-alt-l"));
+        assert_eq!(
+            spec(ShortcutId::ToggleProjectPanel).mac_binding,
+            Some("alt-1")
+        );
+        assert_eq!(
+            spec(ShortcutId::ToggleProjectPanel).win_binding,
+            Some("alt-1")
+        );
+        assert_eq!(
+            spec(ShortcutId::SearchEverywhere).mac_binding,
+            Some("cmd-alt-j")
+        );
+        assert_eq!(
+            spec(ShortcutId::SearchEverywhere).win_binding,
+            Some("ctrl-alt-j")
+        );
+        assert_eq!(spec(ShortcutId::CloseTab).mac_binding, Some("cmd-alt-w"));
+        assert_eq!(spec(ShortcutId::CloseTab).mac_alt_binding, Some("cmd-w"));
+        assert_eq!(spec(ShortcutId::CloseTab).win_binding, Some("ctrl-alt-w"));
+        assert_eq!(spec(ShortcutId::CloseTab).win_alt_binding, None);
+
+        // 제거된 기존 1단계 바인딩이 남아 있지 않은지 확인한다.
+        assert!(!mac_seen.contains("cmd-shift-t"));
+        assert!(!win_seen.contains("ctrl-shift-t"));
+        assert!(!win_seen.contains("ctrl-f4"));
     }
 
     #[test]

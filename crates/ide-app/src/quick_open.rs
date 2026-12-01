@@ -1,7 +1,7 @@
 //! Rider 스타일 검색·이동 팝업 (`Entity<QuickOpenModal>`).
 //!
-//! - `⇧ 두 번` / `Shift 두 번`: 어디서나 검색 (파일 + 심볼 + 명령)
-//! - `⇧⌘T` / `Ctrl+Shift+T`: 파일로 이동 (`FileIndex::search`)
+//! - `⌥⌘J` / `Ctrl+Alt+J` 또는 `⇧ 두 번` / `Shift 두 번`: 어디서나 검색 (파일 + 심볼 + 명령)
+//! - `⌥⌘L` / `Ctrl+Alt+L`: 파일로 이동 (`FileIndex::search`)
 //! - `⌘,` / `Ctrl+,`: 최근 파일 목록
 //! - `⌥⌘;` / `Ctrl+Alt+;`: 심볼로 이동 (`SymbolIndex::search`, `SymbolFilter::All`)
 //! - `⌥⌘K` / `Ctrl+Alt+K`: 클래스로 이동 (`SymbolIndex::search`, `SymbolFilter::Types`)
@@ -89,6 +89,7 @@ struct CommandSpec {
     detail: &'static str,
     keywords: &'static str,
     icon: IconName,
+    shortcut: Option<ShortcutId>,
 }
 
 const QUICK_COMMANDS: &[CommandSpec] = &[
@@ -98,6 +99,7 @@ const QUICK_COMMANDS: &[CommandSpec] = &[
         detail: ".ide/macros.txt 열기 (저장하면 심볼을 다시 색인해요)",
         keywords: "매크로 목록 열기 macro macros.txt ignore",
         icon: IconName::SlidersHorizontal,
+        shortcut: None,
     },
     CommandSpec {
         command: QuickCommand::RebuildSymbols,
@@ -105,6 +107,7 @@ const QUICK_COMMANDS: &[CommandSpec] = &[
         detail: "프로젝트 전체 C/C++ 심볼 색인을 처음부터 다시 만들어요",
         keywords: "심볼 다시 색인 rebuild reindex symbols",
         icon: IconName::RefreshCw,
+        shortcut: None,
     },
     CommandSpec {
         command: QuickCommand::SwitchHeaderSource,
@@ -112,6 +115,7 @@ const QUICK_COMMANDS: &[CommandSpec] = &[
         detail: "현재 파일의 짝 헤더/소스 파일로 전환해요",
         keywords: "헤더 소스 전환 switch header source cpp h",
         icon: IconName::ArrowLeftRight,
+        shortcut: Some(ShortcutId::SwitchHeaderSource),
     },
 ];
 
@@ -156,6 +160,7 @@ enum QuickEntry {
         label: &'static str,
         detail: &'static str,
         icon: IconName,
+        shortcut: Option<ShortcutId>,
         indices: Vec<usize>,
     },
 }
@@ -460,6 +465,7 @@ impl QuickOpenModal {
                             label: spec.label,
                             detail: spec.detail,
                             icon: spec.icon,
+                            shortcut: spec.shortcut,
                             indices,
                         });
                         self.display_rows.push(DisplayRow::Entry(idx));
@@ -706,6 +712,7 @@ impl QuickOpenModal {
                 label,
                 detail,
                 icon,
+                shortcut,
                 indices,
                 ..
             } => {
@@ -740,6 +747,18 @@ impl QuickOpenModal {
                             .text_color(rgb(SUBTLE))
                             .child(*detail),
                     )
+                    .when_some(*shortcut, |d, id| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .rounded(px(3.))
+                                .bg(rgb(EDITOR_BG))
+                                .text_size(px(10.))
+                                .text_color(rgb(MUTED))
+                                .child(keymap::display(id)),
+                        )
+                    })
             }
         }
     }
