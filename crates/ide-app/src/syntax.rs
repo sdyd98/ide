@@ -6,16 +6,14 @@
 
 use gpui_kit::component::highlighter::{LanguageConfig, LanguageRegistry};
 
-/// Visual Assist처럼 보이게 하는 보강 규칙. 같은 글자에 여러 규칙이 걸리면 앞의 것이 이기므로 맨 앞에 둔다.
+/// Visual Assist Dark 기준 보강 규칙 (docs/rider-ui-contract.md 2-4).
+/// 같은 글자에 여러 규칙이 걸리면 앞의 것이 이기므로 맨 앞에 둔다.
 /// - 전처리 지시어(`#include` 등)는 회색 (`preproc`)
 /// - 매크로 정의와, 대문자 이름으로 호출하는 매크로(`DECLARE_PACKET(...)`)는 보라 (`constant`)
-/// - `void`, `int`, `auto`, `this`, `true`, `nullptr` 같은 것은 키워드처럼 파랑 (Visual Studio와 같게. 클래스만 금색)
-/// - 네임스페이스(`std::`)는 타입처럼 금색, 문자 리터럴(`'\0'`)은 문자열 색
-/// - `class GAME_API Session { ... }`: 분석기는 내보내기 매크로 때문에 이 문장을 "함수 정의"로 잘못 읽는다.
-///   그 모양을 잡아서 `Session`은 클래스(금색), `public:`은 키워드로 칠한다. 클래스 이름 자리에 온
-///   `_API`/`_EXPORT`/`_DLL`로 끝나는 대문자 이름은 내보내기 매크로로 보고 보라로 칠한다.
-///   (모든 대문자 이름을 매크로로 보면 `struct PKT_LOGIN` 같은 옛날식 패킷 구조체까지 보라가 되므로 좁게 잡는다.
-///   다른 매크로 이름은 4단계 "매크로 목록" 설정으로 넓힌다.)
+/// - `void`, `int`, `auto`, `this`, `true`, `nullptr` 같은 것은 키워드처럼 파랑
+/// - 네임스페이스(`std::`)는 `title` 슬롯(`#B8D7A3`), 열거값(`enumerator`)은 `variant` 슬롯(`#B9771E`)
+/// - 문자 리터럴(`'\0'`)은 문자열 색(`#D69D85`)
+/// - `class GAME_API Session { ... }`: 내보내기 매크로 때문에 분석기가 함수 정의로 잘못 읽는 모양을 보정한다.
 // 내용에 `"#`가 들어 있어서 r##"…"## 로 감싼다.
 const VISUAL_ASSIST_OVERRIDES: &str = r##"
 [
@@ -31,7 +29,8 @@ const VISUAL_ASSIST_OVERRIDES: &str = r##"
 (false) @keyword
 (null) @keyword
 
-(namespace_identifier) @type
+(namespace_identifier) @title
+(enumerator name: (identifier) @variant)
 (char_literal) @string
 
 ((class_specifier name: (type_identifier) @constant)
@@ -87,7 +86,7 @@ mod tests {
         tree_sitter::Query::new(&language, &source).expect("강조 규칙 오류");
     }
 
-    /// 실제 강조기로 코드를 칠해 보고, 단어별 색이 Visual Assist처럼 나오는지 본다.
+    /// 실제 강조기로 코드를 칠해 보고, 단어별 색이 Rider Visual Assist Dark처럼 나오는지 본다.
     mod colors {
         use gpui_kit::component::Rope;
         use gpui_kit::component::highlighter::SyntaxHighlighter;
@@ -95,6 +94,10 @@ mod tests {
 
         const CODE: &str = r##"#include "net/Session.h"
 #define MAX_USER 100
+enum class ZoneState {
+    Idle = 0,
+    Running = 1,
+};
 class GAME_API Session {
 public:
     void Send(int id);
@@ -149,6 +152,9 @@ void PacketHandler::OnLogin(const CS_Login& packet) {
                 ("#include", 0x9B9B9B, "전처리 지시어"),
                 ("\"net/Session.h\"", 0xD69D85, "include 문자열"),
                 ("MAX_USER 100", 0xBD63C5, "매크로 정의"),
+                ("ZoneState", 0xFFD700, "열거형 이름"),
+                ("Idle", 0xB9771E, "열거값"),
+                ("Running", 0xB9771E, "열거값"),
                 ("Session {", 0xFFD700, "클래스 이름"),
                 ("GAME_API", 0xBD63C5, "대문자 매크로"),
                 ("void Send", 0x569CD6, "기본 타입"),
@@ -158,7 +164,7 @@ void PacketHandler::OnLogin(const CS_Login& packet) {
                 ("Send(1001", 0xFF8000, "멤버 함수 호출"),
                 ("session_.", 0xBDB76B, "변수"),
                 ("memcpy", 0xFF8000, "네임스페이스 함수 호출"),
-                ("std::", 0xFFD700, "네임스페이스"),
+                ("std::", 0xB8D7A3, "네임스페이스"),
                 ("auto*", 0x569CD6, "auto"),
                 ("this", 0x569CD6, "this"),
                 ("'\\0'", 0xD69D85, "문자 리터럴"),
