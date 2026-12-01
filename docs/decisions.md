@@ -37,3 +37,4 @@
 | 2026-12-01 | macOS에서는 코드와 LLM을 맥 안에 두고, 빌드만 Linux 서버로 보낸다 | 사용자 | 단순하고 빠름 |
 | 2026-12-01 | 1단계부터 역할 분담: Antigravity = 화면(`ide-app`), Claude = 엔진(`ide-core`, `herdr-client`). 동시에 진행, 서로 검토 | 사용자 | — |
 | 2026-12-01 | macOS 단축키도 Windows VS 키맵과 같게, Ctrl → ⌘, Alt → ⌥로만 바꾼다 | 사용자 | — |
+| 2026-12-01 | 3단계부터 `ide-core`도 tree-sitter(C 코드)를 쓴다. macOS에서 Windows 대상 교차 검사는 `herdr-client`만 하고, `ide-core`·`ide-app`은 Windows PC·CI에서 확인 | Claude | C 코드는 Windows SDK 없이 교차 컴파일 불가. 지시가 속한 함수 이름(3단계)과 심볼 색인(4단계)에 tree-sitter 필요 |

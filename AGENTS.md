@@ -25,7 +25,9 @@
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# 화면 밖 크레이트의 Windows 검사 (macOS에서; 처음 한 번 rustup target add x86_64-pc-windows-msvc)
-cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+# herdr-client의 Windows 검사 (macOS에서; 처음 한 번 rustup target add x86_64-pc-windows-msvc)
+cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+# ide-core와 ide-app은 C 코드(tree-sitter)가 들어 있어 macOS에서 Windows용으로 미리 컴파일할 수 없다.
+# Windows PC나 CI(Windows)에서 확인한다.
 ```
 화면을 바꿨으면 `cargo run -p ide-app`으로 직접 띄워 확인한다.

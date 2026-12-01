@@ -4,6 +4,24 @@
 
 ---
 
+## 2026-12-01 · Claude · 3단계 엔진 (`stage3-engine` 브랜치)
+
+### 한 일 (약속 문서 `docs/stage3-contract.md` 3장)
+- `herdr-client`: `Client::prompt`(한 줄로 바꿔 보냄), `Client::focus`, `AgentWatcher`(herdr 이벤트 구독 + 10초마다 다시 읽기, 목록이 바뀔 때만 알림, 패인이 생기면 다시 구독, 연결이 끊기면 다시 찾아 붙음), `AgentStatus::is_ready`.
+- `ide-core::notes`: `NoteStore`(`.ide/notes.json` 저장·읽기), 지시 추가·고치기·지우기·상태 바꾸기, 위치 추적(`relocate`: 줄이 밀리면 따라가고, 보낸 지시의 줄이 바뀌면 "바뀜"), 소속 함수 이름(tree-sitter, 예: `PacketHandler::OnLogin`), `prepare_send`(지금 코드를 인용한 `.ide/reviews/<시각>.md` + 에이전트에 보낼 한 줄).
+
+### 확인한 것
+- 테스트 91개 통과 (`herdr-client` 새 테스트 4개: 가짜 herdr 서버로 보내기·이동·감시·다시 구독, 실제 herdr 감시 테스트 1개 / `ide-core` 새 테스트 8개: 위치 추적, 상태 흐름, CP949 인용, 날짜 변환).
+- 실제 herdr에서 `AgentWatcher`가 에이전트 7개 목록을 받아 옴.
+
+### 화면 쪽에 알릴 것
+- `AgentWatcher::start`의 콜백은 `Send + Sync`여야 한다 (약속 문서 고침).
+- 화면에서 바로 쓸 수 있게 `NoteStore::get`, `make_anchor`, `enclosing_symbol`, `locate`를 열어 둠 (약속 문서에 추가).
+- `prepare_send`는 지금 파일을 다시 읽어 위치를 맞춘 뒤 인용하고, 보낸 때의 코드를 새 기준으로 삼는다. `save()`는 화면이 부른다.
+- **Windows 교차 검사 규칙 바뀜:** `ide-core`에 tree-sitter(C 코드)가 들어와 macOS에서 Windows용으로 미리 컴파일할 수 없다. `AGENTS.md`의 확인 명령을 `herdr-client`만으로 고쳤다.
+
+---
+
 ## 2026-12-01 · Claude · 2단계 실제 창 확인, main에 합침
 
 - 샘플 복사본에서 LLM처럼 파일을 고쳐 확인: 변경 목록 실시간 갱신, 빌드 파일 경고 6개, CP949 비교 화면, 공백만 바뀐 파일 안내, 검토 완료 후 비우기, 비교 화면 줄 클릭 → 그 줄로 파일 열기. 모두 정상.
