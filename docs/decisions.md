@@ -43,3 +43,5 @@
 | 2026-12-02 | 1단계 단축키도 사용자 Rider에 맞춘다: 파일로 이동 Ctrl+Alt+L, 탐색기 창 Alt+1, 어디서나 검색 Ctrl+Alt+J 추가, 탭 닫기 Ctrl+Alt+W(macOS ⌘W도 유지), 마우스 가운데 클릭 정의 이동 | 사용자 | "지금 Rider에 맞추기". 비교표는 `docs/rider-keymap-check.md` |
 | 2026-12-02 | 화면을 사용자 Rider(Islands Dark, Visual Assist Dark, JetBrains Mono 17·줄 간격 1.2)에 맞춘다: 편집기 느낌, 전체 틀, 프로젝트 창(솔루션 탭), 제목 줄 | 사용자 | 약속은 `docs/rider-ui-contract.md`, 비교는 `docs/rider-ui-compare.md` |
 | 2026-12-02 | 편집기 글꼴 JetBrains Mono(SIL OFL 1.1)를 앱에 넣는다 | Claude | 맥에는 Nerd Font 판만, Windows에는 Rider 안에만 있어 시스템 글꼴로 맞출 수 없음 |
+| 2026-12-02 | 5단계는 Windows MSBuild 빌드(5-1)를 먼저, macOS 원격 빌드(5-2)는 Linux 서버 정보를 받은 뒤 | 사용자 "진행하자" | 주력 빌드가 Windows. 약속은 `docs/stage5-contract.md` |
+| 2026-12-02 | 빌드 출력 언어를 영어로 강제하지 않고 한글·영어 오류를 모두 읽는다 (plan 3-5의 "영어 강제"를 바꿈) | Claude | 사용자 Visual Studio는 한글이고 한글 메시지가 더 읽기 쉬움. winbox 시험에서 출력은 UTF-8, 못 읽으면 CP949로 읽음 |

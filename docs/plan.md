@@ -75,7 +75,7 @@
 - 빌드 결과(3-5)를 같은 화면에 보여 준다.
 
 ### 3-5. 빌드 + 오류 이동
-- **Windows**: `vswhere`로 MSBuild를 찾아 `.sln`을 빌드한다. 출력은 영어 + UTF-8로 강제하고(`/p:PreferredUILang=en-US` 등, 0.5단계에서 확인), 한글 출력(`오류 C2065:`)도 파싱한다.
+- **Windows**: `vswhere`(미리보기판 포함)로 MSBuild를 찾아 `.sln`을 빌드한다. 출력 언어는 강제하지 않고 한글(`오류 C2065:`)·영어를 모두 파싱한다 (2026-12-02 결정, `docs/stage5-contract.md`).
 - **macOS**: `.ide/scripts/remote-build.sh`(rsync로 작업 폴더 동기화 → ssh로 `cmake --build`)를 둔다(git 제외, 5장). **IDE 빌드 버튼과 맥에서 도는 LLM이 같은 스크립트를 쓴다.** 서버 경로를 맥 경로로 바꾸는 경로 매핑 설정을 둔다.
 - 오류 형식 두 가지를 파싱한다: MSVC `path(line,col): error C2065: ...`, gcc/clang `path:line:col: error: ...`.
 - 자동 빌드(선택): LLM 작업이 끝났을 때, **마지막 빌드 이후 실제 파일 변경이 있을 때만**, 디바운스를 두고, 이전 빌드는 취소한다.
