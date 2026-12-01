@@ -29,15 +29,18 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
 use ide_core::notes::{Note, NoteStatus};
 use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange, FilePatch};
+use ide_core::symbols::{self, Symbol};
 use ide_core::text::{self, Encoding, TextFormat};
 
 use crate::changes_panel::{default_diff_options, normalize_rel_path, status_visual};
 use crate::keymap;
+use crate::nav_history::NavLocation;
 use crate::note_decorations::{
     NoteLineDecorations, composer_annotation_id, diff_annotation_for_note, note_annotation_id,
     resolve_diff_range_lines, selection_line_range,
 };
 use crate::notes_panel::{format_line_range, note_status_color};
+use crate::symbols_ui::{byte_col_to_char_col, extract_changed_line_ranges, symbol_kind_visual};
 use crate::theme::*;
 
 /// 이 크기 이상이면 첫 화면 지연을 줄이기 위해 구문 강조·접기를 끄고 연다 (1MB).
@@ -46,6 +49,38 @@ pub const LARGE_FILE_BYTES: usize = 1024 * 1024;
 const SELF_SAVE_GRACE: Duration = Duration::from_secs(1);
 /// 최근 파일 목록 최대 보관 수.
 const MAX_RECENT_FILES: usize = 50;
+
+/// 활성 편집 탭의 가벼운 경로·커서 메타 정보 (본문 텍스트 복사 없음, 구조 창 커서 추적·가드용).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveFileMeta {
+    pub abs_path: PathBuf,
+    pub file_name: String,
+    /// 1-based 줄 번호.
+    pub line: u32,
+}
+
+/// 활성 편집 탭의 커서·버퍼 스냅샷 (4단계 심볼 탐색 입력용).
+#[derive(Debug, Clone)]
+pub struct ActiveFileContext {
+    pub abs_path: PathBuf,
+    pub relative_path: PathBuf,
+    pub file_name: String,
+    pub text: String,
+    /// 1-based 줄 번호.
+    pub line: u32,
+    /// 0-based UTF-8 바이트 열.
+    pub col: u32,
+    /// 커서의 창 좌표 (사용처·후보 팝업 앵커).
+    pub caret_anchor: Option<Point<Pixels>>,
+}
+
+/// 비교 탭의 바뀐 줄 범위 스냅샷 (`symbols_in_lines` 계산 입력용).
+#[derive(Debug, Clone)]
+pub struct DiffChangedTarget {
+    pub relative_path: PathBuf,
+    pub generation: u64,
+    pub changed_ranges: Vec<(u32, u32)>,
+}
 
 /// 에디터에서 워크벤치로 알리는 이벤트.
 pub enum EditorWorkspaceEvent {
@@ -60,8 +95,22 @@ pub enum EditorWorkspaceEvent {
     },
     /// 비교 탭 오류 배너에서 다시 시도 클릭.
     RequestReloadDiff(PathBuf),
-    /// 파일 저장 완료 (변경 목록 갱신 보조).
-    FileSaved,
+    /// 파일 저장 완료 (변경 목록·심볼·매크로 규칙 갱신용, 절대 경로).
+    FileSaved(PathBuf),
+    /// 활성 파일 버퍼 내용이 편집되거나 자동 리로드됨 (구조 창 디바운스 갱신용).
+    ActiveBufferEdited,
+    /// 에디터에서 `⌘/Ctrl+클릭`으로 정의로 이동 요청.
+    GoToDefinitionRequested { anchor: Option<Point<Pixels>> },
+    /// C/C++ 비교 탭 패치가 준비됨 ("바뀐 함수" 계산 요청).
+    DiffPatchLoaded {
+        relative_path: PathBuf,
+        generation: u64,
+        changed_ranges: Vec<(u32, u32)>,
+    },
+    /// 비교 탭 상단 "바뀐 함수" 칩 클릭 → 해당 함수로 이동.
+    JumpToSymbolFromDiff(Symbol),
+    /// 비교 탭 상단 "바뀐 함수" 칩 우클릭 / 찾기 버튼 → 해당 함수 참조 찾기.
+    FindUsagesForSymbol(Symbol),
     /// 비교 탭 또는 편집 탭에서 새 지시 메모 추가.
     AddNote {
         relative_path: PathBuf,
@@ -212,6 +261,10 @@ struct DiffTab {
     diff_state: Entity<DiffState>,
     content: DiffContentState,
     generation: u64,
+    /// 수정 측(새 파일 기준) 바뀐 줄 범위 목록 (`symbols_in_lines` 입력용).
+    changed_ranges: Vec<(u32, u32)>,
+    /// 바뀐 줄 범위에 걸친 함수·클래스 목록 (비교 탭 상단 "바뀐 함수" 칩).
+    changed_symbols: Vec<Symbol>,
     notice: Option<String>,
 }
 
@@ -265,10 +318,12 @@ pub struct EditorWorkspace {
     recent_files: Vec<PathBuf>,
     /// 중복 백그라운드 열기를 막기 위한 집합.
     loading: HashSet<PathBuf>,
-    /// 파일 로딩이 끝난 직후 이동할 1-based 줄 번호.
-    pending_lines: HashMap<PathBuf, usize>,
+    /// 파일 로딩이 끝난 직후 이동할 `(1-based 줄, 0-based UTF-8 바이트 열)`.
+    pending_locations: HashMap<PathBuf, (usize, u32)>,
     /// 방금 저장한 파일의 시각(자기 저장으로 인한 감시 이벤트 무시).
     recently_saved: HashMap<PathBuf, Instant>,
+    /// `⌘/Ctrl+클릭` 누름 좌표(드래그와 단순 클릭을 구분).
+    cmd_click_down: Option<Point<Pixels>>,
     /// 비교 탭 표시 방식 (기본 좌우 Split, docs/stage2-contract.md 4-2).
     diff_mode: DiffMode,
     /// 공백·줄바꿈 무시 옵션 (워크벤치·변경 도구 창과 동기화).
@@ -296,8 +351,9 @@ impl EditorWorkspace {
             active: None,
             recent_files: Vec::new(),
             loading: HashSet::new(),
-            pending_lines: HashMap::new(),
+            pending_locations: HashMap::new(),
             recently_saved: HashMap::new(),
+            cmd_click_down: None,
             diff_mode: DiffMode::Split,
             diff_options: default_diff_options(),
             notes: Vec::new(),
@@ -326,6 +382,170 @@ impl EditorWorkspace {
             .and_then(|ix| self.tabs.get(ix))
             .and_then(WorkspaceTab::as_diff)
             .map(|t| t.relative_path.as_path())
+    }
+
+    /// 현재 활성 탭(편집 탭 또는 삭제되지 않은 비교 탭)의 프로젝트 기준 상대 경로.
+    pub fn active_relative_path(&self) -> Option<PathBuf> {
+        match self.active.and_then(|ix| self.tabs.get(ix)) {
+            Some(WorkspaceTab::File(t)) => Some(t.rel_path_buf.clone()),
+            Some(WorkspaceTab::Diff(t)) if t.change.status != ChangeStatus::Deleted => {
+                Some(t.relative_path.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// 현재 활성 탭(편집 탭 또는 비교 탭)의 탐색 위치(`NavLocation`)를 돌려준다 (뒤로/앞으로 기록용).
+    pub fn active_nav_location(&self, cx: &App) -> Option<NavLocation> {
+        match self.active.and_then(|ix| self.tabs.get(ix))? {
+            WorkspaceTab::File(tab) => {
+                let state = tab.editor.read(cx);
+                let pt = state.text().offset_to_point(state.cursor());
+                Some(NavLocation::file(
+                    tab.path.clone(),
+                    (pt.row as u32).saturating_add(1),
+                    pt.column as u32,
+                ))
+            }
+            WorkspaceTab::Diff(tab) => Some(NavLocation::diff(tab.relative_path.clone())),
+        }
+    }
+
+    /// 현재 활성 편집 탭의 커서 위치만 돌려준다 (비교 탭이면 `None`).
+    pub fn active_cursor_location(&self, cx: &App) -> Option<NavLocation> {
+        let tab = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)?;
+        let state = tab.editor.read(cx);
+        let pt = state.text().offset_to_point(state.cursor());
+        Some(NavLocation::file(
+            tab.path.clone(),
+            (pt.row as u32).saturating_add(1),
+            pt.column as u32,
+        ))
+    }
+
+    /// 현재 활성 편집 탭의 경로·파일명·커서 줄만 본문 복사 없이 읽는다.
+    pub fn active_file_meta(&self, cx: &App) -> Option<ActiveFileMeta> {
+        let tab = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)?;
+        let state = tab.editor.read(cx);
+        let pt = state.text().offset_to_point(state.cursor());
+        Some(ActiveFileMeta {
+            abs_path: tab.path.clone(),
+            file_name: tab.name.clone(),
+            line: (pt.row as u32).saturating_add(1),
+        })
+    }
+
+    /// 현재 활성 편집 탭의 커서 화면 좌표만 본문 복사 없이 돌려준다.
+    pub fn active_caret_anchor(&self, cx: &App) -> Option<Point<Pixels>> {
+        let tab = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)?;
+        tab.editor
+            .read(cx)
+            .prepaint_caret_geometry()
+            .map(|g| g.cursor_bounds().origin)
+    }
+
+    /// 이미 열려 있는 비교 탭을 찾아 활성화한다. 열려 있지 않으면 `false`.
+    pub fn activate_diff_tab(
+        &mut self,
+        relative_path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = normalize_rel_path(relative_path);
+        let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| t.as_diff().is_some_and(|d| d.display_path == key))
+        else {
+            return false;
+        };
+        self.activate_tab(ix, window, cx);
+        true
+    }
+
+    /// 현재 활성 편집 탭의 커서·텍스트·화면 좌표 스냅샷을 돌려준다 (4단계 탐색용).
+    pub fn active_file_context(&self, cx: &App) -> Option<ActiveFileContext> {
+        let tab = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)?;
+        let state = tab.editor.read(cx);
+        let pt = state.text().offset_to_point(state.cursor());
+        let caret_anchor = state
+            .prepaint_caret_geometry()
+            .map(|g| g.cursor_bounds().origin);
+        Some(ActiveFileContext {
+            abs_path: tab.path.clone(),
+            relative_path: tab.rel_path_buf.clone(),
+            file_name: tab.name.clone(),
+            text: state.value().to_string(),
+            line: (pt.row as u32).saturating_add(1),
+            col: pt.column as u32,
+            caret_anchor,
+        })
+    }
+
+    /// 현재 활성 탭이 삭제되지 않은 비교 탭이면 `(절대 경로, 상대 경로, 파일명)`을 돌려준다.
+    pub fn active_diff_file_info(&self) -> Option<(PathBuf, PathBuf, String)> {
+        let tab = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_diff)?;
+        if tab.change.status == ChangeStatus::Deleted {
+            return None;
+        }
+        Some((
+            tab.abs_path.clone(),
+            tab.relative_path.clone(),
+            tab.name.clone(),
+        ))
+    }
+
+    /// 열려 있는 C/C++ 비교 탭 중 바뀐 줄 범위가 있는 목록을 돌려준다 (심볼 색인 완료 후 재계산용).
+    pub fn open_diff_changed_targets(&self) -> Vec<DiffChangedTarget> {
+        self.tabs
+            .iter()
+            .filter_map(WorkspaceTab::as_diff)
+            .filter(|t| {
+                t.change.status != ChangeStatus::Deleted
+                    && symbols::is_cpp_file(&t.relative_path)
+                    && !t.changed_ranges.is_empty()
+            })
+            .map(|t| DiffChangedTarget {
+                relative_path: t.relative_path.clone(),
+                generation: t.generation,
+                changed_ranges: t.changed_ranges.clone(),
+            })
+            .collect()
+    }
+
+    /// 백그라운드에서 계산한 비교 탭의 "바뀐 함수" 목록을 반영한다.
+    pub fn set_diff_changed_symbols(
+        &mut self,
+        relative_path: &Path,
+        generation: u64,
+        changed_symbols: Vec<Symbol>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = normalize_rel_path(relative_path);
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .filter_map(WorkspaceTab::as_diff_mut)
+            .find(|t| t.display_path == key && t.generation == generation)
+        {
+            tab.changed_symbols = changed_symbols;
+            cx.notify();
+        }
     }
 
     /// 최근 연 파일 목록(최신순).
@@ -453,8 +673,9 @@ impl EditorWorkspace {
         self.active = None;
         self.recent_files.clear();
         self.loading.clear();
-        self.pending_lines.clear();
+        self.pending_locations.clear();
         self.recently_saved.clear();
+        self.cmd_click_down = None;
         self.notes.clear();
         self.diff_composer = None;
         self.diff_editing = None;
@@ -473,6 +694,18 @@ impl EditorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_file_at_location(path, project_root, line.map(|l| (l, 0)), window, cx);
+    }
+
+    /// 파일을 열고 지정한 `(1-based 줄, 0-based UTF-8 바이트 열)` 위치로 커서와 스크롤을 이동한다.
+    pub fn open_file_at_location(
+        &mut self,
+        path: PathBuf,
+        project_root: Option<PathBuf>,
+        target: Option<(usize, u32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.banner_error = None;
         if let Some(ix) = self
             .tabs
@@ -481,18 +714,18 @@ impl EditorWorkspace {
         {
             self.editor_popup = None;
             self.activate_tab(ix, window, cx);
-            if let Some(target_line) = line
+            if let Some((target_line, target_col)) = target
                 && let Some(tab) = self.tabs[ix].as_file()
             {
                 let editor = tab.editor.clone();
-                jump_to_line(&editor, target_line, window, cx);
+                jump_to_location(&editor, target_line, target_col, false, window, cx);
                 self.emit_status_if_changed(cx);
             }
             return;
         }
 
-        if let Some(target_line) = line {
-            self.pending_lines.insert(path.clone(), target_line);
+        if let Some(loc) = target {
+            self.pending_locations.insert(path.clone(), loc);
         }
         if !self.loading.insert(path.clone()) {
             return;
@@ -514,7 +747,7 @@ impl EditorWorkspace {
 
             let _ = this.update_in(cx, |workspace, window, cx| {
                 workspace.loading.remove(&path);
-                let target_line = workspace.pending_lines.remove(&path);
+                let target_loc = workspace.pending_locations.remove(&path);
                 let (decoded_res, meta_len, read_took) = loaded;
                 match decoded_res {
                     Ok(decoded) => {
@@ -534,7 +767,7 @@ impl EditorWorkspace {
                             decoded.format,
                             byte_len,
                             read_took,
-                            target_line,
+                            target_loc,
                             window,
                             cx,
                         );
@@ -601,6 +834,8 @@ impl EditorWorkspace {
             diff_state,
             content,
             generation,
+            changed_ranges: Vec::new(),
+            changed_symbols: Vec::new(),
             notice: None,
         };
         self.tabs.push(WorkspaceTab::Diff(tab));
@@ -618,74 +853,99 @@ impl EditorWorkspace {
         cx: &mut Context<Self>,
     ) {
         let key = normalize_rel_path(relative_path);
-        let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .filter_map(WorkspaceTab::as_diff_mut)
-            .find(|t| t.display_path == key)
-        else {
-            return;
-        };
-        if tab.generation != generation {
-            return;
-        }
+        let mut emit_loaded: Option<DiffChangedTarget> = None;
+        {
+            let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .filter_map(WorkspaceTab::as_diff_mut)
+                .find(|t| t.display_path == key)
+            else {
+                return;
+            };
+            if tab.generation != generation {
+                return;
+            }
 
-        let diff_options = self.diff_options;
-        match result {
-            Ok(file_patch) => {
-                if file_patch.binary {
-                    tab.diff_state
-                        .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                    tab.content = DiffContentState::Binary;
-                } else if !patch_has_hunks(&file_patch.patch) {
-                    tab.diff_state
-                        .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                    let reason = classify_hunkless_patch(
-                        tab.change.status,
-                        tab.change.old_path.as_deref(),
-                        diff_options,
-                    );
-                    tab.content = DiffContentState::Hunkless {
-                        reason,
-                        encoding: Some(file_patch.encoding),
-                    };
-                } else {
-                    match parse_diff_files(&file_patch.patch, &tab.relative_path) {
-                        Ok(files) if files.is_empty() => {
-                            tab.diff_state
-                                .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                            let reason = classify_hunkless_patch(
-                                tab.change.status,
-                                tab.change.old_path.as_deref(),
-                                diff_options,
-                            );
-                            tab.content = DiffContentState::Hunkless {
-                                reason,
-                                encoding: Some(file_patch.encoding),
-                            };
-                        }
-                        Ok(files) if files.iter().all(DiffFile::is_binary) => {
-                            tab.diff_state
-                                .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                            tab.content = DiffContentState::Binary;
-                        }
-                        Ok(files) => {
-                            tab.diff_state.update(cx, |s, cx| s.set_files(files, cx));
-                            tab.content = DiffContentState::Ready {
-                                encoding: file_patch.encoding,
-                            };
-                        }
-                        Err(err) => {
-                            tab.diff_state
-                                .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                            tab.content = DiffContentState::Error(err);
+            let diff_options = self.diff_options;
+            tab.changed_ranges.clear();
+            tab.changed_symbols.clear();
+            match result {
+                Ok(file_patch) => {
+                    if file_patch.binary {
+                        tab.diff_state
+                            .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                        tab.content = DiffContentState::Binary;
+                    } else if !patch_has_hunks(&file_patch.patch) {
+                        tab.diff_state
+                            .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                        let reason = classify_hunkless_patch(
+                            tab.change.status,
+                            tab.change.old_path.as_deref(),
+                            diff_options,
+                        );
+                        tab.content = DiffContentState::Hunkless {
+                            reason,
+                            encoding: Some(file_patch.encoding),
+                        };
+                    } else {
+                        match parse_diff_files(&file_patch.patch, &tab.relative_path) {
+                            Ok(files) if files.is_empty() => {
+                                tab.diff_state
+                                    .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                                let reason = classify_hunkless_patch(
+                                    tab.change.status,
+                                    tab.change.old_path.as_deref(),
+                                    diff_options,
+                                );
+                                tab.content = DiffContentState::Hunkless {
+                                    reason,
+                                    encoding: Some(file_patch.encoding),
+                                };
+                            }
+                            Ok(files) if files.iter().all(DiffFile::is_binary) => {
+                                tab.diff_state
+                                    .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                                tab.content = DiffContentState::Binary;
+                            }
+                            Ok(files) => {
+                                tab.diff_state.update(cx, |s, cx| s.set_files(files, cx));
+                                tab.content = DiffContentState::Ready {
+                                    encoding: file_patch.encoding,
+                                };
+                                if tab.change.status != ChangeStatus::Deleted
+                                    && symbols::is_cpp_file(&tab.relative_path)
+                                {
+                                    let ranges = extract_changed_line_ranges(&file_patch.patch);
+                                    if !ranges.is_empty() {
+                                        tab.changed_ranges = ranges.clone();
+                                        emit_loaded = Some(DiffChangedTarget {
+                                            relative_path: tab.relative_path.clone(),
+                                            generation,
+                                            changed_ranges: ranges,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tab.diff_state
+                                    .update(cx, |s, cx| s.set_files(Vec::new(), cx));
+                                tab.content = DiffContentState::Error(err);
+                            }
                         }
                     }
                 }
+                Err(err) => {
+                    tab.content = DiffContentState::Error(err);
+                }
             }
-            Err(err) => {
-                tab.content = DiffContentState::Error(err);
-            }
+        }
+        if let Some(target) = emit_loaded {
+            cx.emit(EditorWorkspaceEvent::DiffPatchLoaded {
+                relative_path: target.relative_path,
+                generation: target.generation,
+                changed_ranges: target.changed_ranges,
+            });
         }
         self.emit_status_if_changed(cx);
         cx.notify();
@@ -718,6 +978,8 @@ impl EditorWorkspace {
                 tab.change.additions = 0;
                 tab.change.deletions = 0;
                 tab.change.binary = false;
+                tab.changed_ranges.clear();
+                tab.changed_symbols.clear();
                 tab.diff_state
                     .update(cx, |s, cx| s.set_files(Vec::new(), cx));
                 tab.content = DiffContentState::Hunkless {
@@ -739,6 +1001,8 @@ impl EditorWorkspace {
             tab.change.additions = 0;
             tab.change.deletions = 0;
             tab.change.binary = false;
+            tab.changed_ranges.clear();
+            tab.changed_symbols.clear();
             tab.notice = None;
             tab.diff_state
                 .update(cx, |s, cx| s.set_files(Vec::new(), cx));
@@ -763,7 +1027,7 @@ impl EditorWorkspace {
         format: TextFormat,
         byte_len: usize,
         read_took: Duration,
-        target_line: Option<usize>,
+        target_loc: Option<(usize, u32)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -773,11 +1037,11 @@ impl EditorWorkspace {
             .position(|t| t.as_file().is_some_and(|f| f.path == path))
         {
             self.activate_tab(ix, window, cx);
-            if let Some(line) = target_line
+            if let Some((line, col)) = target_loc
                 && let Some(tab) = self.tabs[ix].as_file()
             {
                 let editor = tab.editor.clone();
-                jump_to_line(&editor, line, window, cx);
+                jump_to_location(&editor, line, col, false, window, cx);
             }
             return;
         }
@@ -848,8 +1112,8 @@ impl EditorWorkspace {
         let ix = self.tabs.len() - 1;
         self.record_recent(path);
         self.activate_tab(ix, window, cx);
-        if let Some(line) = target_line {
-            jump_to_line(&editor, line, window, cx);
+        if let Some((line, col)) = target_loc {
+            jump_to_location(&editor, line, col, true, window, cx);
             self.emit_status_if_changed(cx);
         }
     }
@@ -862,18 +1126,27 @@ impl EditorWorkspace {
     ) -> Vec<Subscription> {
         let path_for_change = path.to_path_buf();
         let sub_change = cx.subscribe(editor, move |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && let Some(tab) = this
+            if matches!(event, InputEvent::Change) {
+                let is_active = this
+                    .active
+                    .and_then(|ix| this.tabs.get(ix))
+                    .and_then(WorkspaceTab::as_file)
+                    .is_some_and(|t| t.path == path_for_change);
+                if let Some(tab) = this
                     .tabs
                     .iter_mut()
                     .filter_map(WorkspaceTab::as_file_mut)
                     .find(|t| t.path == path_for_change)
-                && !tab.format.is_lossy()
-                && !tab.dirty
-            {
-                tab.dirty = true;
-                this.emit_status_if_changed(cx);
-                cx.notify();
+                    && !tab.format.is_lossy()
+                    && !tab.dirty
+                {
+                    tab.dirty = true;
+                    this.emit_status_if_changed(cx);
+                    cx.notify();
+                }
+                if is_active {
+                    cx.emit(EditorWorkspaceEvent::ActiveBufferEdited);
+                }
             }
         });
         let sub_observe = cx.observe(editor, |this, _, cx| {
@@ -1016,7 +1289,7 @@ impl EditorWorkspace {
                     cx.notify();
                 }
                 if saved_ok {
-                    cx.emit(EditorWorkspaceEvent::FileSaved);
+                    cx.emit(EditorWorkspaceEvent::FileSaved(path));
                 }
             });
         })
@@ -1116,6 +1389,9 @@ impl EditorWorkspace {
                             started.elapsed().as_secs_f64() * 1000.0
                         );
                         workspace.emit_status_if_changed(cx);
+                        if workspace.active_path() == Some(path.as_path()) {
+                            cx.emit(EditorWorkspaceEvent::ActiveBufferEdited);
+                        }
                         cx.notify();
                     }
                     Err(e) => {
@@ -1804,6 +2080,111 @@ impl EditorWorkspace {
             })
     }
 
+    /// 비교 탭 상단 "바뀐 함수" 칩 막대 (docs/stage4-contract.md 4장 9번).
+    /// 칩을 누르면 그 함수로 이동하고, 우클릭 또는 돋보기 버튼으로 그 함수의 참조를 찾는다.
+    fn diff_changed_symbols_strip(&self, tab: &DiffTab, cx: &mut Context<Self>) -> Option<Div> {
+        if tab.changed_symbols.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex_shrink_0()
+                .h(px(30.))
+                .px_3()
+                .bg(rgb(PANEL_BG))
+                .border_b_1()
+                .border_color(rgb(SEAM))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(MUTED))
+                        .child(format!("바뀐 함수 {}개", tab.changed_symbols.len())),
+                )
+                .child(
+                    div()
+                        .id("diff-changed-symbols-list")
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .overflow_x_scroll()
+                        .children(tab.changed_symbols.iter().enumerate().map(|(ix, sym)| {
+                            let (icon, color) = symbol_kind_visual(sym.kind);
+                            let name = sym.qualified_name();
+                            let tip = format!(
+                                "{name} (L{}) — 클릭: 함수로 이동 · 우클릭: 참조 찾기",
+                                sym.line
+                            );
+                            let sym_jump = sym.clone();
+                            let sym_right = sym.clone();
+                            let sym_usages = sym.clone();
+
+                            div()
+                                .id(("diff-changed-sym-chip", ix))
+                                .flex_shrink_0()
+                                .h(px(22.))
+                                .pl_1p5()
+                                .pr_1()
+                                .rounded(px(4.))
+                                .bg(rgb(HOVER_BG))
+                                .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(EditorWorkspaceEvent::JumpToSymbolFromDiff(
+                                        sym_jump.clone(),
+                                    ));
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(EditorWorkspaceEvent::FindUsagesForSymbol(
+                                            sym_right.clone(),
+                                        ));
+                                    }),
+                                )
+                                .child(Icon::new(icon).size_3().text_color(rgb(color)))
+                                .child(div().text_color(rgb(TEXT)).child(name))
+                                .child(
+                                    div()
+                                        .id(("diff-changed-sym-usages", ix))
+                                        .size(px(16.))
+                                        .rounded(px(3.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(rgb(MUTED))
+                                        .hover(|s| s.bg(rgb(PANEL_BG)).text_color(rgb(LINK)))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("이 함수의 참조 찾기").build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.emit(EditorWorkspaceEvent::FindUsagesForSymbol(
+                                                sym_usages.clone(),
+                                            ));
+                                        }))
+                                        .child(Icon::new(IconName::Search).size_3()),
+                                )
+                        })),
+                ),
+        )
+    }
+
     fn diff_body(&self, tab: &DiffTab, cx: &mut Context<Self>) -> AnyElement {
         match &tab.content {
             DiffContentState::Loading => div()
@@ -2246,7 +2627,7 @@ impl EditorWorkspace {
                                     }
                                     let handle = ed_for_jump.focus_handle(cx);
                                     window.focus(&handle, cx);
-                                    jump_to_line(&ed_for_jump, line, window, cx);
+                                    jump_to_location(&ed_for_jump, line, 0, false, window, cx);
                                 }))
                                 .child(div().size(px(5.)).rounded_full().bg(rgb(color)))
                                 .child(label)
@@ -2588,8 +2969,11 @@ impl Render for EditorWorkspace {
         match &self.tabs[active_ix] {
             WorkspaceTab::File(active_tab) => {
                 let readonly = active_tab.format.is_lossy();
+                let is_cpp = symbols::is_cpp_file(&active_tab.path);
                 let editor_entity = active_tab.editor.clone();
                 let editor_for_menu = editor_entity.clone();
+                let editor_for_down = editor_entity.clone();
+                let editor_for_up = editor_entity.clone();
                 let last_context_row = Rc::clone(&active_tab.last_context_row);
                 let banners = self.tab_banners(active_tab, cx);
                 let notes_strip = self.file_notes_strip(active_tab, cx);
@@ -2608,6 +2992,42 @@ impl Render for EditorWorkspace {
                             .relative()
                             .flex_1()
                             .min_h_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    if is_cpp
+                                        && event.click_count == 1
+                                        && event.modifiers.secondary(cx)
+                                        && !event.modifiers.alt
+                                        && !event.modifiers.shift
+                                        && editor_for_down
+                                            .read(cx)
+                                            .input_bounds()
+                                            .contains(&event.position)
+                                    {
+                                        this.cmd_click_down = Some(event.position);
+                                    } else {
+                                        this.cmd_click_down = None;
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                                    if let Some(down_pos) = this.cmd_click_down.take()
+                                        && event.modifiers.secondary(cx)
+                                        && !event.modifiers.alt
+                                        && !event.modifiers.shift
+                                        && (event.position.x - down_pos.x).abs() < px(4.)
+                                        && (event.position.y - down_pos.y).abs() < px(4.)
+                                        && editor_for_up.read(cx).selected_range().is_empty()
+                                    {
+                                        cx.emit(EditorWorkspaceEvent::GoToDefinitionRequested {
+                                            anchor: Some(event.position),
+                                        });
+                                    }
+                                }),
+                            )
                             .child(
                                 Editor::new(&editor_entity)
                                     .h_full()
@@ -2636,8 +3056,40 @@ impl Render for EditorWorkspace {
                                             "{}에 지시 추가",
                                             format_line_range(start_line, end_line)
                                         );
-                                        let menu =
+                                        let mut menu =
                                             menu.menu(label, Box::new(keymap::AddNote)).separator();
+                                        if is_cpp {
+                                            menu = menu
+                                                .menu(
+                                                    keymap::tooltip_with_shortcut(
+                                                        "정의로 이동",
+                                                        keymap::ShortcutId::GoToDefinition,
+                                                    ),
+                                                    Box::new(keymap::GoToDefinition),
+                                                )
+                                                .menu(
+                                                    keymap::tooltip_with_shortcut(
+                                                        "참조 찾기",
+                                                        keymap::ShortcutId::FindUsages,
+                                                    ),
+                                                    Box::new(keymap::FindUsages),
+                                                )
+                                                .menu(
+                                                    keymap::tooltip_with_shortcut(
+                                                        "호출하는 곳",
+                                                        keymap::ShortcutId::ShowIncomingCalls,
+                                                    ),
+                                                    Box::new(keymap::ShowIncomingCalls),
+                                                )
+                                                .menu(
+                                                    keymap::tooltip_with_shortcut(
+                                                        "헤더↔소스 전환",
+                                                        keymap::ShortcutId::SwitchHeaderSource,
+                                                    ),
+                                                    Box::new(keymap::SwitchHeaderSource),
+                                                )
+                                                .separator();
+                                        }
                                         default_context_menu(
                                             menu,
                                             state.context_menu_capabilities(),
@@ -2649,6 +3101,7 @@ impl Render for EditorWorkspace {
             }
             WorkspaceTab::Diff(active_diff) => {
                 let header = self.diff_header_bar(active_diff, cx);
+                let changed_strip = self.diff_changed_symbols_strip(active_diff, cx);
                 let notice = active_diff.notice.clone();
                 let body = self.diff_body(active_diff, cx);
 
@@ -2659,6 +3112,7 @@ impl Render for EditorWorkspace {
                     .bg(rgb(EDITOR_BG))
                     .child(self.tab_bar(cx))
                     .child(header)
+                    .when_some(changed_strip, |d, strip| d.child(strip))
                     .when_some(notice, |d, msg| {
                         d.child(
                             div()
@@ -3073,24 +3527,107 @@ fn diff_toggle_button(
         .child(label)
 }
 
-/// 에디터 커서와 스크롤을 1-based `line`으로 옮긴다.
-/// 새로 연 탭은 첫 프레임 전까지 레이아웃이 없어 스크롤이 생략되므로, 다음 프레임에도 한 번 더 맞춰 준다.
-fn jump_to_line(
+/// 대상 줄(`display_row`)이 화면 위쪽 1/3 부근에 오도록 세로 스크롤 오프셋(`<= 0.0`)을 계산한다.
+///
+/// 이미 현재 화면의 편안한 영역(위 15% ~ 아래 75%) 안에 들어 있고 강제 재정렬(`force_recenter`)이
+/// 아니면 불필요한 스크롤 점프를 피하기 위해 `None`을 돌려준다.
+pub fn compute_target_scroll_y(
+    display_row: usize,
+    line_height: f64,
+    viewport_height: f64,
+    current_scroll_y: f64,
+    force_recenter: bool,
+) -> Option<f64> {
+    if line_height <= 0.0 || viewport_height <= line_height {
+        return None;
+    }
+    let row_y = (display_row as f64) * line_height;
+    let visible_top = (-current_scroll_y).max(0.0);
+    let comfort_top = visible_top + viewport_height * 0.15;
+    let comfort_bottom = visible_top + viewport_height * 0.75 - line_height;
+
+    if !force_recenter && row_y >= comfort_top && row_y <= comfort_bottom {
+        return None;
+    }
+    let desired_top = (row_y - viewport_height / 3.0).max(0.0);
+    Some(-desired_top)
+}
+
+/// 에디터의 세로 스크롤을 대상 0-based 버퍼 줄(`row`) 기준 화면 위쪽 1/3에 맞춘다.
+/// 레이아웃 정보가 아직 준비되지 않았으면 `false`를 돌려준다.
+fn recenter_editor_row(
+    state: &mut EditorState,
+    row: usize,
+    force_recenter: bool,
+    cx: &mut Context<EditorState>,
+) -> bool {
+    let Some(line_height) = state.line_height() else {
+        return false;
+    };
+    let bounds = state.text_bounds().unwrap_or_else(|| state.input_bounds());
+    let viewport_h = f64::from(f32::from(bounds.size.height));
+    let line_h = f64::from(f32::from(line_height));
+    if viewport_h <= line_h || line_h <= 0.0 {
+        return false;
+    }
+    let display_row = state.display_map().buffer_line_to_display_row(row);
+    let current_y = state.scroll_y_f64();
+    if let Some(target_y) =
+        compute_target_scroll_y(display_row, line_h, viewport_h, current_y, force_recenter)
+    {
+        state.set_scroll_y_f64(target_y, cx);
+    }
+    true
+}
+
+/// 에디터 커서와 스크롤을 1-based `line`, 0-based UTF-8 바이트 `col_bytes`로 옮긴다.
+///
+/// 이동한 줄이 화면 맨 아래에 걸리지 않고 위쪽 1/3 부근에 오도록 스크롤을 맞춘다
+/// (새로 연 탭은 첫 레이아웃이 끝난 다음 프레임에 한 번 더 맞춘다).
+fn jump_to_location(
     editor: &Entity<EditorState>,
     line: usize,
+    col_bytes: u32,
+    newly_opened: bool,
     window: &mut Window,
     cx: &mut Context<EditorWorkspace>,
 ) {
-    let pos = Position::new(line.saturating_sub(1) as u32, 0);
-    editor.update(cx, |state, cx| {
+    let row = line.saturating_sub(1);
+    let char_col = if col_bytes == 0 {
+        0
+    } else {
+        let state = editor.read(cx);
+        let line_str = state.text().slice_line(row).to_string();
+        byte_col_to_char_col(&line_str, col_bytes)
+    };
+    let pos = Position::new(row as u32, char_col);
+    let centered_now = editor.update(cx, |state, cx| {
         state.set_cursor_position(pos, window, cx);
+        recenter_editor_row(state, row, newly_opened, cx)
     });
-    let weak_editor = editor.downgrade();
-    window.on_next_frame(move |window, cx| {
-        let _ = weak_editor.update(cx, |state, cx| {
-            state.set_cursor_position(pos, window, cx);
+    if !centered_now {
+        let weak_editor = editor.downgrade();
+        window.on_next_frame(move |window, cx| {
+            let centered = weak_editor
+                .update(cx, |state, cx| {
+                    if state.cursor_position().line != pos.line {
+                        return true;
+                    }
+                    recenter_editor_row(state, row, true, cx)
+                })
+                .unwrap_or(true);
+            if !centered {
+                let weak_again = weak_editor.clone();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak_again.update(cx, |state, cx| {
+                        if state.cursor_position().line == pos.line {
+                            recenter_editor_row(state, row, true, cx);
+                        }
+                    });
+                });
+            }
         });
-    });
+    }
 }
 
 /// unified diff 패치에 실제 변경 덩어리(`@@ ... @@`)가 있는지 확인한다.
@@ -3629,5 +4166,241 @@ mod tests {
         reloaded.set_status(id1, NoteStatus::Resolved);
         reloaded.save().unwrap();
         assert_eq!(reloaded.get(id1).unwrap().status, NoteStatus::Resolved);
+    }
+
+    /// 4단계 엔진(`SymbolIndex`, `MacroRules`, `counterparts`)과 화면 판정·묶음 로직
+    /// (`resolve_goto_decision`, `group_usages`, `group_incoming_calls`, `active_outline_index`,
+    /// `extract_changed_line_ranges`)을 `samples/game-server` 임시 복사본으로 통합 확인한다.
+    #[test]
+    fn stage4_end_to_end_symbols_navigation_usages_macros_and_diff_chips_on_temp_sample() {
+        use ide_core::symbols::{MacroRules, SymbolFilter, SymbolIndex, SymbolKind, counterparts};
+
+        use crate::changes_panel::normalize_rel_path;
+        use crate::find_panel::{group_incoming_calls, group_usages};
+        use crate::symbols_ui::{
+            GotoDecision, active_outline_index, extract_changed_line_ranges, resolve_goto_decision,
+        };
+
+        fn find_pos(text: &str, needle_line: &str, word: &str) -> (u32, u32) {
+            for (idx, line) in text.lines().enumerate() {
+                if let Some(base) = line.find(needle_line) {
+                    let off = line[base..].find(word).unwrap();
+                    return ((idx + 1) as u32, (base + off) as u32);
+                }
+            }
+            panic!("문장을 찾지 못함: {needle_line} ({word})");
+        }
+
+        let sample_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("samples")
+            .join("game-server");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("ide-stage4-ui-test-{}-{nonce}", std::process::id()));
+        let _guard = TempDirGuard(tmp.clone());
+        copy_sample_tree(&sample_root, &tmp);
+
+        let project = Project::open(&tmp).expect("임시 샘플 프로젝트 열기 실패");
+        let file_index = project.scan_files();
+
+        // 1) 매크로 설정 없이 전체 색인 → `class GAME_API PacketHandler` 자동 인식
+        let (rules, warns) = MacroRules::load(&project).unwrap();
+        assert!(warns.is_empty());
+        let index = SymbolIndex::new(&project, rules);
+        let mut last_progress = (0usize, 0usize);
+        index.build(|done, total| {
+            last_progress = (done, total);
+        });
+        assert!(index.is_ready());
+        assert!(last_progress.1 > 0 && last_progress.0 == last_progress.1);
+
+        let type_hits = index.search("PacketHandler", SymbolFilter::Types, 10);
+        assert!(
+            type_hits
+                .iter()
+                .any(|m| m.symbol.name == "PacketHandler" && m.symbol.kind == SymbolKind::Class),
+            "GAME_API 클래스 자동 인식 실패: {type_hits:?}"
+        );
+
+        // 2) PacketHandler::OnLogin 안의 `Send(...)`에서 F12 → 단일 이동으로 PacketHandler::Send 정의
+        let cpp_rel = PathBuf::from("src/net/PacketHandler.cpp");
+        let h_rel = PathBuf::from("src/net/PacketHandler.h");
+        let cpp_text = text::load(&project.root().join(&cpp_rel)).unwrap().text;
+        let h_text = text::load(&project.root().join(&h_rel)).unwrap().text;
+
+        let (send_line, send_col) = find_pos(&cpp_text, "Send(SC_LoginResult::kId", "Send");
+        let lk_send = index
+            .lookup(&cpp_rel, &cpp_text, send_line, send_col)
+            .unwrap();
+        let send_def = match resolve_goto_decision(&lk_send, &cpp_rel, send_line) {
+            GotoDecision::Jump(sym) => sym,
+            other => panic!("단일 정의 이동이어야 함: {other:?}"),
+        };
+        assert_eq!(send_def.qualified_name(), "PacketHandler::Send");
+        assert!(send_def.is_definition);
+        assert_eq!(
+            normalize_rel_path(&send_def.path),
+            "src/net/PacketHandler.cpp"
+        );
+
+        // 3) PacketHandler::Send 참조 찾기 + 호출하는 곳 묶음 (`session_.Send` 제외)
+        let usages = index.usages_of(&send_def);
+        assert!(
+            usages.hidden_other_class >= 1,
+            "다른 클래스(Session::Send) 제외 개수가 1 이상이어야 함: {usages:#?}"
+        );
+        let grouped = group_usages(&usages.items);
+        assert!(grouped.calls.len() >= 2);
+        assert!(!grouped.defs_decls.is_empty());
+
+        let incoming = group_incoming_calls(&usages.items);
+        let caller_names: Vec<&str> = incoming.callers.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(caller_names.contains(&"PacketHandler::OnLogin"));
+        assert!(caller_names.contains(&"PacketHandler::OnChat"));
+
+        // 4) 정의↔선언 오가기 및 클래스 정의 위 → lookup.here로 참조 찾기 전환
+        let (on_login_line, on_login_col) =
+            find_pos(&cpp_text, "void PacketHandler::OnLogin", "OnLogin");
+        let lk_def = index
+            .lookup(&cpp_rel, &cpp_text, on_login_line, on_login_col)
+            .unwrap();
+        match resolve_goto_decision(&lk_def, &cpp_rel, on_login_line) {
+            GotoDecision::Jump(sym) => {
+                assert_eq!(normalize_rel_path(&sym.path), "src/net/PacketHandler.h");
+                assert!(!sym.is_definition);
+            }
+            other => panic!("정의에서 선언으로 이동해야 함: {other:?}"),
+        }
+
+        let (cls_line, cls_col) =
+            find_pos(&h_text, "class GAME_API PacketHandler", "PacketHandler");
+        let lk_cls = index.lookup(&h_rel, &h_text, cls_line, cls_col).unwrap();
+        match resolve_goto_decision(&lk_cls, &h_rel, cls_line) {
+            GotoDecision::FallbackToUsages(Some(here)) => {
+                assert_eq!(here.name, "PacketHandler");
+            }
+            other => panic!("클래스 정의 위에서는 here로 참조 찾기 전환이어야 함: {other:?}"),
+        }
+
+        // 5) 지역 변수(SymbolKind::Local) 정의 이동 & 선언 위 참조 찾기
+        let (local_use_line, local_use_col) = find_pos(&cpp_text, "result.playerId =", "result");
+        let lk_local = index
+            .lookup(&cpp_rel, &cpp_text, local_use_line, local_use_col)
+            .unwrap();
+        let local_sym = match resolve_goto_decision(&lk_local, &cpp_rel, local_use_line) {
+            GotoDecision::Jump(sym) => sym,
+            other => panic!("지역 변수 선언으로 바로 이동해야 함: {other:?}"),
+        };
+        assert_eq!(local_sym.kind, SymbolKind::Local);
+        let local_usages = index.usages_of(&local_sym);
+        assert!(local_usages.items.len() >= 4);
+
+        // 6) `.ide/macros.txt` 생성 → `DECLARE_PACKET(struct 1)` + `END_PACKET()` 저장 → 재색인 → `CS_Login` F12
+        let macros_path = MacroRules::ensure_file(&project).unwrap();
+        assert!(macros_path.exists());
+        let mut macro_text = std::fs::read_to_string(&macros_path).unwrap();
+        macro_text.push_str("\nDECLARE_PACKET(struct 1)\nEND_PACKET()\n");
+        std::fs::write(&macros_path, macro_text).unwrap();
+
+        let (new_rules, new_warns) = MacroRules::load(&project).unwrap();
+        assert!(new_warns.is_empty(), "매크로 경고 없음 기대: {new_warns:?}");
+        index.set_rules(new_rules);
+        index.build(|_, _| {});
+
+        let (pkt_line, pkt_col) = find_pos(&cpp_text, "const CS_Login& packet", "CS_Login");
+        let lk_pkt = index
+            .lookup(&cpp_rel, &cpp_text, pkt_line, pkt_col)
+            .unwrap();
+        let pkt_sym = match resolve_goto_decision(&lk_pkt, &cpp_rel, pkt_line) {
+            GotoDecision::Jump(sym) => sym,
+            other => {
+                panic!("CS_Login은 Packets.h의 DECLARE_PACKET 줄로 바로 이동해야 함: {other:?}")
+            }
+        };
+        assert_eq!(normalize_rel_path(&pkt_sym.path), "src/net/Packets.h");
+        assert!(pkt_sym.from_macro);
+
+        // 7) 구조(outline) + 활성 커서 항목 강조
+        let outline = index.outline(&h_rel, &h_text);
+        assert!(outline.iter().any(|i| i.symbol.name == "PacketHandler"));
+        let (decl_login_line, _) = find_pos(&h_text, "void OnLogin", "OnLogin");
+        let active_ix = active_outline_index(&outline, decl_login_line).unwrap();
+        assert_eq!(outline[active_ix].symbol.name, "OnLogin");
+
+        // 8) 헤더↔소스 전환
+        let h_pairs = counterparts(&file_index, &h_rel);
+        assert_eq!(
+            h_pairs.first().map(|p| normalize_rel_path(p)).as_deref(),
+            Some("src/net/PacketHandler.cpp")
+        );
+        let cpp_pairs = counterparts(&file_index, &cpp_rel);
+        assert_eq!(
+            cpp_pairs.first().map(|p| normalize_rel_path(p)).as_deref(),
+            Some("src/net/PacketHandler.h")
+        );
+
+        // 9) 비교 탭 "바뀐 함수" 칩 파이프라인 (ReviewRepo 패치 → extract_changed_line_ranges → symbols_in_lines)
+        let repo = ReviewRepo::open(&project).unwrap();
+        let loaded = text::load(&project.root().join(&cpp_rel)).unwrap();
+        let edited = loaded.text.replace(
+            "result.playerId = result.result == 0 ? session_.Id() : 0;",
+            "result.playerId = result.result == 0 ? session_.Id() : 0; // 4단계 변경",
+        );
+        assert_ne!(edited, loaded.text);
+        text::save(&project.root().join(&cpp_rel), &edited, &loaded.format).unwrap();
+        index.update_file(&cpp_rel);
+
+        let changes = repo.changes().unwrap();
+        let patch = repo
+            .file_patch(&changes, &cpp_rel, default_diff_options())
+            .unwrap();
+        let ranges = extract_changed_line_ranges(&patch.patch);
+        assert!(!ranges.is_empty());
+        let changed_syms = index.symbols_in_lines(&cpp_rel, &edited, &ranges);
+        assert!(
+            changed_syms
+                .iter()
+                .any(|s| s.qualified_name() == "PacketHandler::OnLogin"),
+            "바뀐 함수에 PacketHandler::OnLogin이 잡혀야 함: {changed_syms:?}"
+        );
+    }
+
+    #[test]
+    fn computes_top_third_scroll_y_for_jumped_lines() {
+        use super::compute_target_scroll_y;
+
+        // 줄 높이 20px, 화면 높이 600px (30줄), 현재 맨 위(scroll_y = 0)
+        // 이미 안전 구간(상단 15%~85%, 즉 90px~510px) 안인 10번 행(200px)이면 이동 안 함
+        assert_eq!(compute_target_scroll_y(10, 20.0, 600.0, 0.0, false), None);
+
+        // force_recenter=true(새 파일 열기 직후)이면 안전 구간 안이어도 상단 1/3(200px)에 맞춤
+        // 10번 행(200px) → desired_top = 0 → scroll_y = 0.0
+        assert_eq!(
+            compute_target_scroll_y(10, 20.0, 600.0, 0.0, true),
+            Some(0.0)
+        );
+
+        // 화면 밖 50번 행(1000px)으로 점프 → desired_top = 1000 - 200 = 800 → scroll_y = -800.0
+        assert_eq!(
+            compute_target_scroll_y(50, 20.0, 600.0, 0.0, false),
+            Some(-800.0)
+        );
+
+        // 맨 아래 가장자리 근처(28번 행 = 560px > 510px)여도 상단 1/3으로 재배치
+        assert_eq!(
+            compute_target_scroll_y(28, 20.0, 600.0, 0.0, false),
+            Some(-360.0)
+        );
+
+        // 파일 맨 위쪽(2번 행 = 40px)으로 점프하면 음수가 되지 않고 0.0으로 클램프
+        assert_eq!(
+            compute_target_scroll_y(2, 20.0, 600.0, -500.0, false),
+            Some(0.0)
+        );
     }
 }

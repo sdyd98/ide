@@ -4,6 +4,180 @@
 
 ---
 
+## 2026-12-02 · Claude · 4단계 실제 창 확인, main에 합침
+
+- 첫 검토(`docs/review-stage4-ui-claude.md`): 6장 완료 기준을 샘플 복사본 실제 창에서 한글 입력 상태로 확인. 한글 입력 상태에서 편집기의 ⌥ 단축키가 글자로 들어가는 문제(1번)를 찾음.
+- 1번은 GPUI `gpui-pre-macos`를 한 줄 고친 사본(`vendor/gpui-pre-macos`, `[patch.crates-io]`)으로 해결 (사용자 결정, `docs/decisions.md`, `vendor/README.md`).
+- 검토 반영 뒤 다시 확인 (한글 입력 상태): `⌥O` cpp↔h 왕복, `⌥\`, `⇧⌥F`, `⌥3` 정상이고 글자 안 들어감. 비교 탭 칩 → 함수 → `⌘-`로 비교 탭 복귀, `⇧⌘-`로 다시 함수. 이동한 줄이 화면 위쪽 1/3에 옴. 심볼로 이동 목록에서 ↓를 눌러도 선택이 보이게 따라 스크롤. 모두 정상.
+- 검사: macOS·Windows(winbox) 둘 다 fmt·clippy·전체 테스트 통과 (ide-app 58, ide-core 66/65 + 1 ignored).
+- 사용자 결정으로 `main`에 합침. 작업 브랜치와 `.worktrees/engine`은 지움.
+- 남은 확인: Windows 실제 창 전부(한글 입력 상태의 Alt 단축키 포함), 마우스 4·5번 버튼 뒤로/앞으로, 늦은 결과 버리기(3번)·찾기 창 로딩(4번)은 테스트와 코드로만 확인.
+- 미뤄 둔 것: 1단계 단축키 중 Rider와 다른 것(파일로 이동, 프로젝트 창 등) 맞추기 ("나중에 따로").
+
+---
+
+## 2026-12-01 · Antigravity · 4단계 화면 검토 반영(2~9번) (`stage4-ui` 브랜치)
+
+### 한 일 (`docs/review-stage4-ui-claude.md` 2~9번 수정, 1번·`Cargo.toml`·`Cargo.lock`·`ide-core` 미수정)
+- **2번 [중요] 비교 탭 뒤로/앞으로 기록 (`nav_history.rs`, `editor.rs`, `main.rs`)**:
+  - `NavLocation`을 `File { path, line, col }` / `Diff { relative_path }` 열거형으로 확장하고, `EditorWorkspace::active_nav_location`과 `activate_diff_tab` 추가.
+  - 비교 탭에서 `"바뀐 함수"` 칩 클릭·줄 클릭·다른 파일 열기·비교 탭 열기 시 출발 비교 탭을 `NavHistory`에 기록하고, 비교 탭에서 `⌘-`를 눌러도 앞으로 스택에 현재 비교 탭이 들어가도록 수정.
+  - 뒤로/앞으로 복귀 시 열려 있는 비교 탭을 활성화하고, 닫혔더라도 `changeset`에 남아 있으면 다시 열며, 검토 완료로 사라졌으면 원본 파일을 열도록 처리.
+- **3번 [중요] 늦게 도착한 정의/사용처 결과 방어 (`main.rs`)**:
+  - `goto_generation`과 `usages_popup_generation` 세대를 도입하고 요청 시점의 활성 파일·커서(`origin_loc`/`origin_nav`)를 저장해 `should_apply_cursor_request`로 검증.
+  - `F12`/`⌘+클릭`, `⇧F12`/`⌥⌘F`의 `lookup`, `⇧⌥F` 사용처 팝업의 `usages_of` 결과가 늦게 도착했을 때 요청 세대가 바뀌었거나(새 요청·편집·이동·팝업 열기), 빠른 열기가 떠 있거나, 활성 탭·커서가 달라졌으면 적용하지 않고 버린다(`⇧⌥F`의 자체 `"찾는 중…"` 안내도 함께 정리).
+- **4번 찾기 창 `"검색 중…"` 멈춤 방지 (`main.rs`)**:
+  - 하단 찾기 창용 `find_panel_generation`과 커서 옆 사용처 팝업용 `usages_popup_generation`을 분리해 `⇧F12` 직후 `⇧⌥F`를 눌러도 찾기 창 결과가 버려져 `loading_name`이 남지 않도록 수정(`OpenInFindPanel` 시에도 `find_panel_generation` 증가).
+- **5번 비교 탭 `"바뀐 함수"` 디스크 텍스트 통일 (`main.rs`)**:
+  - `compute_diff_changed_symbols`가 미저장 열린 버퍼 대신 패치와 같은 기준인 디스크 파일(`text::load`)을 읽어 `symbols_in_lines`에 넘기도록 수정.
+- **6번 헤더↔소스 다중 후보 커서 유지 (`main.rs`, `editor.rs`)**:
+  - `SymbolPopupEvent::SelectFile`에서 `navigate_to_location(path, 1, 0)` 대신 `open_file_in_editor`를 호출해 이미 열린 탭의 커서 위치를 유지. `on_switch_header_source`도 `active_caret_anchor`로 본문 복사 없이 팝업 위치만 읽도록 정리.
+- **7번 팝업 키보드 스크롤 추적 (`quick_open.rs`, `symbol_popup.rs`)**:
+  - `QuickOpenModal`과 `SymbolPopup`에 `ScrollHandle`을 붙이고 각 행(섹션 헤더·배너 포함)을 스크롤 컨테이너(`#quick-open-list`, `#symbol-popup-list`)의 직계 자식(`.flex_shrink_0()`)으로 평탄화.
+  - `↑↓` 이동, `⌥\` 처음 열기/비동기 `outline` 주입 시 미리 고른 현재 커서 항목, `show_uncertain` 토글 시 모두 `scroll_to_item`으로 선택 행이 목록 안에 보이도록 추적.
+- **8번 [성능] 구조 창 지연 파싱 및 커서 이동 무복사 (`editor.rs`, `main.rs`)**:
+  - 본문 텍스트를 복사하지 않는 `EditorWorkspace::active_file_meta` 추가 및 `outline_dirty`·`is_structure_visible` 도입.
+  - 구조 창(`LeftTool::Structure`)과 파일 멤버 팝업(`⌥\`)이 모두 닫혀 있으면 탭 전환·커서 이동·편집·심볼 색인 완료 시 `outline_dirty`만 표시하고 버퍼 복사·250ms `outline` 파싱을 생략, 창이나 `⌥\`를 열 때 한 번만 파싱해 캐시 공유. 구조 창이 열려 있을 때도 커서만 움직이면 `set_cursor_line`만 갱신.
+- **9번 이동한 줄 화면 위쪽 1/3 정렬 (`editor.rs`)**:
+  - `compute_target_scroll_y`·`recenter_editor_row` 추가. `jump_to_location`에서 대상 줄이 현재 화면 안전 구간(상단 15%~75%) 밖이거나 새로 연 탭이면 `display_map().buffer_line_to_display_row` + `set_scroll_y_f64`로 화면 위쪽 1/3에 맞춤(첫 레이아웃 전 새 탭은 `on_next_frame`에서 커서가 그대로일 때만 재정렬).
+- 검토 문서 `docs/review-stage4-ui-claude.md`를 수정 커밋에 함께 포함.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 58개 전체 통과 (신규 단위 테스트 5개 추가: 비교 탭 `NavHistory` 왕복, `should_apply_cursor_request` 지연 결과 거절, `QuickOpenModal` 섹션 헤더 건너뛴 스크롤 인덱스, `SymbolPopup` 다른 클래스 배너 포함 스크롤 인덱스, `compute_target_scroll_y` 위쪽 1/3 스크롤 계산)
+- `cargo test -p ide-core` 66개 전체 통과 (ignored 1개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`crates/ide-core`·`crates/herdr-client` 미수정, `samples/game-server/.ide` 미생성 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- 1번(한글 입력 상태 `⌥` 단축키)은 안내대로 손대지 않음(Claude가 `vendor/` + `Cargo.toml`로 별도 처리).
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: 1번(`vendor/gpui-pre-macos` 패치 및 `docs/decisions.md` 기록) 처리 후, 실제 창에서 이번 2~9번 수정(비교 탭 칩 → `⌘-`/`⇧⌘-` 복귀, `⌥\`/`⇧⌥F` 키보드 스크롤, `⌥⌘;` 이동 후 위쪽 1/3 정렬, `⇧F12` 직후 `⇧⌥F` 찾기 창 로딩 해제)과 Windows 실기 확인.
+
+---
+
+## 2026-12-01 · Antigravity · 4단계 엔진 병합 및 화면 통합 (`stage4-ui` 브랜치)
+
+### 한 일
+- `stage4-engine`(`c65be94`)을 `stage4-ui`에 병합(`d0ccebd`, `docs/handoff.md` 양쪽 기록 유지)해 `ide-core::symbols` 실구현과 연결.
+- 엔진 인계 사항 반영 및 실제 동작 검증 중 발견한 점 수정 (`crates/ide-app`만 수정):
+  - **심볼 검색 60ms 디바운스 (`quick_open.rs`)**: `GoToSymbol`·`GoToClass`·`SearchEverywhere`에서 타이핑(`InputEvent::Change`) 시 백그라운드 `SymbolIndex::search` 호출 전 60ms 디바운스 + 세대 번호 취소 적용(처음 열기·색인 완료 직후는 즉시 검색).
+  - **정의+선언 중복 후보 정리 (`symbols_ui.rs`, `main.rs`)**: `dedup_targets_preferring_definitions` 추가. `PacketHandler::OnLogin` 안 `Send(...)`처럼 사용처 `lookup`이 같은 심볼의 정의(`.cpp`)와 선언(`.h`)을 함께 돌려줄 때 선택 팝업을 띄우지 않고 정의로 바로 이동하며, `ambiguous` 선택 팝업에서도 각 클래스당 정의 1건씩만 보여 주도록 정리.
+  - **`Lookup::here` & `SymbolKind::Local` 통합 확인**: 선언·정의 위에서 반대쪽이 비었을 때(`class GAME_API PacketHandler`, 지역 변수 선언 등) `lookup.here`로 바로 `usages_of`를 부르도록 연동 검증.
+  - **4단계 엔진-화면 통합 테스트 (`editor.rs`)**: `samples/game-server` 임시 복사본(원본 샘플에 `.ide/` 미생성)으로 매크로 설정 없이 `class GAME_API PacketHandler` 자동 인식 → `OnLogin` 안 `Send(...)` F12 단일 정의 이동(`PacketHandler::Send`, `Session::Send` 아님) → `PacketHandler::Send` 참조 찾기(`hidden_other_class >= 1`, `group_usages` 4묶음, `group_incoming_calls` `OnLogin`/`OnChat` 호출자 묶음) → 정의↔선언 오가기 및 `class` 정의 `lookup.here` 참조 전환 → `SymbolKind::Local` 지역 변수 정의·참조 → `.ide/macros.txt`에 `DECLARE_PACKET(struct 1)`+`END_PACKET()` 추가·재색인 후 `CS_Login` → `Packets.h` 이동 → `outline`+`active_outline_index` → `PacketHandler.h`↔`.cpp` 전환 → `ReviewRepo` 패치 + `extract_changed_line_ranges` + `symbols_in_lines` 비교 탭 "바뀐 함수" 칩 파이프라인까지 전 과정 검증(`stage4_end_to_end_symbols_navigation_usages_macros_and_diff_chips_on_temp_sample`).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 53개 전체 통과
+- `cargo test -p ide-core` 66개 전체 통과 (ignored 1개: `perf_with_large_generated_file`)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `samples/game-server`에 `.ide/` 미생성, 병합 외 `crates/ide-core`·`crates/herdr-client`·`Cargo.toml` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- macOS 실제 창에서 `⌥O`/`⌥\`/`⌥3`/`⇧⌥F`가 한글 입력 상태와 에디터 입력보다 먼저 잡히는지 확인.
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `stage4-ui`에서 실제 창을 띄워(`samples/game-server` 복사본 권장) 6장 완료 기준 확인:
+  1. 상태바 심볼 색인 진행률(`심볼 색인 중 N/M`) 및 매크로 설정 없이 `class GAME_API PacketHandler` 인식
+  2. `PacketHandler::OnLogin` 안 `Send(...)`에서 `F12` / `⌘+클릭` → `PacketHandler::Send` 정의로 바로 이동
+  3. `PacketHandler::Send` 참조 찾기(`⇧F12`), 사용처 팝업(`⇧⌥F` → `"찾기 창으로 열기"`), 호출하는 곳(`⌥⌘F`, `OnLogin`/`OnChat` 묶음, `"다른 클래스의 같은 이름 N건은 뺐어요"`)
+  4. `⇧` 두 번 → `"매크로 목록 열기"` → `.ide/macros.txt`에 `DECLARE_PACKET(struct 1)`·`END_PACKET()` 저장 → 재색인 후 `CS_Login`에서 `F12` → `Packets.h` 이동
+  5. 구조 창(`⌥⌘T`), 파일 멤버 팝업(`⌥\`), 심볼로 이동(`⌥⌘;`), 클래스로 이동(`⌥⌘K`), 헤더↔소스(`⌥O`), 뒤로/앞으로(`⌘-`/`⇧⌘-`, 마우스 4·5번 버튼), 비교 탭 `"바뀐 함수"` 칩(클릭 이동 / 우클릭·돋보기 참조 찾기)
+  6. macOS 한글 입력 상태에서 `⌥` 단축키 동작 확인.
+
+---
+
+## 2026-12-01 · Antigravity · 4단계 화면 (`stage4-ui` 브랜치)
+
+### 한 일 (`docs/stage4-contract.md` 4장·5장 전체 구현, `bf293a1` `Local`/`here` 반영)
+- **단축키 (`crates/ide-app/src/keymap.rs`)**:
+  - 5장 사용자 Rider 키 구성 전부 등록 (`F12`, `⇧F12`, `⇧⌥F`, `⌥⌘F`, `⌥\`, `⌥⌘T`, `⌥⌘;`, `⌥⌘K`, `⌥O`, `⌘-`, `⇧⌘-`, `⌥3` 및 Windows `Ctrl`/`Alt` 대응, `OpenMacroRules`).
+  - GPUI(`gpui-pre-macos` / `gpui-pre-windows`)가 US 자판에서 `Shift+-`를 `key="_"`(`shift=false`)로 전달하므로 `NavigateForward`는 `cmd-_`+`cmd-shift--`(Windows `ctrl-_`+`ctrl-shift--`) 둘 다 등록.
+  - macOS `⌥` 조합은 `gpui-pre-macos`가 `NSTextInputContext`보다 먼저 키 바인딩을 가로채므로 `⌥O`/`⌥\`/`⌥3`/`⇧⌥F`가 글자 입력(`ø` 등)보다 먼저 동작하도록 구성(실제 창에서 한글 입력 상태 포함 확인 필요).
+- **색인 시작·증분 갱신·매크로 목록 (`crates/ide-app/src/main.rs`)**:
+  - 프로젝트 열기 시 `SymbolIndex::new` → 백그라운드 `MacroRules::load` → `set_rules` → `build` 실행. 진행률은 50ms 간격으로 스로틀해 상태바에 `"심볼 색인 중 {done}/{total}"` 표시.
+  - `FileEvent`(`Changed`/`Created`/`Removed`)와 파일 저장 시 C/C++ 파일만 250ms 모아 백그라운드 `update_file`/`remove_file`.
+  - 명령 `"매크로 목록 열기"`(어디서나 검색 명령 섹션 및 구조 창 상단 버튼) → `MacroRules::ensure_file` 후 탭으로 열기. `.ide/macros.txt` 저장 시 `MacroRules::load` → `set_rules` → 전체 `build` 재실행, 잘못된 줄 경고는 상단 닫기 가능한 경고 막대와 상태 안내로 표시.
+- **정의로 이동 (`F12`, `⌘/Ctrl+클릭`) & 커서 옆 팝업 (`crates/ide-app/src/editor.rs`, `symbol_popup.rs`, `symbols_ui.rs`)**:
+  - `lookup`은 UTF-8 바이트 열(`RopeExt::offset_to_point`)로 백그라운드 호출. 후보 1개면 바로 이동, 여럿이면 커서 옆 정의 선택 팝업(이름·종류·`파일:줄`), 없으면 `"정의를 찾지 못했어요"`, `on_declaration`이고 반대쪽이 없으면 `lookup.here`(없으면 `outline` 보강)로 참조 찾기 전환.
+  - **`DefinitionProvider` 검토 결과**: `gpui-base`의 `DefinitionProvider`는 `lsp-types` 직접 의존이 필요하고 hover 완료 전 즉시 클릭이 무시되며 `locations.first()`로만 이동한다. 대신 에디터 텍스트 영역에서 `on_mouse_down`→`on_mouse_up`(4px 미만 이동, `modifiers.secondary`)으로 직접 `⌘/Ctrl+클릭`을 처리해 즉시 클릭·복수 후보 팝업·참조 찾기 전환·뒤로/앞으로 기록을 모두 지원하고 `Cargo.toml`을 건드리지 않았다.
+  - 에디터 우클릭 메뉴에도 `정의로 이동`, `참조 찾기`, `호출하는 곳`, `헤더↔소스 전환` 추가.
+- **참조 찾기 (`⇧F12`), 사용처 팝업 (`⇧⌥F`), 호출하는 곳 (`⌥⌘F`), 찾기 창 (`⌥3`) (`crates/ide-app/src/find_panel.rs`, `symbol_popup.rs`)**:
+  - 하단 `BottomTool::Find` 도구 창 구현. `ambiguous`면 커서 옆 대상 선택 팝업 후 `usages_of` 백그라운드 실행.
+  - 참조 전체 모드: `호출` / `정의·선언` / `그 밖의 사용` / `확실하지 않음`(기본 접힘) 4묶음 + 상단 `"다른 클래스의 같은 이름 N건은 뺐어요"` 배너 + `파일:줄 · 함수 이름 · 줄 미리보기`.
+  - 호출하는 곳 모드: `UsageKind::Call`만 `container`(부른 함수)별로 묶어 표시, 헤더에서 `[참조 전체]`/`[호출하는 곳]` 전환·다시 찾기 지원.
+  - 사용처 팝업(`⇧⌥F`): 커서 근처(`prepaint_caret_geometry` 기반, 창 경계 클램핑)에 표시, `↑↓`+`Enter` 이동, `"찾기 창으로 열기"` 버튼으로 하단 찾기 창에 그대로 옮김.
+- **구조 도구 창 (`⌥⌘T`) + 파일 멤버 팝업 (`⌥\`) (`crates/ide-app/src/structure_panel.rs`, `quick_open.rs`)**:
+  - 왼쪽 막대 `LeftTool::Structure` 자리표시를 `Entity<StructurePanel>`로 교체. `depth` 들여쓰기, Visual Assist 색감 종류 아이콘(`SymbolKind::Local` 포함), 현재 커서 줄의 가장 안쪽 항목 강조, 클릭 이동·우클릭/버튼 참조 찾기, 탭 전환 즉시/편집 250ms 디바운스 갱신.
+  - `⌥\` 팝업은 활성 파일의 `outline`을 퍼지 거르기(빈 검색어에서는 중첩 유지 + 현재 커서 항목 미리 선택).
+- **심볼로 이동 (`⌥⌘;`), 클래스로 이동 (`⌥⌘K`), 어디서나 검색 (`⇧` 두 번) (`crates/ide-app/src/quick_open.rs`)**:
+  - `QuickOpenMode`에 `GoToSymbol` (`SymbolFilter::All`), `GoToClass` (`SymbolFilter::Types`), `FileStructure` 추가. `SymbolIndex::search`는 세대 번호와 함께 백그라운드 실행.
+  - `SearchEverywhere`에 `파일` 아래 `심볼`·`명령`(`매크로 목록 열기`, `심볼 다시 색인`, `헤더↔소스 전환`) 묶음 추가.
+- **헤더↔소스 전환 (`⌥O`) & 뒤로/앞으로 (`⌘-` / `⇧⌘-`, 마우스 4·5번 버튼) (`crates/ide-app/src/nav_history.rs`, `main.rs`)**:
+  - `counterparts` 결과가 1개면 즉시 전환, 여럿이면 커서 옆 후보 선택 팝업.
+  - `NavHistory`(최대 100개)로 정의·참조·구조·심볼·헤더↔소스·비교 탭 이동 기록, 키보드(`⌘-`/`⇧⌘-`)·마우스 `Navigate(Back/Forward)`·툴바 `←`/`→` 버튼 지원.
+- **비교 탭 "바뀐 함수" 칩 (`crates/ide-app/src/editor.rs`, `symbols_ui.rs`)**:
+  - C/C++ 비교 패치에서 수정 측 바뀐 줄 범위를 뽑아 백그라운드 `symbols_in_lines` 호출 → 비교 탭 헤더 아래 `"바뀐 함수"` 칩 막대 표시. 클릭 시 해당 함수로 이동, 우클릭 또는 칩 옆 돋보기 버튼으로 그 함수의 참조 찾기 실행.
+- 4단계 추가 Lucide 아이콘 16종을 `ExtraIcons`에 등록하고 전체 60개 아이콘 SVG 로드 테스트 통과.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 52개 전체 통과 (신규 단위 테스트 13개: 4단계 단축키 특수기호 파싱, `NavHistory` 뒤로/앞으로/중복/상한, `resolve_goto_decision` `here`/`on_declaration`, `active_outline_index`, `extract_changed_line_ranges`, `byte_col_to_char_col`, `group_usages` 4묶음, `group_incoming_calls` `container` 묶음, `compute_popup_position` 뷰포트 클램핑, `filter_commands` 한/영 검색, `filter_outline_items`, `is_macro_rules_path`, 아이콘 60개 SVG 로드)
+- `cargo test -p ide-core` 49개 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- GPUI `observe*`/`subscribe*` 콜백 규칙 전수 점검 완료, `crates/ide-core`·`crates/herdr-client`·`Cargo.toml` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `stage4-engine` 실구현 연동 동작 (현재 `stage4-ui`의 `ide-core::symbols`는 `todo!()` 뼈대 상태이며, 샌드박스 제한으로 Metal 창·`herdr-client` Unix 소켓 테스트 실행 불가).
+- macOS 실제 창에서 `⌥O`/`⌥\`/`⌥3`/`⇧⌥F`가 한글 입력 상태와 에디터 입력보다 먼저 잡히는지 확인.
+- Windows 실기 확인.
+
+### 엔진(`stage4-engine`) 쪽 참고
+- `bf293a1`의 `SymbolKind::Local`, `Lookup::here`까지 모두 반영해 연결했습니다.
+- `SymbolIndex::lookup`과 `open_file_at_location` 모두 약속대로 1-based 줄 / 0-based UTF-8 바이트 열 기준으로 연결했습니다.
+- 질문이나 계약 변경 요청 사항은 없습니다.
+
+### 다음 할 일
+1. Claude가 `stage4-engine` 완료 후 알려 주면 `stage4-ui`에 `git merge stage4-engine`으로 병합하고, 임시 `samples/game-server` 복사본 기준 4단계 엔진-화면 통합 테스트 추가·확인.
+2. 실제 창에서 `samples/game-server`로 6장 완료 기준(`PacketHandler::OnLogin` 안 `Send` F12 / 참조 찾기 / `CS_Login` F12 / `GAME_API` 자동 인식 / `PacketHandler.h`↔`.cpp` / 비교 탭 "바뀐 함수" 칩 / `⌥` 단축키 + 한글 입력 / `⌘-`·`⇧⌘-` 뒤로·앞으로)을 확인.
+
+---
+
+## 2026-12-01 · Claude · 4단계 엔진 (`stage4-engine` 브랜치)
+
+### 한 일 (`crates/ide-core/src/symbols.rs`, 약속 문서 3장 전부)
+- 매크로 지우기: 자동(`class GAME_API Foo`) + `.ide/macros.txt` (이름 / 괄호까지 / n번째 값을 심볼로). 같은 길이 공백으로 바꿔 줄·열 유지. 전처리 줄·주석·문자열은 건드리지 않는다.
+- 색인: 여러 스레드로 전체 색인(진행 콜백), `update_file`/`remove_file`, 색인 중에도 질의 가능, `build`를 다시 부르면 예전 것은 버린다.
+- `lookup`: 한정 이름(`A::f`), 멤버 접근(매개변수·지역 변수·멤버 변수 선언으로 받는 쪽 타입을 찾음, 스마트 포인터 안쪽 포함), 감싼 클래스로 후보를 좁힌다. 정의↔선언 오가기, 지역 변수·매개변수(`Local`). 클래스 정의 위에서는 앞선 선언으로 가지 않는다 (약속 문서 2장에 한 줄 추가).
+- `usages_of`: 단어로 파일을 고르고 구문 노드로 호출/정의/선언/사용 분류. 다른 클래스의 같은 이름은 빼고 개수만. 받는 쪽 타입을 모르면(`auto`) `sure: false`.
+- `outline`, `search`(타입만 걸러 보기, 정의를 대표로 한 항목), `symbols_in_lines`, `counterparts`.
+
+### 확인한 것
+- macOS·winbox 둘 다: fmt, clippy(경고 0), `cargo test --workspace` 통과. 새 테스트 17개 (약속 문서 6장 완료 기준 전부 포함).
+- 성능 (release, 10만 줄 생성 파일 포함, macOS / Windows): 보통 파일 다시 색인 0.5 / 0.7ms, 정의 찾기 7 / 15ms, 참조 찾기 7 / 15ms, 검색 2~30 / 2~56ms, 전체 색인 0.4 / 0.8초. 10만 줄 파일 하나를 다시 색인하거나 그 안 이름의 참조를 찾을 때는 0.4~0.9초 (파싱 시간). 재는 법: `cargo test -p ide-core --release perf_with_large_generated_file -- --ignored --nocapture`
+
+### 화면 쪽 참고
+- 모두 블로킹. `search`는 넓은 검색어에서 수십 ms라 입력마다 백그라운드 + 디바운스 권장.
+- `lookup`의 `here`: 선언 위에서 `targets`가 비면 이걸로 `usages_of`.
+- 매크로 규칙 없이도 `class GAME_API Foo`는 잡힌다. 샘플에서 `CS_Login` 같은 패킷까지 보려면 샘플 복사본의 `.ide/macros.txt`에 `DECLARE_PACKET(struct 1)`과 `END_PACKET()`을 적는다.
+
+### 다음 할 일
+- Antigravity: `stage4-engine`을 `stage4-ui`에 합쳐 실제 연결.
+- Claude: 화면이 붙으면 실제 창으로 완료 기준 확인 (샘플 복사본).
+
+---
+
 ## 2026-12-01 · Claude · 4단계 약속 (`main`)
 
 ### 한 일
