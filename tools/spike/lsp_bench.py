@@ -1,11 +1,13 @@
 """clangd 시험: 색인 시간, 파일 열기, 심볼 검색, 참조, 호출 관계, 정의(지역 변수 포함) 속도와 정확도.
-사용: python lsp_bench.py <프로젝트 루트> <clangd.exe> [restart]
+사용: python lsp_bench.py <프로젝트 루트> <clangd.exe> <내 코드 폴더,쉼표로> [restart]
+  예: python lsp_bench.py C:/work/gs clangd.exe Server,Core
 이름은 출력하지 않고 시간·건수만 낸다."""
 import json, os, re, subprocess, sys, threading, time
 
 root, clangd = sys.argv[1], sys.argv[2]
-mode = sys.argv[3] if len(sys.argv) > 3 else 'fresh'
-MINE = ('GameServer', 'ServerCore', 'LoginServer', 'DummyClient')
+# 시험 대상("내 코드") 폴더. 프로젝트 루트 아래 이름, 라이브러리 폴더는 넣지 않는다.
+MINE = tuple(d for d in sys.argv[3].split(',') if d)
+mode = sys.argv[4] if len(sys.argv) > 4 else 'fresh'
 
 
 def uri(path):
