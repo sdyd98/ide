@@ -4,6 +4,175 @@
 
 ---
 
+## 2026-12-02 · Claude · Rider 화면 맞추기 확인, main에 합침
+
+- 1~3차(`9313ad9`, `8df0925`, `6fe3738`)를 맥 실제 창에서 맥 Rider 화면과 같은 1920×1080·1배로 나란히 재서 확인: 둥근 섬(반지름 약 6~8)·틈 5·제목 줄 42·탭 줄 40, 회색 막대 버튼, "솔루션 ▾" 머리글, 제목 줄 순서와 프로젝트 색, 아래 도구 창 전체 폭, 합자 꺼짐. 색은 Rider와 같은 값.
+- 검사: macOS·Windows(winbox) fmt·clippy·전체 테스트 통과 (ide-app 73, ide-core 74/73 + 4 ignored), winbox 릴리스 빌드.
+- 사용자 결정으로 `main`에 합침. `rider-ui`, `rider-ui-engine` 브랜치와 `.worktrees/engine`은 지움.
+- 남은 것: 편집기 글꼴 크기(지금 Windows Rider 값 17, 맥 Rider는 기본 13 — 사용자는 글꼴보다 패널 모양이 중요하다고 함), 아래 도구 창 처음 높이, Windows 최대화 빈 띠(E-1, gpui-pre-windows 쪽), Windows 실제 창 비교(사용자가 PC를 쓰지 않을 때).
+- 다음: Antigravity가 `stage5-ui`에서 5단계 빌드 화면 (`docs/stage5-contract.md` 4장, 엔진은 `stage5-engine` 완료).
+
+---
+
+## 2026-12-02 · Antigravity · Rider 화면 맞추기 3차 — 아래 도구 창 전체 폭·제목 줄 프로젝트 색 그라데이션 (`rider-ui` 브랜치)
+
+### 한 일 (`docs/rider-ui-contract.md` 3장 H 1~2번 반영, `crates/ide-app`만 수정 + `docs/rider-ui-contract.md` 함께 커밋)
+- **H-1. 아래 도구 창 전체 폭 배치 (`main.rs`)**:
+  - 분할 계층을 `h_resizable(왼쪽 | v_resizable(편집기 / 아래) | 오른쪽)`에서 **`v_resizable(h_resizable(왼쪽 | 편집기 | 오른쪽) / 아래)`**로 반전.
+  - 아래 도구 창(찾기·문제·지시·빌드)이 열리면 왼쪽 막대 바로 옆부터 오른쪽 막대 앞까지 전체 폭으로 깔리고, 왼쪽 프로젝트 창과 오른쪽 에이전트 창 모두 아래 도구 창 위(`ISLAND_GAP` 5px/3px 틈)에서 끝나도록 맞춤.
+- **H-2. 제목 줄 왼쪽 프로젝트 색 그라데이션 (`theme.rs`, `main.rs`)**:
+  - `theme::mix_rgb`와 `theme::title_bar_project_gradient(chip_color)` 추가: 프로젝트 칩 색(`ACCENT`)을 바깥 바탕(`#26282C`)에 22% 섞은 은은한 색에서 출발해 왼쪽 끝(`0.0`)에서 약 1/3 폭(`0.34`)까지 `90°` 수평 선형 그라데이션으로 `#26282C`에 자연스럽게 녹아들게 적용(열린 프로젝트가 없으면 단색 `#26282C`).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 73개 전체 통과 (`title_bar_gradient_blends_chip_color_over_canvas_bg` 신규 추가)
+- `cargo test -p ide-core` 74개 전체 통과 (ignored 4개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 제한).
+- macOS·Windows 실제 창에서 아래 도구 창 전체 폭 배치 및 제목 줄 왼쪽 1/3 그라데이션 육안 확인.
+
+### 다음 할 일
+- Claude: macOS·winbox 실제 창에서 3장 H 두 항목(아래 도구 창이 프로젝트·에이전트 창 아래 전체 폭으로 깔리는지, 제목 줄 왼쪽 1/3 프로젝트 색 그라데이션 자연스러움) 확인.
+
+---
+
+## 2026-12-02 · Antigravity · Rider 화면 맞추기 2차 — 둥근 섬·OS별 치수·회색 막대·머리글·합자 끄기 (`rider-ui` 브랜치)
+
+### 한 일 (`docs/rider-ui-contract.md` 3장 G 1~8번 반영, `crates/ide-app`만 수정 + `docs/rider-ui-contract.md` 함께 커밋)
+- **G-1. 모든 섬 진짜 둥근 모서리 (`main.rs`, `editor.rs`)**:
+  - 원인: GPUI의 `overflow_hidden()`은 직사각형 마스크만 자르기 때문에 자식 패널·탭 줄·편집기의 불투명 사각 배경이 `island_panel`의 둥근 모서리를 덮어 각져(`0px`) 보였음.
+  - 해결: `island_panel` 위에 포인터를 통과시키는 `island_corner_mask()` 캔버스를 겹쳐, 바깥으로 `B = R + 2` 확장한 투명 사각에 `border_widths = B`, `corner_radii = R + B`, `border_color = CANVAS_BG(#26282C)`인 GPU SDF 쿼드를 섬 경계(`ContentMask`)로 잘라내어 프로젝트·변경·구조·편집기(탭 줄 포함)·오른쪽 에이전트·아래 도구 창 모든 섬의 4개 모서리를 안티앨리어싱된 반지름 `8px`(Windows `7px`)로 둥글림.
+  - 탭 줄과 편집기 사이 경계선도 `SEAM(#33353B)`에서 바깥 바탕색 `CANVAS_BG(#26282C)` `1px`로 맞춤.
+- **G-2. OS별 틈·높이 상수 (`theme.rs`, `main.rs`, `editor.rs`, `find_panel.rs`, `problems_panel.rs`, `notes_panel.rs`, `changes_panel.rs`, `structure_panel.rs`, `agents.rs`)**:
+  - `theme.rs` 한곳에 OS별 치수 상수 정리: macOS(틈 `5`, 반지름 `8`, 제목 줄 `42`, 탭 줄 `40`/탭 `28`, 패널 머리글 `40`, 상태바 `29`, 트리 줄 `24`, 막대 폭 `40`/버튼 `30`), Windows(틈 `3`, 반지름 `7`, 제목 줄 `34`, 탭 줄 `31`/탭 `24`, 패널 머리글 `32`, 상태바 `24`, 트리 줄 `22`, 막대 폭 `35`/버튼 `27`).
+  - 기존 반픽셀 양쪽 패딩(`half_gap = 1.5`)이 Taffy에서 `1 + 1 = 2px`로 줄던 문제를 없애고, 한쪽 패널에만 정수 `ISLAND_GAP`(`pr`/`pl`/`pt`, 가운데 행 `py_0()`)을 두어 정확히 macOS `5px` / Windows `3px` 틈이 나오도록 수정.
+  - 아래 도구 창(`FindPanel`) 머리글 높이 `PANEL_HEADER_H` 및 모드 탭(`참조 전체` / `호출하는 곳`) 고른 항목만 둥근 칩으로 정리.
+- **G-3. 도구 막대 고른 버튼 회색 (`theme.rs`, `main.rs`)**:
+  - `STRIPE_ACTIVE_BG`를 `#3F4144` 회색 둥근 사각(`30×30` macOS / `27×27` Windows)으로 변경(크기 조절 핸들 강조·주 버튼은 `ACCENT #3871E1` 유지).
+- **G-4. 프로젝트 창 머리글 (`project_tree.rs`)**:
+  - 머리글 아래 구분선 제거, 높이 `PANEL_HEADER_H` 적용.
+  - `ProjectPanel` 루트 `.on_hover`로 창에 마우스가 올라갔을 때만 오른쪽 `위치 찾기`·`새로고침` 아이콘 표시.
+  - macOS는 굵은 `"솔루션 ▾"` / `"파일 ▾"` 드롭다운 고르기 메뉴(솔루션 없으면 `"파일"`, `Esc`/바깥 클릭으로 닫힘), Windows는 `"솔루션 / 파일"` 탭 유지.
+- **G-5. 제목 줄 왼쪽 순서 및 두 글자 프로젝트 배지 (`main.rs`)**:
+  - 왼쪽 순서를 `뒤로·앞으로 → 프로젝트 칩(두 글자 배지) → git 브랜치 → 검토 후 변경` 순으로 재배치.
+  - `project_initials` 추가(`LanServer` → `LS`, `GameServer` → `GS`, `game-server` → `GS`, `ide` → `ID`). macOS 42px 제목 줄에 맞춰 신호등 버튼 세로 위치만 중앙(`14, 15`) 조정.
+- **G-6. 글꼴 합자 끄기 (`theme.rs`, `editor.rs`)**:
+  - `theme::editor_no_ligatures()`로 `calt=0`, `liga=0`, `dlig=0`을 묶어 편집기·비교 화면·오버레이 글자 폭 측정에 적용(`->`, `!=`, `==` 등이 합쳐지지 않음; macOS CoreText·Windows DirectWrite 공통).
+- **G-7. Windows `project_tree` 경로 테스트 수정 (`project_tree.rs`)**:
+  - `relative_norm_for_solution`이 `!is_absolute() && !has_root()`일 때만 상대 경로로 단축하도록 보강하고, `diff_relative_path`의 Windows 대소문자 무시 비교 추가.
+  - `flattens_solution_tree_and_locates_files_and_containers` 테스트의 하드코딩된 `/workspace/game`을 `std::env::temp_dir().join("ide_solution_workspace")` 기반 OS 절대 경로로 교체.
+- **G-8. Windows 창 위치·최대화 처리 확인 (`main.rs`)**:
+  - `436d390..HEAD` diff를 확인한 결과 `crates/ide-app`의 Windows `WindowOptions`·`open_window`·창 위치/최대화 코드는 `main`과 동일하며 바꾼 적이 없습니다(이번 2차의 신호등 위치 조정도 `#[cfg(target_os = "macos")]`로만 한정). 1차에서 `SetWindowPos` 뒤 왼쪽 모니터에 최대화된 현상도 E-1(최대화 상단 24px 빈 띠)과 함께 `gpui-pre-windows` 쪽 `SetWindowPlacement` / `WM_NCCALCSIZE` 동작을 winbox에서 같이 확인해야 합니다.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 72개 전체 통과 (`editor_ligatures_disable_calt_liga_and_dlig` 신규 추가, `project_initials`·OS 절대 경로 `project_tree` 테스트 포함)
+- `cargo test -p ide-core` 74개 전체 통과 (ignored 4개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- Windows(`#[cfg(not(target_os = "macos"))]`) 조건부 컴파일 분기의 미사용 변수/함수 경고 없음 수동 점검 완료(`#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]` 포함).
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 제한).
+- macOS·Windows(winbox) 실제 창에서 2차 섬 모서리 라운딩(`island_corner_mask`), OS별 틈(`5px`/`3px`)·높이 픽셀 실측, 합자 꺼짐(`->`/`!=`/`==`), macOS `"솔루션 ▾"` 드롭다운·호버 아이콘, Windows 테스트 및 창 위치/최대화 확인.
+
+### 다음 할 일
+- Claude: macOS·winbox 실제 창에서 3장 G 1~8번 재측정 및 확인(`island_corner_mask` 모서리, 틈·높이, 회색 막대 버튼, 프로젝트 머리글, 제목 줄 순서, 합자 꺼짐, Windows 테스트 통과 여부, E-1/`SetWindowPos` 최대화).
+
+---
+
+## 2026-12-02 · Antigravity · `rider-ui-engine` 병합 및 참조 찾기 범위(3장 F) 구현 (`rider-ui` 브랜치)
+
+### 한 일 (`rider-ui-engine` `13df3a8` 병합 `06128cf` + `docs/rider-ui-contract.md` 3장 F 반영, `crates/ide-app`만 수정)
+- **실제 `ide-core::solution` 연결 및 루트 밖 경로 정리 (`main.rs`, `project_tree.rs`)**:
+  - `solution::{find_solutions, load, current_branch, locate}` 주변 임시 `catch_unwind`를 모두 제거하고 실제 엔진 호출로 전환.
+  - `project_tree::resolve_path`에 `.`/`..` 어휘 정규화를 넣어 `../ShareDir/proto/x.proto` 같은 루트 바깥 솔루션 항목도 중복 탭 없이 열고, 상태바 위치 경로(`build_status_breadcrumbs`)와 솔루션 트리 위치 찾기가 그대로 매칭되도록 보강.
+  - `fixtures/solution-multi/Multi.sln`(다중 프로젝트·2단 솔루션 폴더·없는 프로젝트·`Network` 필터·`&amp;` 헤더)과 `samples/game-server/GameServer.sln`을 실제 엔진으로 읽어 트리 평탄화·위치 찾기·상태바 위치 경로를 검증하는 통합 테스트 추가.
+- **F. 참조 찾기 범위 — 기본 내 코드만 (`find_panel.rs`, `symbol_popup.rs`, `main.rs`)**:
+  - **F-1**: `⇧F12`·`⌥⌘F`·`⇧⌥F` 모두 `SymbolIndex::usages_in(&target, scope)`로 전환. 기본 범위는 `UsageScope::Project`(내 코드만), `⇧⌥F` 팝업은 항상 `UsageScope::Project`로 즉시 표시.
+  - **F-2**: 찾기 창 머리에 `"라이브러리 포함"` 체크 토글 추가. 켜면 `UsageScope::All`로 현재(또는 로딩 중) 대상을 즉시 재검색하며, 하단 찾기 창을 닫았다 다시 열어도 `FindPanel`의 마지막 선택을 기억.
+  - **F-3**: 내 코드만 찾았고 `library_files_mentioning(&target) > 0`이면 찾기 창과 `⇧⌥F` 사용처 팝업 모두에 `"라이브러리 파일 N개에도 같은 이름이 있어요 [포함해서 찾기]"` 배너 표시(내 코드 결과가 0건이어도 표시). `[포함해서 찾기]` 클릭 시 `"라이브러리 포함"` 토글을 켜고 `UsageScope::All`로 찾기 창에서 즉시 재검색. `SymbolPopup` 스크롤 인덱스 계산(`selected_scroll_child_index`)도 배너 오프셋 반영.
+  - **F-4**: `start_solution_and_branch_load` 백그라운드 작업 안에서 솔루션 읽기 직후 `SymbolIndex::set_solution(Some(&sln))`(솔루션 없으면 `None`) 호출. `.sln`/`.vcxproj`/`.vcxproj.filters` 변경 감시로 재로딩할 때도 동일하게 갱신.
+  - **F-5**: 정의로 이동(`F12`)과 심볼 검색은 범위 제한 없이 라이브러리까지 그대로 유지.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 71개 전체 통과 (신규 2개 + 보강 1개: `fixtures/solution-multi`·`samples/game-server` 실제 솔루션 로드·트리·위치 찾기, `Multi.sln` 상태바 위치 경로 및 `ThirdParty` 라이브러리 파일 `UsageScope::Project`/`All`·`library_files_mentioning` 통합 검증, `SymbolPopup` 이중 배너 스크롤 오프셋)
+- `cargo test -p ide-core` 74개 전체 통과 (ignored 4개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- 병합 외 `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client`·`samples/`·`fixtures/` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- macOS·Windows(winbox) 실제 창에서 2-3 픽셀 치수·색 비교, `GameServer.sln`·`fixtures/solution-multi` 솔루션 탭, `"라이브러리 포함"` 토글·안내 실기 동작, 그리고 E-1(Windows 최대화 빈 띠 — 아래 이전 기록 질문 참고).
+
+### 다음 할 일
+- Claude: `rider-ui` 브랜치를 macOS와 winbox(Rider와 나란히) 실제 창에서 확인(6장 픽셀 측정, `samples/game-server`·`fixtures/solution-multi` 솔루션 탭, 3장 F `"라이브러리 포함"` 토글 및 라이브러리 안내, E-2 마지막 탭 닫기 후 단축키, E-1 `gpui-pre-windows` 원인 확인).
+
+---
+
+## 2026-12-02 · Antigravity · Rider 화면 맞추기 (`rider-ui` 브랜치, `ide-core::solution` 스텁 연동 전 화면 구현)
+
+### 한 일 (`docs/rider-ui-contract.md` 2장·3장 A~E 반영, `crates/ide-app`만 수정)
+- **A. 편집기 느낌 (`assets/fonts/`, `theme.rs`, `syntax.rs`, `editor_folding.rs`, `editor.rs`, `main.rs`)**:
+  - **내장 글꼴**: JetBrains Mono v2.304 정식 `.ttf` 4종(`Regular`, `Bold`, `Italic`, `BoldItalic`)과 `OFL.txt`(SIL OFL 1.1)를 `crates/ide-app/assets/fonts/`에 넣고 `include_bytes!` + `theme::load_embedded_fonts`로 앱 시작 시 등록.
+  - **크기·줄 높이·한글 대체**: 편집기 `JetBrains Mono` `17px`, 줄 높이 `29px`(winbox 1080p 100% 실측치 = 자연 높이 24px × Rider 줄 간격 1.2). `theme::resolve_korean_fallback_names`로 시스템에 `netmarble`이 있으면 최우선, 없으면 macOS `Apple SD Gothic Neo` / Windows `Malgun Gothic`을 대체 글꼴(`FontFallbacks`)로 적용(편집기·비교 화면 공통).
+  - **Visual Assist Dark 색 보강**: 기본 코드 글자 `#DCDCDC`, 줄 번호 `#2B91AF`(`GutterStyle` 명시), 현재 줄 `#0F0F0F`, 선택 `#245B82`, 들여쓰기 안내선 `#464646`(`c.border = #4D4D4D`로 `border.opacity(0.85)`가 `#1E1E1E` 위에서 `#464646`이 되도록 맞춤), 커서 아래 같은 식별자 `#3C4248`·찾기 검색어 `#636668`(`RangeDecorationCollection`), 접힌 글자 테두리 `#A9A9A9`, 열거값 `#B9771E`(`enumerator` → `@variant`), 네임스페이스 `#B8D7A3`(`namespace_identifier` → `@title`).
+  - **함수 구분선 & 120열 오른쪽 여백선**: 포인터를 통과시키는 `editor_guides_overlay` 캔버스에서 언스크롤 뷰포트(`state.input_bounds()`) + `text_origin_offset()` + `scroll_offset().x` 기준으로 120열 세로선(`1px #4D4D4D`)을 그리고, 엔진 `outline`의 두 번째 함수·메서드 정의부터 `state.row_bounds(row)` 위에 가로 구분선(`1px #4D4D4D`) 표시(접힘·스크롤 반영).
+  - **`#include` 묶음 자동 접기**: `editor_folding.rs`에 커스텀 `InputHighlighter`(`IdeInputHighlighter`)를 추가해 연속된 `#include` 묶음(중간 빈 줄·`//` 주석 포함, `#ifdef` 등에서 분리)을 접기 후보로 올리고, C/C++ 파일 열기 시 이동 대상 줄을 포함하지 않는 묶음을 자동 접힘 처리. `#A9A9A9` 테두리 `...` 접힘 상자(클릭 시 펼침) 연결.
+- **B. 전체 틀 — Islands Dark (`theme.rs`, `editor.rs`, `main.rs`)**:
+  - 바깥 바탕 `#26282C` 위에 도구 창(`#191A1C`)·편집기(`#1E1E1E`)를 `island_panel`(둥글기 `16px`, `overflow_hidden`)로 감싸고 맞닿는 섬 사이에 `3px`(`#26282C`) 틈과 투명 크기 조절 핸들(`island_resize_handle`, 호버/드래그 시만 `#3871E1` 2px 선) 적용.
+  - **탭 줄**: 높이 `31px`, 바탕 `#191A1C`, 파일 종류별 아이콘(`.h`/`.hpp` 보라 `#BD63C5`, `.cpp`/`.c` 파랑 `#548AF7`, 비교·기타 구분), 활성 탭 둥근 상자(둥글기 `4px`, 활성 창 `#233558`/`#2E4D89`, 비활성 창 `#26282C`/`#40434A`), 안 고른 탭 글자 불투명도 `0.75`.
+  - **상태바**: 높이 `24px`, 바탕 `#26282C`. 왼쪽에 클릭 이동 가능한 위치 경로(`솔루션 › 프로젝트 › 필터… › 파일 › 클래스 › 함수`, 솔루션 없으면 `프로젝트 › 폴더… › 파일 › 클래스 › 함수`), 오른쪽은 `줄:열 · 줄바꿈 · 인코딩 · herdr` 유지.
+  - **도구 막대**: 폭 `35px`, 바탕 `#26282C`, 고른 버튼 파란 바탕 `#3871E1` + 흰 아이콘 `#FFFFFF`.
+- **C. 프로젝트 창 (`project_tree.rs`, `main.rs`)**:
+  - 상단 `"솔루션 / 파일"` 두 탭 추가(`.sln`이 있으면 `"솔루션"` 기본, 없으면 `"파일"` 탭만 표시).
+  - 솔루션 탭은 `Solution::tree()`를 `솔루션 이름 · N 프로젝트` → 솔루션 폴더 → 프로젝트(C++ 아이콘, `!loaded`면 `"(읽지 못함)"`) → 필터 폴더 → 파일(헤더·소스·기타 아이콘, 미생성 파일은 흐리게 표시하고 클릭 시 상태바 `"파일이 없어요: …"` 안내) 순으로 렌더링.
+  - 줄 높이 `22px`, 선택 줄 둥근 상자(포커스 있음 `#2A4371` / 없음 `#33353B`), 마우스 올림 `#FFFFFF17`. 열린 파일 따라가기(`locate_file`), 파일 열기, 우클릭 메뉴(열기/접기·펼치기/상대·전체 경로 복사/열린 파일 위치 찾기/새로고침)를 두 탭 모두 동일하게 연결. `.sln`/`.vcxproj`/`.vcxproj.filters` 변경 시 백그라운드 자동 재로딩.
+- **D. 제목 줄 (`main.rs`)**:
+  - 높이 `34px`, 바탕 `#26282C`, 하단 경계선 제거.
+  - 왼쪽: 프로젝트 칩, git 브랜치(`ide_core::solution::current_branch`, 없으면 숨김, `.git/HEAD` 변경 시 갱신), 뒤로/앞으로, `"검토 후 변경 N개"` 칩 유지.
+  - 오른쪽: 빌드 구성 고르기 드롭다운(`Solution::configurations`, `"Release | x64"` 형식 표시), 실행 대상(프로젝트 이름) 고르기 드롭다운, 5단계 전 비활성 빌드(`Hammer`)·실행(`Play`) 아이콘, 검색 버튼.
+  - 아직 `rider-ui-engine` 병합 전이라 `ide_core::solution::{find_solutions, load, current_branch, locate}` 호출을 임시 `catch_unwind`로 감싸 `todo!()` 패닉 없이 앱이 뜨도록 처리(병합 후 즉시 실데이터 동작, 정리 예정).
+- **E-2. 마지막 탭 닫은 뒤 단축키 무반응 수정 (`editor.rs`)**:
+  - `EditorWorkspace`에 자체 `focus_handle`을 두고 모든 렌더 분기 루트에 `track_focus` 연결, `close_tab`에서 `self.tabs.is_empty()`일 때 즉시 `window.focus(&self.focus_handle, cx)` 호출(및 `active_focus_handle` 폴백 반환)해 닫힌 에디터와 함께 포커스가 사라지지 않게 수정.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 69개 전체 통과 (신규 10개 포함: 내장 JetBrains Mono TTF 유효성, 한글 대체 글꼴 `netmarble`→OS 폴백, `#include` 묶음 접기, 열거값·네임스페이스 Visual Assist 색, 커서 아래 같은 이름·검색어 부분 일치, 함수 구분선 줄 계산, 파일 종류별 아이콘 색, 솔루션 트리 평탄화·위치 찾기·`..` 경로·`(읽지 못함)`·미생성 파일, 빌드 구성 표기·감시 경로 판정, 상태바 클래스·함수 위치 경로)
+- `cargo test -p ide-core` 66개 전체 통과 (ignored 1개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client`·`samples/` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- `rider-ui-engine` 병합 후 실제 `GameServer.sln` 솔루션 트리·git 브랜치·빌드 구성 동작.
+- macOS·Windows(winbox) 실제 창에서의 2-3 픽셀 치수·색 비교 및 마지막 탭 닫기(`⌥⌘W` → `⌥⌘L`) 실기 검증.
+- **E-1 (Windows 최대화 시 맨 위 빈 띠 약 24px)**: 아래 질문 참고 (`crates/ide-app` 밖 원인으로 미수정).
+
+### 다음 할 일
+- Claude가 `rider-ui-engine` 병합 신호를 주면 `rider-ui`에 `git merge rider-ui-engine` 후 임시 `catch_unwind` 정리 및 실데이터 통합 테스트 추가.
+- Claude: winbox에서 Rider와 나란히 띄워 2-3 치수·색 비교 및 E-1 원인 확인.
+
+### 질문
+- **E-1 (Windows 최대화 맨 위 약 24px 빈 띠) 원인 파악 결과**:
+  - `crates/ide-app`과 `gpui-component` 렌더 스택(`Root` → `WindowBorder` → `Workbench` → `TitleBar`)을 끝까지 추적한 결과, Windows(`Decorations::Server`)에서 `window_paddings`/`window_content_insets`는 모두 `0px`이고 `TitleBar::window_options()`는 `appears_transparent: true`, `TitleBar`도 `y = 0`에 `h(34px)`·`border_b_0()`으로 붙어 있어 앱 코드에서는 상단 여백을 만들지 않습니다.
+  - 반면 `gpui-pre-windows-0.3.15` 쪽에서 (1) `window.rs:495-512` `CreateWindowExW`가 `WS_CAPTION` 없이 `WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX`로 생성, (2) `events.rs:777-798` `handle_calc_client_size`가 `is_maximized()`일 때 `rgrc[0].top += get_frame_thicknessx(dpi)`를 더하고 `wparam == 0`이면 `None` 반환, (3) `events.rs:892-921` `handle_dpi_changed_msg`가 최대화 창을 `work_area.top`에 `SWP_FRAMECHANGED`로 배치해 `WM_NCCALCSIZE` 상단 오프셋이 겹치는 동작이 확인됩니다.
+  - 이번 브랜치는 `Cargo.toml`·`Cargo.lock`·`vendor/`를 건드리지 않는 조건이라 `crates/ide-app`만 수정했습니다. winbox에서 실제로 `gpui-pre-windows` 쪽 원인인지 확인 후, `vendor/gpui-pre-macos`처럼 `vendor/gpui-pre-windows` 패치로 처리할지 판단 부탁드립니다.
+
+---
+
 ## 2026-12-02 · Claude · 5단계 엔진: 빌드 (`stage5-engine` 브랜치)
 
 ### 한 일 (`docs/stage5-contract.md` 3장)
@@ -52,6 +221,8 @@
 - 아직 생성되지 않은 파일(예: `*.pb.cc`)도 항목에 있다. Rider처럼 보여 주되 없는 파일은 흐리게, 열면 "파일이 없어요" 안내.
 - 화면에서 한 번 읽고(백그라운드), `.sln`·`.vcxproj`·`.filters`가 바뀌면(파일 감시) 다시 읽는다.
 - 실제 솔루션 확인 테스트: `IDE_SLN_ROOT=<폴더> cargo test -p ide-core --release real_solution -- --ignored --nocapture` (파일 이름은 출력하지 않음).
+
+---
 
 ## 2026-12-02 · Antigravity · 1단계 단축키 Rider 맞춤 및 마우스 가운데 클릭 정의 이동 (`keys-rider` 브랜치)
 

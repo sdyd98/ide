@@ -2,7 +2,7 @@
 //!
 //! 4단계 탐색 중 후보 선택이나 짧은 결과 목록이 필요할 때 커서 근처에 띄운다:
 //! - 정의 후보 선택 (`F12`, `⌘/Ctrl+클릭`, 마우스 가운데 클릭 결과가 여럿일 때)
-//! - 참조 대상 고르기 (`lookup.ambiguous == true`일 때 `usages_of` 호출 전)
+//! - 참조 대상 고르기 (`lookup.ambiguous == true`일 때 `usages_in` 호출 전)
 //! - 사용처 팝업 (`⇧⌥F` / `Shift+Alt+F` — 위아래 + Enter 이동, "찾기 창으로 열기" 지원)
 //! - 헤더↔소스 후보 선택 (`⌥O` 결과가 여럿일 때)
 
@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
-use ide_core::symbols::{Symbol, Usage, Usages};
+use ide_core::symbols::{Symbol, Usage, UsageScope, Usages};
 
 use crate::changes_panel::normalize_rel_path;
 use crate::keymap::{self, ShortcutId};
@@ -48,6 +48,10 @@ pub enum SymbolPopupKind {
         usages: Usages,
         /// 불확실한 항목(`!sure`) 펼침 여부. 기본 false.
         show_uncertain: bool,
+        /// 이번 조회에 사용한 범위 (`UsageScope::Project` 기본).
+        scope: UsageScope,
+        /// 내 코드만 찾았을 때 같은 이름이 나오는 라이브러리 파일 수.
+        library_mentions: usize,
     },
     /// 헤더↔소스 짝 후보 여럿 중 선택 (`⌥O`).
     Counterparts {
@@ -67,7 +71,13 @@ pub enum SymbolPopupEvent {
         anchor: Option<Point<Pixels>>,
     },
     /// 사용처 팝업 결과를 아래쪽 찾기 도구 창으로 옮겨 열기.
-    OpenInFindPanel(Usages),
+    OpenInFindPanel {
+        usages: Usages,
+        scope: UsageScope,
+        library_mentions: usize,
+    },
+    /// 사용처 팝업에서 `[포함해서 찾기]` 클릭 → 찾기 도구 창에서 라이브러리 포함(`UsageScope::All`) 재검색.
+    IncludeLibrariesInFindPanel(Symbol),
     /// 헤더↔소스 파일 선택.
     SelectFile(PathBuf),
     /// 팝업 닫기.
@@ -119,6 +129,7 @@ impl SymbolPopup {
             SymbolPopupKind::UsagesList {
                 usages,
                 show_uncertain,
+                ..
             } => Self::visible_usages(usages, *show_uncertain).len(),
             SymbolPopupKind::Counterparts { files, .. } => files.len(),
         }
@@ -165,6 +176,7 @@ impl SymbolPopup {
             SymbolPopupKind::UsagesList {
                 usages,
                 show_uncertain,
+                ..
             } => {
                 let items = Self::visible_usages(usages, *show_uncertain);
                 if let Some(usage) = items.get(self.selected) {
@@ -281,11 +293,18 @@ impl SymbolPopup {
                             .child(format!("{}개", symbols.len())),
                     )
             }
-            SymbolPopupKind::UsagesList { usages, .. } => {
+            SymbolPopupKind::UsagesList {
+                usages,
+                scope,
+                library_mentions,
+                ..
+            } => {
                 let (icon, color) = symbol_kind_visual(usages.target.kind);
                 let sure_count = usages.items.iter().filter(|u| u.sure).count();
                 let uncertain_count = usages.items.len().saturating_sub(sure_count);
                 let usages_for_open = usages.clone();
+                let scope_for_open = *scope;
+                let library_mentions_for_open = *library_mentions;
 
                 div()
                     .flex_shrink_0()
@@ -345,7 +364,11 @@ impl SymbolPopup {
                                     .build(window, cx)
                             })
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(SymbolPopupEvent::OpenInFindPanel(usages_for_open.clone()));
+                                cx.emit(SymbolPopupEvent::OpenInFindPanel {
+                                    usages: usages_for_open.clone(),
+                                    scope: scope_for_open,
+                                    library_mentions: library_mentions_for_open,
+                                });
                             }))
                             .child(Icon::new(IconName::PanelBottomOpen).size_3())
                             .child("찾기 창으로 열기"),
@@ -394,6 +417,8 @@ impl SymbolPopup {
             SymbolPopupKind::UsagesList {
                 usages,
                 show_uncertain,
+                scope,
+                library_mentions,
             } => {
                 let visible = Self::visible_usages(usages, *show_uncertain);
                 let sure_count = usages.items.iter().filter(|u| u.sure).count();
@@ -401,6 +426,51 @@ impl SymbolPopup {
                 let can_toggle_uncertain = sure_count > 0 && uncertain_count > 0;
 
                 let mut children: Vec<AnyElement> = Vec::new();
+
+                if *scope == UsageScope::Project && *library_mentions > 0 {
+                    let target_for_all = usages.target.clone();
+                    children.push(
+                        div()
+                            .flex_shrink_0()
+                            .mx_2()
+                            .mb_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .bg(rgb(EDITOR_BG))
+                            .border_1()
+                            .border_color(rgb(SEAM))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(div().flex_1().min_w_0().truncate().child(format!(
+                                "라이브러리 파일 {library_mentions}개에도 같은 이름이 있어요"
+                            )))
+                            .child(
+                                div()
+                                    .id("usage-popup-include-libraries")
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(3.))
+                                    .bg(rgb(TOGGLE_ACTIVE_BG))
+                                    .border_1()
+                                    .border_color(rgb(TAB_ACTIVE_BORDER))
+                                    .text_color(rgb(TEXT))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SymbolPopupEvent::IncludeLibrariesInFindPanel(
+                                            target_for_all.clone(),
+                                        ));
+                                    }))
+                                    .child("포함해서 찾기"),
+                            )
+                            .into_any_element(),
+                    );
+                }
 
                 if usages.hidden_other_class > 0 {
                     children.push(
@@ -741,12 +811,15 @@ fn selected_scroll_child_index(kind: &SymbolPopupKind, selected: usize) -> Optio
         SymbolPopupKind::UsagesList {
             usages,
             show_uncertain,
+            scope,
+            library_mentions,
         } => {
             let len = SymbolPopup::visible_usages(usages, *show_uncertain).len();
             if selected >= len {
                 return None;
             }
-            let banner_offset = usize::from(usages.hidden_other_class > 0);
+            let banner_offset = usize::from(*scope == UsageScope::Project && *library_mentions > 0)
+                + usize::from(usages.hidden_other_class > 0);
             Some(banner_offset + selected)
         }
         SymbolPopupKind::Counterparts { files, .. } => (selected < files.len()).then_some(selected),
@@ -787,7 +860,7 @@ mod tests {
     use std::path::PathBuf;
 
     use gpui_kit::{point, px, size};
-    use ide_core::symbols::{Symbol, SymbolKind, Usage, UsageKind, Usages};
+    use ide_core::symbols::{Symbol, SymbolKind, Usage, UsageKind, UsageScope, Usages};
 
     use super::{SymbolPopupKind, compute_popup_position, selected_scroll_child_index};
 
@@ -846,12 +919,24 @@ mod tests {
             hidden_other_class: 2,
         };
         let kind_banner = SymbolPopupKind::UsagesList {
-            usages: usages_with_banner,
+            usages: usages_with_banner.clone(),
             show_uncertain: false,
+            scope: UsageScope::Project,
+            library_mentions: 0,
         };
         assert_eq!(selected_scroll_child_index(&kind_banner, 0), Some(1));
         assert_eq!(selected_scroll_child_index(&kind_banner, 1), Some(2));
         assert_eq!(selected_scroll_child_index(&kind_banner, 2), None);
+
+        // 라이브러리 안내 배너와 다른 클래스 배너가 둘 다 있으면 오프셋 2
+        let kind_two_banners = SymbolPopupKind::UsagesList {
+            usages: usages_with_banner,
+            show_uncertain: false,
+            scope: UsageScope::Project,
+            library_mentions: 5,
+        };
+        assert_eq!(selected_scroll_child_index(&kind_two_banners, 0), Some(2));
+        assert_eq!(selected_scroll_child_index(&kind_two_banners, 1), Some(3));
 
         let usages_plain = Usages {
             target,
@@ -861,6 +946,8 @@ mod tests {
         let kind_plain = SymbolPopupKind::UsagesList {
             usages: usages_plain,
             show_uncertain: false,
+            scope: UsageScope::All,
+            library_mentions: 5,
         };
         assert_eq!(selected_scroll_child_index(&kind_plain, 0), Some(0));
     }
