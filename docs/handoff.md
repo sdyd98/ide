@@ -4,6 +4,30 @@
 
 ---
 
+## 2026-12-01 · Claude · 1단계 엔진 (`stage1-engine` 브랜치)
+
+### 한 일 (약속 문서 `docs/stage1-contract.md` 2장 그대로)
+- `ide-core::text`: 인코딩 감지(BOM UTF-8/UTF-16 LE/BE → UTF-8 → CP949), 깨진 글자 → `is_lossy()`(저장 거부), 줄바꿈 LF 통일과 복원(CRLF, 혼합은 고치지 않은 줄의 원래 줄바꿈 유지), 임시 파일에 쓰고 바꿔치기 저장(권한 유지). CP949로 못 쓰는 글자는 줄 번호와 함께 오류.
+- `ide-core::project`: 프로젝트 열기, `list_dir`(한 단계, 폴더 먼저, 대소문자 무시 이름순), 무시 규칙(항상 무시 목록 + `.gitignore` + `.git/info/exclude`), `scan_files`, 퍼지 검색(`search`, 강조 위치 포함).
+- `ide-core::watch`: 100ms 묶음 파일 감시, 무시 경로 제외, 이름 바꾸기는 Removed + Created.
+- `crates/ide-core/examples/scan_bench.rs`: 목록·검색 속도 재기.
+
+### 확인한 것
+- `ide-core` 테스트 21개 통과 (샘플 게임 서버의 CP949 파일 그대로 저장 시 바이트 동일 포함). 감시 테스트 반복 실행도 통과.
+- clippy (macOS, Windows 대상) 통과.
+- 속도 (release): 파일 42,904개 폴더 목록 263ms, 검색 한 번 2~7ms.
+
+### 화면 쪽에 알릴 것
+- **열린 파일에 `FileEvent::Created`가 와도 다시 읽기** (저장 방식에 따라 Changed 대신 Created가 옴). `watch.rs` 모듈 설명 참고.
+- `FileIndex::paths()`와 `FileIndex::from_paths()`를 추가로 열어 둠 (약속 문서에 없던 것, 쓸 일 있으면 사용).
+- `ALWAYS_IGNORED`는 공개 상수. 상태바·설정 화면에서 보여 줄 수 있음.
+
+### 확인 못 한 것
+- Windows 실기 (파일 감시는 Windows에서 ReadDirectoryChangesW를 쓴다).
+- 실제 게임 서버 규모에서의 속도 (`scan_bench`로 재면 됨).
+
+---
+
 ## 2026-12-01 · Claude · 스파이크 검토 반영 (`docs/review-spike-antigravity.md`)
 
 | # | 지적 | 처리 |

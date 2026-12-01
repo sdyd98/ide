@@ -8,3 +8,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# 인코딩 감지·변환 (CP949 = WHATWG EUC-KR, UTF-16 BOM)
+encoding_rs = "0.8"
+# .gitignore를 따르는 폴더 탐색 (ripgrep과 같은 엔진)
+ignore = "0.4"
+# 빠른 파일 열기 퍼지 검색 (Helix와 같은 엔진)
+nucleo-matcher = "0.3"
+# 파일 감시와 묶음 처리
+notify = "9"
+notify-debouncer-full = "0.8"
+# 혼합 줄바꿈 파일에서 고치지 않은 줄 찾기
+similar = "3"
+# 저장할 때 임시 파일에 쓰고 바꿔치기
+tempfile = "3"

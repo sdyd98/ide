@@ -74,6 +74,7 @@ pub struct DirEntry { pub path: PathBuf, pub name: String, pub is_dir: bool }
 pub struct FileIndex { .. }
 impl FileIndex {
     pub fn len(&self) -> usize;
+    pub fn paths(&self) -> &[PathBuf];                     // (엔진 구현 때 추가) 상대 경로 전체, 이름순
     /// 퍼지 검색. 점수 높은 순. 빈 검색어면 앞에서부터 `limit`개.
     pub fn search(&self, query: &str, limit: usize) -> Vec<FileMatch>;
 }
@@ -90,6 +91,7 @@ pub struct FileMatch {
 
 ```rust
 pub enum FileEvent { Changed(PathBuf), Created(PathBuf), Removed(PathBuf) }   // 이름 바꾸기는 Removed + Created
+// 주의: 임시 파일에 쓰고 바꿔치기하는 저장은 열린 파일에 Changed 대신 Created로 올 수 있다. 열린 파일이면 둘 다 다시 읽는다.
 
 pub struct ProjectWatcher { .. }   // drop하면 감시가 멈춘다
 impl ProjectWatcher {
