@@ -108,6 +108,13 @@
 1. **Windows에서 창을 최대화하면 맨 위에 빈 띠(약 24px)가 생긴다.** 제목 줄이 화면 맨 위에 붙어야 한다.
 2. **마지막 탭을 닫으면 창을 한 번 누르기 전까지 단축키가 안 먹는다** (맥에서 ⌥⌘W 뒤 ⌥⌘L 무반응 확인). 탭을 닫으면 포커스를 작업 창에 돌려준다.
 
+### F. 참조 찾기 범위 (사용자 결정 2026-12-02: "기본은 내 코드만")
+1. `⇧F12`·`⌥⌘F`·`⇧⌥F`는 `SymbolIndex::usages_in(target, UsageScope::Project)`를 쓴다 (`usages_of`는 라이브러리까지 전부).
+2. 찾기 창 머리에 "라이브러리 포함" 토글. 켜면 `UsageScope::All`로 다시 찾는다. 창을 닫아도 마지막 선택을 기억한다.
+3. 내 코드만 찾았고 `library_files_mentioning(target) > 0`이면 안내: "라이브러리 파일 N개에도 같은 이름이 있어요 [포함해서 찾기]".
+4. 솔루션을 읽으면(백그라운드) `SymbolIndex::set_solution(Some(&solution))`, 솔루션이 없으면 `None`. 솔루션 파일이 바뀌어 다시 읽을 때도 다시 부른다.
+5. 정의로 이동(F12)과 심볼 검색은 범위와 상관없이 라이브러리까지 본다 (boost 함수로 들어가는 것은 그대로).
+
 ## 4. 엔진 API (Claude, `ide-core::solution`)
 
 ```rust
@@ -156,6 +163,23 @@ pub fn current_branch(root: &Path) -> Option<String>;
 
 - `.sln`은 UTF-8(BOM 포함)과 UTF-16을 읽는다. 파일 경로는 Windows 구분자 `\`를 `/`로 바꾸고, 대소문자가 다른 실제 파일이 있으면 실제 이름을 쓴다.
 - `.slnx`(새 XML 형식)는 이번에 넣지 않는다. 사용자 솔루션은 `.sln`이다.
+
+### 4-1. 참조 찾기 범위 (`ide-core::symbols`)
+
+```rust
+pub enum UsageScope { Project /* 기본: 내 코드만 */, All /* 라이브러리까지 */ }
+impl SymbolIndex {
+    pub fn usages_in(&self, target: &Symbol, scope: UsageScope) -> Usages;
+    /// 솔루션 기준으로 내 코드 범위를 정한다. None이면 폴더 이름(ThirdParty, external, vendor 등)으로.
+    pub fn set_solution(&self, solution: Option<&Solution>);
+    pub fn is_library(&self, path: &Path) -> bool;
+    /// 같은 이름이 나오는 라이브러리 파일 수 (단어 목록만 봐서 바로 돌아온다).
+    pub fn library_files_mentioning(&self, target: &Symbol) -> usize;
+}
+```
+
+- 라이브러리: 솔루션이 있으면 프로젝트에 적힌 파일도, 루트가 아닌 프로젝트 폴더 안도 아닌 파일. 루트에 바로 있는 프로젝트가 있으면 그 밖은 폴더 이름으로 가른다. 솔루션이 없으면 경로에 `ThirdParty`·`third_party`·`3rdparty`·`external`·`extern`·`vendor`·`deps`·`packages` 등이 있는 파일.
+- 사용자 프로젝트(winbox, 파일 5,866개 중 라이브러리 5,742개) 속도(release): 내 코드만 참조 찾기 중간 0.3~2.8ms, 최대 21ms. 라이브러리까지면 최대 1.2초 (boost 함수).
 - `.filters`가 없으면 필터 없이 프로젝트 바로 아래에 파일을 둔다.
 - 성능: 프로젝트 6개, 파일 수천 개에서 `load` 100ms 안.
 
