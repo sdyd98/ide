@@ -3551,6 +3551,115 @@ mod tests {
         stats("정의로 이동", lookup_times);
     }
 
+    /// clangd 답과 비교: `IDE_PERF_ROOT=<폴더> IDE_CLANGD_ANSWERS=<clangd-answers.json> cargo test -p ide-core --release clangd_compare -- --ignored --nocapture`
+    /// 답 파일은 clangd 시험 스크립트가 만든다 (0부터 센 줄·열, 루트 기준 경로). 이름은 출력하지 않는다.
+    #[test]
+    #[ignore]
+    fn clangd_compare_from_env() {
+        let (Ok(root), Ok(answers)) = (
+            std::env::var("IDE_PERF_ROOT"),
+            std::env::var("IDE_CLANGD_ANSWERS"),
+        ) else {
+            println!("IDE_PERF_ROOT / IDE_CLANGD_ANSWERS 없음");
+            return;
+        };
+        let answers: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(answers).unwrap()).unwrap();
+        let project = Project::open(&root).unwrap();
+        let (rules, _) = MacroRules::load(&project).unwrap();
+        let index = SymbolIndex::new(&project, rules);
+        index.build(|_, _| {});
+        if let Some(sln) = crate::solution::find_solutions(project.root()).first() {
+            let solution = crate::solution::load(project.root(), sln).unwrap();
+            index.set_solution(Some(&solution));
+        }
+        let rel = |s: &str| -> PathBuf { s.split(['\\', '/']).collect() };
+        let key = |p: &Path, line: u32| -> (String, u32) {
+            (p.to_string_lossy().replace('\\', "/").to_lowercase(), line)
+        };
+        let mut texts: HashMap<PathBuf, String> = HashMap::new();
+        let mut text_of = |p: &Path| -> String {
+            texts
+                .entry(p.to_path_buf())
+                .or_insert_with(|| {
+                    text::load(&project.root().join(p))
+                        .map(|d| d.text)
+                        .unwrap_or_default()
+                })
+                .clone()
+        };
+
+        // 참조 찾기: clangd 참조(선언 빼고)를 정답으로 보고 우리 결과와 견준다.
+        let (mut same, mut missed, mut extra, mut no_target, mut targets) = (0, 0, 0, 0, 0);
+        for m in answers["methods"].as_array().unwrap() {
+            let path = rel(m["file"].as_str().unwrap());
+            let line = m["line"].as_u64().unwrap() as u32 + 1;
+            let col = m["col"].as_u64().unwrap() as u32;
+            let text = text_of(&path);
+            let Some(target) = index
+                .lookup(&path, &text, line, col)
+                .and_then(|l| l.here.or_else(|| l.targets.first().cloned()))
+            else {
+                no_target += 1;
+                continue;
+            };
+            targets += 1;
+            let truth: HashSet<(String, u32)> = m["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    key(
+                        &rel(r[0].as_str().unwrap()),
+                        r[1].as_u64().unwrap() as u32 + 1,
+                    )
+                })
+                .collect();
+            let ours: HashSet<(String, u32)> = index
+                .usages_in(&target, UsageScope::All)
+                .items
+                .iter()
+                .filter(|u| !matches!(u.kind, UsageKind::Definition | UsageKind::Declaration))
+                .map(|u| key(&u.path, u.line))
+                .collect();
+            same += ours.intersection(&truth).count();
+            missed += truth.difference(&ours).count();
+            extra += ours.difference(&truth).count();
+        }
+        println!(
+            "참조 찾기: 대상 {targets}개(못 잡은 대상 {no_target}), clangd와 같은 줄 {same}, 우리가 놓친 줄 {missed}, 우리만 낸 줄 {extra}"
+        );
+
+        // 지역 변수: 사용 위치에서 정의로 → clangd가 준 선언 줄과 같은가
+        let (mut ok, mut wrong, mut none) = (0, 0, 0);
+        for l in answers["locals"].as_array().unwrap() {
+            let path = rel(l["file"].as_str().unwrap());
+            let line = l["use_line"].as_u64().unwrap() as u32 + 1;
+            let col = l["use_col"].as_u64().unwrap() as u32;
+            let truth: Vec<(String, u32)> = l["clangd"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    key(
+                        &rel(r[0].as_str().unwrap()),
+                        r[1].as_u64().unwrap() as u32 + 1,
+                    )
+                })
+                .collect();
+            let text = text_of(&path);
+            match index
+                .lookup(&path, &text, line, col)
+                .and_then(|l| l.targets.first().cloned())
+            {
+                Some(t) if truth.contains(&key(&t.path, t.line)) => ok += 1,
+                Some(_) => wrong += 1,
+                None => none += 1,
+            }
+        }
+        println!("정의로 이동(지역 변수 자리): clangd와 같음 {ok}, 다름 {wrong}, 못 찾음 {none}");
+    }
+
     #[test]
     fn usage_scope_skips_library_files() {
         let dir = tempfile::tempdir().unwrap();
