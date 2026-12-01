@@ -3460,6 +3460,7 @@ dependencies = [
  "encoding_rs",
  "gpui-kit",
  "herdr-client",
+ "ide-core",
  "serde_json",
  "tree-sitter",
  "tree-sitter-c",

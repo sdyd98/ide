@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 herdr-client = { path = "crates/herdr-client" }
+ide-core = { path = "crates/ide-core" }
 
 # 디버그 빌드에서도 의존성은 최적화해서 개발 중에도 GPUI와 tree-sitter가 부드럽게 돈다.
 [profile.dev.package."*"]
