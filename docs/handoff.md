@@ -4,6 +4,34 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 3단계 엔진 병합 및 화면 통합 (`stage3-ui` 브랜치)
+
+### 한 일
+- `stage3-engine`을 `stage3-ui`에 병합(`3c50ab8`, `docs/handoff.md` 양쪽 기록 유지, `AGENTS.md`의 Windows 교차 검사 변경 사항 반영).
+- 엔진 쪽 안내 사항 확인 및 반영 (`crates/ide-app`만 수정):
+  - **`AgentWatcher::start` `Send + Sync` 경계 확인 (`watch_bridge.rs`)**: `EventSender<Result<Vec<AgentInfo>, String>>`가 `Send + Sync`임을 정적 테스트(`sender_is_send_and_sync_for_agent_watcher`)로 고정.
+  - **`prepare_send` + 전송 실패 복구 (`main.rs`)**: `prepare_send` 후 `save()` 호출 → `Client::prompt` 실패 시 `set_status(Draft)` + `save()`로 되돌리고 알림 표시 흐름 확인.
+  - **`run_note_relocate` 경로 정규화 매칭 (`main.rs`)**: macOS(`/`)·Windows(`\`) 경로 구분자 차이와 무관하게 저장된 원래 경로 키로 `NoteStore::relocate`를 호출하고, 실제 `NoteStatus::Changed`로 새로 전환된 건수를 정확히 로그로 남기도록 정리.
+  - **3단계 엔진-화면 통합 테스트 (`editor.rs`)**: `samples/game-server` 임시 복사본(원본 샘플에 `.ide/` 미생성)으로 `NoteStore::load` → `PacketHandler::OnLogin` tree-sitter 소속 심볼 자동 추출 → CP949 파일(`OldItem.cpp`) 지시 추가 및 거터 행 매핑(`build_note_row_map`) → `.ide/notes.json` 영속화 → `prepare_send`(`.ide/reviews/*.md` 생성, CP949 한글 인용, 한 줄 프롬프트, `Sent` 전환) → 전송 실패 `Draft` 복구 → 위쪽 3줄 삽입 + 지시 줄 수정 후 `relocate`(줄 이동 + `Changed` 감지 + 거터 새 줄 반영) → `Resolved` 전환까지 전 과정을 검증(`stage3_end_to_end_notes_relocate_send_and_decorations_on_temp_sample`).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 47개 전체 통과
+- `cargo test -p ide-app` 35개 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과 (`AGENTS.md` 최신 규칙 준수)
+- `samples/game-server`에 `.ide/` 미생성, `crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행 (`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `stage3-ui`에서 실제 창을 띄워 (샘플 복사본 권장) 비교 탭 `+` 줄 메모(작성·수정·삭제·확인 완료), 편집 탭 거터 아이콘·줄 강조·오른쪽 클릭·`⇧⌘M` 떠 있는 입력창, 지시 기록 창 보내기·대기열·실패 복구·항목 클릭 이동, 파일 수정 시 자동 `relocate`("바뀜 · 다시 볼 것"), `AgentWatcher` 실시간 목록 + `blocked` 클릭 `Client::focus`, 2단계 작은 점 2개(검토 완료 후 상태바/확인 막대)를 확인.
+
+---
+
 ## 2026-12-01 · Claude · 3단계 엔진 (`stage3-engine` 브랜치)
 
 ### 한 일 (약속 문서 `docs/stage3-contract.md` 3장)

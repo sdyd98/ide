@@ -3185,11 +3185,13 @@ mod tests {
 
     use gpui_kit::component::diff::{DiffLinePosition, DiffSide};
     use ide_core::buildfiles::{self, IssueKind};
+    use ide_core::notes::{NoteStatus, NoteStore};
     use ide_core::project::Project;
     use ide_core::review::{ChangeStatus, DiffOptions, ReviewRepo};
     use ide_core::text::{self, Encoding, LineEnding};
 
     use crate::changes_panel::{default_diff_options, issues_for_change};
+    use crate::note_decorations::build_note_row_map;
 
     use super::{
         HunklessDiffReason, classify_hunkless_patch, language_for_path, parse_diff_files,
@@ -3505,5 +3507,104 @@ mod tests {
         let after = repo.changes().unwrap();
         assert!(after.files.is_empty());
         assert!(buildfiles::check(&project, &after).is_empty());
+    }
+
+    /// 3단계 엔진(`NoteStore`, tree-sitter 심볼 추출, `prepare_send`, `relocate`)과
+    /// 화면 거터 행 매핑(`build_note_row_map`)을 `samples/game-server` 임시 복사본으로 통합 확인한다.
+    #[test]
+    fn stage3_end_to_end_notes_relocate_send_and_decorations_on_temp_sample() {
+        let sample_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("samples")
+            .join("game-server");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("ide-stage3-ui-test-{}-{nonce}", std::process::id()));
+        let _guard = TempDirGuard(tmp.clone());
+        copy_sample_tree(&sample_root, &tmp);
+
+        let project = Project::open(&tmp).expect("임시 샘플 프로젝트 열기 실패");
+        let mut store = NoteStore::load(&project).expect("NoteStore 열기 실패");
+        assert!(store.notes().is_empty());
+
+        // 1) PacketHandler::OnLogin 44~45행에 지시 추가 → 소속 심볼 자동 추출 확인
+        let handler_rel = PathBuf::from("src/net/PacketHandler.cpp");
+        let handler_abs = project.root().join(&handler_rel);
+        let handler_loaded = text::load(&handler_abs).unwrap();
+        let id1 = store.add(
+            &handler_rel,
+            44,
+            45,
+            &handler_loaded.text,
+            "계정 문자열 길이 검사도 함께 넣어 주세요",
+        );
+        let note1 = store.get(id1).unwrap();
+        assert_eq!(
+            note1.anchor.symbol.as_deref(),
+            Some("PacketHandler::OnLogin")
+        );
+        assert_eq!(note1.status, NoteStatus::Draft);
+
+        // 2) CP949 파일에도 지시 추가 → 거터 행 매핑 확인
+        let cp949_rel = PathBuf::from("src/legacy/OldItem.cpp");
+        let cp949_loaded = text::load(&project.root().join(&cp949_rel)).unwrap();
+        let id2 = store.add(&cp949_rel, 1, 2, &cp949_loaded.text, "한글 주석 정리");
+        let row_map = build_note_row_map(store.notes(), "src/legacy/OldItem.cpp");
+        assert_eq!(row_map.get(&0), Some(&NoteStatus::Draft));
+        assert_eq!(row_map.get(&1), Some(&NoteStatus::Draft));
+
+        // 3) `.ide/notes.json` 영속화 확인
+        store.save().unwrap();
+        let mut reloaded = NoteStore::load(&project).unwrap();
+        assert_eq!(reloaded.notes().len(), 2);
+
+        // 4) 보내기 준비 → `.ide/reviews/*.md` 생성, CP949 한글 인용, Sent 상태 전환
+        let prepared = reloaded.prepare_send(&[id1, id2], "w1:p1").unwrap();
+        reloaded.save().unwrap();
+        assert!(prepared.review_file.exists());
+        assert!(!prepared.prompt.contains('\n'));
+        let review_md = std::fs::read_to_string(&prepared.review_file).unwrap();
+        assert!(review_md.contains("PacketHandler::OnLogin"));
+        assert!(review_md.contains("계정 문자열 길이 검사도 함께 넣어 주세요"));
+        assert!(review_md.contains("오래된 아이템 코드"));
+        assert_eq!(reloaded.get(id1).unwrap().status, NoteStatus::Sent);
+        assert_eq!(reloaded.get(id2).unwrap().status, NoteStatus::Sent);
+
+        // 5) 전송 실패 시 Draft로 되돌리고 저장하는 복구 경로 확인
+        reloaded.set_status(id2, NoteStatus::Draft);
+        reloaded.save().unwrap();
+        assert_eq!(reloaded.get(id2).unwrap().status, NoteStatus::Draft);
+
+        // 6) LLM이 위쪽에 3줄을 추가하고 OnLogin의 44행을 수정 → relocate가 줄 이동 + Changed 감지
+        let edited_text = handler_loaded
+            .text
+            .replace(
+                "void PacketHandler::OnLogin",
+                "// line1\n// line2\n// line3\nvoid PacketHandler::OnLogin",
+            )
+            .replace(
+                "result.result = packet.account[0] != '\\0' ? 0 : 1;",
+                "result.result = (packet.account[0] != '\\0' && std::strlen(packet.account) < 32) ? 0 : 1;",
+            );
+        text::save(&handler_abs, &edited_text, &handler_loaded.format).unwrap();
+        let touched = reloaded.relocate(&handler_rel, &edited_text);
+        assert!(touched.contains(&id1));
+        let relocated = reloaded.get(id1).unwrap();
+        assert_eq!(relocated.status, NoteStatus::Changed);
+        assert_eq!(relocated.start_line, 47);
+
+        // 거터 행 매핑도 이동된 새 줄(0-based 46행)에 Changed 상태로 반영
+        let updated_rows = build_note_row_map(reloaded.notes(), "src/net/PacketHandler.cpp");
+        assert_eq!(updated_rows.get(&46), Some(&NoteStatus::Changed));
+        assert!(!updated_rows.contains_key(&43));
+
+        // 7) 확인 완료
+        reloaded.set_status(id1, NoteStatus::Resolved);
+        reloaded.save().unwrap();
+        assert_eq!(reloaded.get(id1).unwrap().status, NoteStatus::Resolved);
     }
 }

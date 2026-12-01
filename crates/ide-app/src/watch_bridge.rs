@@ -118,6 +118,12 @@ mod tests {
     }
 
     #[test]
+    fn sender_is_send_and_sync_for_agent_watcher() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<EventSender<Result<Vec<herdr_client::AgentInfo>, String>>>();
+    }
+
+    #[test]
     fn delivers_batches_in_fifo_order_and_closes_on_drop() {
         let (tx, rx) = channel();
         tx.send(vec![FileEvent::Changed(PathBuf::from("a.cpp"))]);

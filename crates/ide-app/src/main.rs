@@ -909,20 +909,45 @@ impl Workbench {
                 .spawn(async move {
                     let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
                     let before = guard.notes().to_vec();
-                    let mut changed_ids = Vec::new();
+                    let mut newly_changed_count = 0usize;
                     for rel in paths {
-                        if guard.for_file(&rel).is_empty() {
+                        let target_norm = changes_panel::normalize_rel_path(&rel);
+                        // macOS(`/`)·Windows(`\`) 구분자가 달라도 저장된 원래 경로 키로 `relocate`한다.
+                        let stored_paths: Vec<PathBuf> = guard
+                            .notes()
+                            .iter()
+                            .filter(|n| changes_panel::normalize_rel_path(&n.path) == target_norm)
+                            .map(|n| n.path.clone())
+                            .collect();
+                        if stored_paths.is_empty() {
                             continue;
                         }
                         if let Ok(decoded) = text::load(&project.root().join(&rel)) {
-                            let ids = guard.relocate(&rel, &decoded.text);
-                            changed_ids.extend(ids);
+                            let mut seen = HashSet::new();
+                            for stored in stored_paths {
+                                if !seen.insert(stored.clone()) {
+                                    continue;
+                                }
+                                let touched = guard.relocate(&stored, &decoded.text);
+                                for id in touched {
+                                    let was_changed = before
+                                        .iter()
+                                        .find(|n| n.id == id)
+                                        .is_some_and(|n| n.status == NoteStatus::Changed);
+                                    let now_changed = guard
+                                        .get(id)
+                                        .is_some_and(|n| n.status == NoteStatus::Changed);
+                                    if !was_changed && now_changed {
+                                        newly_changed_count += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                     let after = guard.notes().to_vec();
                     if after != before {
                         let _ = guard.save();
-                        Some((after, changed_ids))
+                        Some((after, newly_changed_count))
                     } else {
                         None
                     }
@@ -932,11 +957,10 @@ impl Workbench {
                 if wb.project_generation != project_gen {
                     return;
                 }
-                if let Some((notes, changed_ids)) = outcome {
-                    if !changed_ids.is_empty() {
+                if let Some((notes, newly_changed_count)) = outcome {
+                    if newly_changed_count > 0 {
                         eprintln!(
-                            "[ide] 지시 위치 추적: {}건이 바뀜(다시 볼 것)으로 표시됨",
-                            changed_ids.len()
+                            "[ide] 지시 위치 추적: {newly_changed_count}건이 바뀜(다시 볼 것)으로 표시됨"
                         );
                     }
                     wb.sync_notes_to_views(notes, cx);
