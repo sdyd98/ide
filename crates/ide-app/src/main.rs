@@ -13,6 +13,7 @@ mod theme;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::{prelude::*, *};
 use herdr_client::Client;
@@ -104,14 +105,15 @@ impl Workbench {
     }
 
     fn toolbar(&self) -> impl IntoElement {
-        TitleBar::new().child(
+        // 라이브러리 기본은 위아래 그라데이션이라, Rider처럼 단색으로 덮는다.
+        TitleBar::new().bg(rgb(PANEL_BG)).child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .size_full()
                 .pr_2()
-                .text_sm()
+                .text_size(px(FONT))
                 // 왼쪽: 프로젝트 위젯 (Rider의 프로젝트 이름 + 드롭다운 자리)
                 .child(
                     div()
@@ -129,7 +131,7 @@ impl Workbench {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_xs()
+                                .text_size(px(FONT_SMALL))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("–"),
                         )
@@ -168,53 +170,77 @@ impl Workbench {
 
     fn left_stripe(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let top = [
-            (LeftTool::Project, IconName::Folder, "left-project"),
-            (LeftTool::Changes, IconName::FileDiff, "left-changes"),
-            (LeftTool::Structure, IconName::ListTree, "left-structure"),
+            (
+                LeftTool::Project,
+                IconName::Folder,
+                "left-project",
+                "프로젝트",
+            ),
+            (
+                LeftTool::Changes,
+                IconName::FileDiff,
+                "left-changes",
+                "변경",
+            ),
+            (
+                LeftTool::Structure,
+                IconName::ListTree,
+                "left-structure",
+                "구조",
+            ),
         ];
         let bottom = [
-            (BottomTool::Build, IconName::Hammer, "bottom-build"),
+            (BottomTool::Build, IconName::Hammer, "bottom-build", "빌드"),
             (
                 BottomTool::Problems,
                 IconName::CircleAlert,
                 "bottom-problems",
+                "문제",
             ),
         ];
         stripe()
             .border_r_1()
-            .children(top.map(|(tool, icon, id)| {
-                stripe_button(id, icon, self.left == Some(tool)).on_click(cx.listener(
-                    move |this, _, _, cx| {
+            .children(top.map(|(tool, icon, id, label)| {
+                stripe_button(id, icon, label, self.left == Some(tool), false).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.left = toggle(this.left, tool);
                         cx.notify();
-                    },
-                ))
+                    }),
+                )
             }))
             .child(div().flex_1())
-            .children(bottom.map(|(tool, icon, id)| {
-                stripe_button(id, icon, self.bottom == Some(tool)).on_click(cx.listener(
-                    move |this, _, _, cx| {
+            .children(bottom.map(|(tool, icon, id, label)| {
+                stripe_button(id, icon, label, self.bottom == Some(tool), false).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.bottom = toggle(this.bottom, tool);
                         cx.notify();
-                    },
-                ))
+                    }),
+                )
             }))
     }
 
     fn right_stripe(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tools = [
-            (RightTool::Agents, IconName::Bot, "right-agents"),
-            (RightTool::Notes, IconName::MessageSquare, "right-notes"),
+            (RightTool::Agents, IconName::Bot, "right-agents", "에이전트"),
+            (
+                RightTool::Notes,
+                IconName::MessageSquare,
+                "right-notes",
+                "지시 기록",
+            ),
         ];
+        // 에이전트 창을 닫아 둬도 확인이 필요한 에이전트가 있으면 막대 아이콘에 주황 점을 띄운다.
+        let blocked = self.agents.blocked_count() > 0;
         stripe()
             .border_l_1()
-            .children(tools.map(|(tool, icon, id)| {
-                stripe_button(id, icon, self.right == Some(tool)).on_click(cx.listener(
-                    move |this, _, _, cx| {
+            .children(tools.map(|(tool, icon, id, label)| {
+                let badge = blocked && tool == RightTool::Agents;
+                stripe_button(id, icon, label, self.right == Some(tool), badge).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.right = toggle(this.right, tool);
                         cx.notify();
-                    },
-                ))
+                    }),
+                )
             }))
     }
 
@@ -278,12 +304,14 @@ impl Workbench {
     }
 
     fn editor_area(&self) -> impl IntoElement {
+        // Rider의 Visual Studio 키맵 기준 (docs/plan.md 3-8). macOS 값은 아직 확인 전이라 비워 둔다.
+        // 1단계에서 keymap.rs 한 곳으로 옮겨 안내 문구와 실제 단축키를 같이 만든다.
         let mac = cfg!(target_os = "macos");
         let hints = [
             ("어디서나 검색", if mac { "⇧ 두 번" } else { "Shift 두 번" }),
-            ("파일로 이동", if mac { "⇧⌘O" } else { "Ctrl+Shift+N" }),
-            ("최근 파일", if mac { "⌘E" } else { "Ctrl+E" }),
-            ("프로젝트 창", if mac { "⌘1" } else { "Alt+1" }),
+            ("파일로 이동", if mac { "확인 중" } else { "Ctrl+Shift+T" }),
+            ("최근 파일", if mac { "확인 중" } else { "Ctrl+," }),
+            ("탐색기 창", if mac { "확인 중" } else { "Ctrl+Alt+L" }),
         ];
         div()
             .flex_1()
@@ -311,7 +339,7 @@ impl Workbench {
             .child(
                 div()
                     .pt_3()
-                    .text_xs()
+                    .text_size(px(FONT_SMALL))
                     .text_color(rgb(SUBTLE))
                     .child("단축키는 1단계부터 동작해요"),
             )
@@ -329,7 +357,7 @@ impl Workbench {
             .bg(rgb(PANEL_BG))
             .border_t_1()
             .border_color(rgb(SEAM))
-            .text_xs()
+            .text_size(px(FONT_SMALL))
             .text_color(rgb(MUTED))
             .child("IDE (가칭)")
             .child(div().flex_1())
@@ -360,15 +388,14 @@ impl Render for Workbench {
             .flex_col()
             .bg(rgb(EDITOR_BG))
             .text_color(rgb(TEXT))
-            .text_sm()
+            .text_size(px(FONT))
             .child(self.toolbar())
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .border_t_1()
-                    .border_color(rgb(SEAM))
+                    // 툴바 아래 경계선은 TitleBar가 그린다 (title_bar_border).
                     .child(self.left_stripe(cx))
                     .when_some(self.left, |d, tool| d.child(self.left_panel(tool)))
                     .child(center)
@@ -402,9 +429,17 @@ fn stripe() -> Div {
         .border_color(rgb(SEAM))
 }
 
-fn stripe_button(id: &'static str, icon: IconName, active: bool) -> Stateful<Div> {
+/// 막대 버튼. 마우스를 올리면 이름이 뜨고, `badge`면 오른쪽 위에 주황 점을 띄운다.
+fn stripe_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    active: bool,
+    badge: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
+        .relative()
         .size(px(30.))
         .flex()
         .items_center()
@@ -414,7 +449,19 @@ fn stripe_button(id: &'static str, icon: IconName, active: bool) -> Stateful<Div
         .text_color(rgb(if active { TEXT } else { MUTED }))
         .when(active, |d| d.bg(rgb(SELECTED_BG)))
         .when(!active, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .child(Icon::new(icon).size_4())
+        .when(badge, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .size(px(7.))
+                    .rounded_full()
+                    .bg(rgb(WARNING)),
+            )
+        })
 }
 
 fn toolbar_icon(icon: IconName) -> Div {
@@ -464,7 +511,12 @@ fn placeholder(what: &'static str, when: &'static str) -> Div {
         .flex_col()
         .gap_1()
         .child(div().text_color(rgb(MUTED)).child(what))
-        .child(div().text_xs().text_color(rgb(SUBTLE)).child(when))
+        .child(
+            div()
+                .text_size(px(FONT_SMALL))
+                .text_color(rgb(SUBTLE))
+                .child(when),
+        )
 }
 
 fn main() {
@@ -486,6 +538,8 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // 양쪽 도구 창(260 + 340)과 막대(40 × 2)를 열어도 가운데가 남는 크기.
+                window_min_size: Some(size(px(900.), px(520.))),
                 // 툴바를 제목 표시줄 자리에 그린다 (Rider New UI처럼). Windows 창 버튼도 TitleBar가 그린다.
                 ..TitleBar::window_options()
             };

@@ -120,16 +120,24 @@ impl Agents {
         changed
     }
 
+    /// 사용자 확인을 기다리는 에이전트 수.
+    pub fn blocked_count(&self) -> usize {
+        match &self.load {
+            Load::Ready(agents) => agents
+                .iter()
+                .filter(|a| a.agent_status == AgentStatus::Blocked)
+                .count(),
+            _ => 0,
+        }
+    }
+
     /// 상태바에 보여 줄 (색, 글자).
     pub fn status_summary(&self) -> (u32, String) {
         match &self.load {
             Load::Connecting => (SUBTLE, "herdr 연결 중".into()),
             Load::Failed(_) => (WARNING, "herdr 연결 안 됨".into()),
             Load::Ready(agents) => {
-                let blocked = agents
-                    .iter()
-                    .filter(|a| a.agent_status == AgentStatus::Blocked)
-                    .count();
+                let blocked = self.blocked_count();
                 if blocked > 0 {
                     (WARNING, format!("herdr · 확인 필요 {blocked}"))
                 } else {
@@ -170,6 +178,15 @@ fn status_color(s: AgentStatus) -> u32 {
     }
 }
 
+/// 경로의 마지막 폴더 이름. 끝의 `/`·`\\`는 무시하고, 루트(`/`, `C:\\`)면 그대로 둔다.
+fn last_folder(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    match trimmed.rsplit(['/', '\\']).next() {
+        Some(name) if !name.is_empty() && !name.ends_with(':') => name.to_string(),
+        _ => path.to_string(),
+    }
+}
+
 /// 에이전트 한 줄: 위는 상태 점 + 제목 + 상태, 아래는 종류 · 폴더 · 패인.
 fn agent_row(a: &AgentInfo) -> Div {
     let color = status_color(a.agent_status);
@@ -179,11 +196,8 @@ fn agent_row(a: &AgentInfo) -> Div {
         .clone()
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| kind.clone());
-    let folder = a
-        .cwd
-        .as_deref()
-        .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p).to_string())
-        .unwrap_or_default();
+    let folder = a.cwd.as_deref().map(last_folder).unwrap_or_default();
+    let blocked = a.agent_status == AgentStatus::Blocked;
 
     div()
         .flex()
@@ -193,10 +207,11 @@ fn agent_row(a: &AgentInfo) -> Div {
         .px_2()
         .py_1p5()
         .rounded(px(4.))
-        .hover(|s| s.bg(rgb(HOVER_BG)))
-        .when(a.agent_status == AgentStatus::Blocked, |d| {
-            d.bg(rgb(WARNING_BG))
+        // 확인 필요 행은 마우스를 올려도 경고 색이 유지되게 한다.
+        .when(blocked, |d| {
+            d.bg(rgb(WARNING_BG)).hover(|s| s.bg(rgb(WARNING_BG_HOVER)))
         })
+        .when(!blocked, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
         .child(
             div()
                 .flex()
@@ -207,7 +222,7 @@ fn agent_row(a: &AgentInfo) -> Div {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_xs()
+                        .text_size(px(FONT_SMALL))
                         .text_color(rgb(color))
                         .child(status_label(a.agent_status)),
                 ),
@@ -217,7 +232,7 @@ fn agent_row(a: &AgentInfo) -> Div {
                 .pl_4()
                 .flex()
                 .gap_1()
-                .text_xs()
+                .text_size(px(FONT_SMALL))
                 .text_color(rgb(MUTED))
                 .child(div().flex_shrink_0().child(kind))
                 .child(div().flex_shrink_0().child("·"))
@@ -249,7 +264,12 @@ pub fn panel_body(agents: &Agents) -> Div {
                     .text_color(rgb(WARNING))
                     .child("herdr에 연결하지 못했어요"),
             )
-            .child(div().text_xs().text_color(rgb(MUTED)).child(e.clone())),
+            .child(
+                div()
+                    .text_size(px(FONT_SMALL))
+                    .text_color(rgb(MUTED))
+                    .child(e.clone()),
+            ),
         Load::Ready(list) if list.is_empty() => div()
             .p_3()
             .text_color(rgb(MUTED))
@@ -260,5 +280,20 @@ pub fn panel_body(agents: &Agents) -> Div {
             .gap_0p5()
             .py_1()
             .children(list.iter().map(agent_row)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_folder;
+
+    #[test]
+    fn last_folder_names() {
+        assert_eq!(last_folder("/home/dev/game-server"), "game-server");
+        assert_eq!(last_folder("/home/dev/game-server/"), "game-server");
+        assert_eq!(last_folder(r"C:\work\GameServer\"), "GameServer");
+        assert_eq!(last_folder("/"), "/");
+        assert_eq!(last_folder(r"C:\"), r"C:\");
+        assert_eq!(last_folder("C:"), "C:");
     }
 }

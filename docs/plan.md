@@ -102,18 +102,18 @@
 | 단축키: Rider 키맵 | 아래 표. 기능이 생기는 단계에서 함께 붙인다 |
 | 검색·이동: Search Everywhere, Recent Files, File Structure | 같음. 파일은 1단계, 심볼은 4단계 |
 
-단축키 (macOS 기준, Windows는 Rider Windows 기본 키맵에 맞춰 1단계에서 표를 확정):
+단축키: **Rider의 Visual Studio 키맵을 따른다** (사용자 결정). 아래는 JetBrains 문서로 확인한 Windows 값이다.
+macOS 값과 빠진 항목은 1단계 시작 전에 사용자의 Rider(설정 > Keymap)에서 직접 확인해 이 표를 확정한다.
+출처: [Rider Visual Studio Keymap PDF](https://resources.jetbrains.com/storage/products/rider/docs/Rider_VS_win_shortcuts.pdf), [Keymaps comparison (Windows)](https://www.jetbrains.com/help/rider/Keymaps_Comparison_Windows.html), [Keymaps comparison (macOS)](https://www.jetbrains.com/help/rider/Keymaps_Comparison_Mac.html)
 
-| 동작 | 키 | 단계 |
-| :-- | :-- | :-- |
-| 어디서나 검색 | ⇧ 두 번 | 1 |
-| 파일로 이동 | ⇧⌘O | 1 |
-| 최근 파일 | ⌘E | 1 |
-| 프로젝트 창 열고 닫기 | ⌘1 | 1 |
-| 파일 구조 | ⌘F12 | 4 |
-| 정의로 이동 | ⌘B, ⌘+클릭 | 4 |
-| 참조 찾기 | ⌥F7 | 4 |
-| 에디터로 돌아가기 | Esc | 1 |
+| 동작 | Windows (VS 키맵) | macOS | 단계 |
+| :-- | :-- | :-- | :-- |
+| 어디서나 검색 | Shift 두 번 | ⇧ 두 번 | 1 |
+| 파일로 이동 | Ctrl+Shift+T | 확인 필요 | 1 |
+| 최근 파일 | Ctrl+, (문서끼리 다름, 확인 필요) | 확인 필요 | 1 |
+| 프로젝트(탐색기) 창 | Ctrl+Alt+L | 확인 필요 | 1 |
+| 탐색기에서 현재 파일 찾기 | Alt+Shift+L | 확인 필요 | 1 |
+| 파일 구조, 정의로 이동, 참조 찾기 | 확인 필요 | 확인 필요 | 4 |
 
 ---
 
