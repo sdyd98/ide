@@ -4,6 +4,27 @@
 
 ---
 
+## 2026-12-01 · Claude · 2단계 엔진 (`stage2-engine` 브랜치)
+
+### 한 일 (약속 문서 `docs/stage2-contract.md` 3장 그대로)
+- `ide-core::review`: 그림자 저장소(`.ide/shadow.git`)로 검토 기준점 찍기, 바뀐 파일 목록(추가/수정/삭제/이름 바뀜, +/− 줄 수, 바이너리), 파일별 패치(CP949는 한글로 변환, `\r`·BOM 제거), 공백·줄바꿈 무시 옵션, "검토 완료", 지난 기준점 20개 유지, 5MB 넘는 파일·빌드 폴더 제외, 사용자 git 저장소의 `info/exclude`에 `/.ide/` 한 번 추가.
+- `ide-core::buildfiles`: 추가·삭제·이름 바뀐 C++ 파일의 `.vcxproj` / `.vcxproj.filters` / `CMakeLists.txt` 짝 검사. `.vcxproj`는 대소문자 무시, CMake `GLOB`은 폴더 전체 포함, `.ide/build-pairs-ignore.txt` 예외.
+- `crates/ide-core/examples/review_bench.rs`: 속도 재기.
+
+### 확인한 것
+- `ide-core` 테스트 39개 (2단계 새 테스트 18개, 샘플 게임 서버 복사본으로 실제 git 실행) 두 번 연속 통과. clippy (macOS, Windows 대상) 통과.
+- 속도: 약속 문서 2장 아래 참고. **처음 열기만 느림 (1만 3천 개 파일에 9초)** → 화면에 진행 표시 필요.
+
+### 화면 쪽에 알릴 것
+- `ReviewRepo::open`은 처음에 오래 걸릴 수 있다 (프로젝트당 한 번). 백그라운드에서 부르고 진행 표시.
+- `changes()`는 부를 때마다 지금 상태를 찍는다 (보통 0.1초 안쪽). 파일 감시 이벤트를 300ms 모아서 부르면 된다.
+- 패치가 비어 있거나 `@@`가 없으면 "공백(또는 줄바꿈)만 바뀜" 같은 안내를 보여 주면 좋다.
+
+### 확인 못 한 것
+- Windows 실기 (git 경로, 긴 경로).
+
+---
+
 ## 2026-12-01 · Antigravity · 2단계 화면 (`stage2-ui` 브랜치)
 
 ### 한 일 (`docs/stage2-contract.md` 4장 전체 구현)
