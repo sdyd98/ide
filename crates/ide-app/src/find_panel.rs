@@ -11,7 +11,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
-use ide_core::symbols::{Symbol, Usage, UsageKind, Usages};
+use ide_core::symbols::{Symbol, Usage, UsageKind, UsageScope, Usages};
 
 use crate::keymap::{self, ShortcutId};
 use crate::symbols_ui::{format_symbol_location, symbol_kind_visual, usage_kind_visual};
@@ -32,6 +32,8 @@ pub enum FindPanelEvent {
     JumpTo { path: PathBuf, line: u32, col: u32 },
     /// 현재 대상 심볼의 참조를 다시 검색.
     Refresh(Symbol),
+    /// "라이브러리 포함" 토글 또는 `[포함해서 찾기]` 클릭으로 검색 범위가 바뀜(현재 대상이 있으면 재검색).
+    ScopeChanged(Option<Symbol>),
 }
 
 /// 참조 전체 모드에서 나눈 4개 묶음.
@@ -112,8 +114,16 @@ const GROUP_UNCERTAIN_CALLS: &str = "group:uncertain-calls";
 pub struct FindPanel {
     project_opened: bool,
     mode: FindViewMode,
+    /// "라이브러리 포함" 토글 상태 (기본 false = 내 코드만). 창을 닫아도 마지막 선택을 기억한다.
+    include_libraries: bool,
+    /// 현재 로딩 중이거나 표시 중인 대상 심볼 (로딩 중 토글 변경 시에도 재검색 가능).
+    current_target: Option<Symbol>,
     loading_name: Option<String>,
     usages: Option<Usages>,
+    /// 현재 `self.usages` 결과를 검색할 때 적용한 범위.
+    result_scope: UsageScope,
+    /// `UsageScope::Project`로 찾았을 때 같은 이름이 언급된 라이브러리 파일 수.
+    library_mentions: usize,
     /// 접혀 있는 그룹 키 집합. 확실하지 않은 묶음은 기본으로 접어 둔다.
     collapsed_groups: HashSet<String>,
     /// 마지막으로 클릭한 항목 식별자(강조 표시용).
@@ -127,8 +137,12 @@ impl FindPanel {
         Self {
             project_opened: false,
             mode: FindViewMode::Usages,
+            include_libraries: false,
+            current_target: None,
             loading_name: None,
             usages: None,
+            result_scope: UsageScope::Project,
+            library_mentions: 0,
             collapsed_groups: default_collapsed_groups(),
             selected_key: None,
         }
@@ -136,6 +150,23 @@ impl FindPanel {
 
     pub fn mode(&self) -> FindViewMode {
         self.mode
+    }
+
+    /// 현재 "라이브러리 포함" 토글에 대응하는 `UsageScope` (기본 `UsageScope::Project`).
+    pub fn usage_scope(&self) -> UsageScope {
+        if self.include_libraries {
+            UsageScope::All
+        } else {
+            UsageScope::Project
+        }
+    }
+
+    /// 외부(예: 사용처 팝업의 `[포함해서 찾기]`)에서 "라이브러리 포함" 토글 상태를 바꾼다.
+    pub fn set_include_libraries(&mut self, include: bool, cx: &mut Context<Self>) {
+        if self.include_libraries != include {
+            self.include_libraries = include;
+            cx.notify();
+        }
     }
 
     pub fn result_count(&self) -> usize {
@@ -154,23 +185,37 @@ impl FindPanel {
 
     pub fn reset_for_project(&mut self, project_opened: bool, cx: &mut Context<Self>) {
         self.project_opened = project_opened;
+        self.current_target = None;
         self.loading_name = None;
         self.usages = None;
+        self.result_scope = UsageScope::Project;
+        self.library_mentions = 0;
         self.collapsed_groups = default_collapsed_groups();
         self.selected_key = None;
         cx.notify();
     }
 
-    pub fn set_loading(&mut self, target_name: String, mode: FindViewMode, cx: &mut Context<Self>) {
+    pub fn set_loading(&mut self, target: Symbol, mode: FindViewMode, cx: &mut Context<Self>) {
         self.mode = mode;
-        self.loading_name = Some(target_name);
+        self.loading_name = Some(target.qualified_name());
+        self.current_target = Some(target);
         cx.notify();
     }
 
-    pub fn set_result(&mut self, usages: Usages, mode: FindViewMode, cx: &mut Context<Self>) {
+    pub fn set_result(
+        &mut self,
+        usages: Usages,
+        mode: FindViewMode,
+        scope: UsageScope,
+        library_mentions: usize,
+        cx: &mut Context<Self>,
+    ) {
         self.mode = mode;
         self.loading_name = None;
+        self.current_target = Some(usages.target.clone());
         self.usages = Some(usages);
+        self.result_scope = scope;
+        self.library_mentions = library_mentions;
         self.collapsed_groups = default_collapsed_groups();
         self.selected_key = None;
         cx.notify();
@@ -279,6 +324,54 @@ impl FindPanel {
                 )
             })
             .child(div().flex_1())
+            .child({
+                let include_libs = self.include_libraries;
+                div()
+                    .id("find-toggle-libraries")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(11.))
+                    .when(include_libs, |d| {
+                        d.bg(rgb(TOGGLE_ACTIVE_BG))
+                            .border_color(rgb(TAB_ACTIVE_BORDER))
+                            .text_color(rgb(TEXT))
+                    })
+                    .when(!include_libs, |d| {
+                        d.bg(rgb(EDITOR_BG))
+                            .border_color(rgb(SEAM))
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
+                    })
+                    .tooltip(|window, cx| {
+                        Tooltip::new(
+                            "기본은 내 코드만 찾습니다. 켜면 ThirdParty 등 라이브러리 파일까지 함께 찾습니다.",
+                        )
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.include_libraries = !this.include_libraries;
+                        let target = this.current_target.clone();
+                        cx.emit(FindPanelEvent::ScopeChanged(target));
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if include_libs {
+                            IconName::SquareCheck
+                        } else {
+                            IconName::Square
+                        })
+                        .size_3()
+                        .text_color(rgb(if include_libs { LINK } else { MUTED })),
+                    )
+                    .child("라이브러리 포함")
+            })
             .when(self.usages.is_some(), |d| {
                 d.child(
                     div()
@@ -365,6 +458,52 @@ impl FindPanel {
         };
 
         let mut container = div().py_1().flex().flex_col().gap_1();
+
+        if self.result_scope == UsageScope::Project && self.library_mentions > 0 {
+            let target_for_all = usages.target.clone();
+            container = container.child(
+                div()
+                    .mx_2()
+                    .mb_1()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(4.))
+                    .bg(rgb(EDITOR_BG))
+                    .border_1()
+                    .border_color(rgb(SEAM))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(FONT_SMALL))
+                    .text_color(rgb(MUTED))
+                    .child(Icon::new(IconName::Info).size_3p5().text_color(rgb(INFO)))
+                    .child(format!(
+                        "라이브러리 파일 {}개에도 같은 이름이 있어요",
+                        self.library_mentions
+                    ))
+                    .child(
+                        div()
+                            .id("find-include-libraries-now")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(rgb(TOGGLE_ACTIVE_BG))
+                            .border_1()
+                            .border_color(rgb(TAB_ACTIVE_BORDER))
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(SELECTED_BG)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.include_libraries = true;
+                                cx.emit(FindPanelEvent::ScopeChanged(Some(target_for_all.clone())));
+                                cx.notify();
+                            }))
+                            .child("포함해서 찾기"),
+                    ),
+            );
+        }
 
         if usages.hidden_other_class > 0 {
             container = container.child(

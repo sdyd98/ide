@@ -1058,13 +1058,45 @@ fn solution_item_icon(kind: ItemKind, path: &Path) -> (IconName, u32) {
     }
 }
 
-/// 상대 경로면 프로젝트 루트 기준으로 합치고, 이미 절대 경로면 그대로 둔다.
+/// 상대 경로면 프로젝트 루트 기준으로 합친 뒤 `.`/`..`을 어휘적으로 정리한다.
+/// 이미 절대 경로면 그대로 정리해 돌려준다(`../ShareDir/proto/x.proto` 같은 루트 밖 항목도 중복 탭 없이 열기 위함).
 pub(crate) fn resolve_path(root: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
+    let combined = if path.is_absolute() {
         path.to_path_buf()
     } else {
         root.join(path)
+    };
+    normalize_lexical_path(&combined)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                has_root = true;
+                out.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+        }
     }
+    out
 }
 
 /// 프로젝트 루트 기준 정규화 상대 경로(`/` 구분자). 루트 바깥(`..`) 경로도 최대한 정규화한다.
@@ -1611,11 +1643,76 @@ mod tests {
             SolutionRowKind::Project { loaded: false, .. }
         ));
 
-        // 루트 바깥(`..`) 경로 정규화 확인
-        let rel = relative_norm_for_solution(
-            Path::new("/workspace/game"),
-            Path::new("/workspace/ShareDir/proto/x.proto"),
+        // 루트 바깥(`..`) 경로 합치기·상대 경로 왕복 정규화 확인
+        let root = Path::new("/workspace/game");
+        let resolved_outside = super::resolve_path(root, Path::new("../ShareDir/proto/x.proto"));
+        assert_eq!(
+            resolved_outside,
+            PathBuf::from("/workspace/ShareDir/proto/x.proto")
         );
+        let rel = relative_norm_for_solution(root, &resolved_outside);
         assert_eq!(rel, "../ShareDir/proto/x.proto");
+    }
+
+    #[test]
+    fn loads_real_multi_project_fixture_and_game_server_solutions() {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+
+        use ide_core::solution;
+
+        use super::{
+            SOLUTION_ROOT_KEY, SolutionRowKind, collect_missing_solution_files,
+            find_solution_file_chain, flatten_solution_rows,
+        };
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("저장소 루트")
+            .to_path_buf();
+
+        // 1. fixtures/solution-multi (다중 프로젝트, 2단 솔루션 폴더, 없는 프로젝트, 필터, &amp; 헤더)
+        let multi_root = repo_root.join("fixtures/solution-multi");
+        let slns = solution::find_solutions(&multi_root);
+        assert_eq!(slns, vec![PathBuf::from("Multi.sln")]);
+        let multi = solution::load(&multi_root, &slns[0]).expect("Multi.sln 읽기");
+        assert_eq!(multi.name, "Multi");
+        assert!(!multi.configurations.is_empty());
+        let nodes = multi.tree();
+        let missing = collect_missing_solution_files(&multi_root, &multi);
+        assert!(
+            multi.projects.iter().any(|p| !p.loaded),
+            "없는 프로젝트(loaded=false)가 포함되어야 함"
+        );
+        let chain = find_solution_file_chain(&nodes, "Server/src/net/Session.cpp")
+            .expect("Multi.sln 트리에서 Session.cpp를 찾아야 함");
+        let mut expanded = HashSet::new();
+        expanded.insert(SOLUTION_ROOT_KEY.to_string());
+        for k in &chain[..chain.len() - 1] {
+            expanded.insert(k.clone());
+        }
+        let rows = flatten_solution_rows(&multi, &nodes, &expanded, &missing);
+        assert!(rows.iter().any(|r| matches!(
+            &r.kind,
+            SolutionRowKind::File { path, missing: false, .. }
+            if path == std::path::Path::new("Server/src/net/Session.cpp")
+        )));
+        assert!(
+            multi
+                .locate(std::path::Path::new("Server/src/net/Session.cpp"))
+                .is_some()
+        );
+
+        // 2. samples/game-server (GameServer.sln)
+        let sample_root = repo_root.join("samples/game-server");
+        let sample_slns = solution::find_solutions(&sample_root);
+        assert_eq!(sample_slns, vec![PathBuf::from("GameServer.sln")]);
+        let game = solution::load(&sample_root, &sample_slns[0]).expect("GameServer.sln 읽기");
+        assert_eq!(game.name, "GameServer");
+        assert!(
+            game.locate(std::path::Path::new("src/net/Session.cpp"))
+                .is_some()
+        );
     }
 }

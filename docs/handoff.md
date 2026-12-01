@@ -4,6 +4,38 @@
 
 ---
 
+## 2026-12-02 · Antigravity · `rider-ui-engine` 병합 및 참조 찾기 범위(3장 F) 구현 (`rider-ui` 브랜치)
+
+### 한 일 (`rider-ui-engine` `13df3a8` 병합 `06128cf` + `docs/rider-ui-contract.md` 3장 F 반영, `crates/ide-app`만 수정)
+- **실제 `ide-core::solution` 연결 및 루트 밖 경로 정리 (`main.rs`, `project_tree.rs`)**:
+  - `solution::{find_solutions, load, current_branch, locate}` 주변 임시 `catch_unwind`를 모두 제거하고 실제 엔진 호출로 전환.
+  - `project_tree::resolve_path`에 `.`/`..` 어휘 정규화를 넣어 `../ShareDir/proto/x.proto` 같은 루트 바깥 솔루션 항목도 중복 탭 없이 열고, 상태바 위치 경로(`build_status_breadcrumbs`)와 솔루션 트리 위치 찾기가 그대로 매칭되도록 보강.
+  - `fixtures/solution-multi/Multi.sln`(다중 프로젝트·2단 솔루션 폴더·없는 프로젝트·`Network` 필터·`&amp;` 헤더)과 `samples/game-server/GameServer.sln`을 실제 엔진으로 읽어 트리 평탄화·위치 찾기·상태바 위치 경로를 검증하는 통합 테스트 추가.
+- **F. 참조 찾기 범위 — 기본 내 코드만 (`find_panel.rs`, `symbol_popup.rs`, `main.rs`)**:
+  - **F-1**: `⇧F12`·`⌥⌘F`·`⇧⌥F` 모두 `SymbolIndex::usages_in(&target, scope)`로 전환. 기본 범위는 `UsageScope::Project`(내 코드만), `⇧⌥F` 팝업은 항상 `UsageScope::Project`로 즉시 표시.
+  - **F-2**: 찾기 창 머리에 `"라이브러리 포함"` 체크 토글 추가. 켜면 `UsageScope::All`로 현재(또는 로딩 중) 대상을 즉시 재검색하며, 하단 찾기 창을 닫았다 다시 열어도 `FindPanel`의 마지막 선택을 기억.
+  - **F-3**: 내 코드만 찾았고 `library_files_mentioning(&target) > 0`이면 찾기 창과 `⇧⌥F` 사용처 팝업 모두에 `"라이브러리 파일 N개에도 같은 이름이 있어요 [포함해서 찾기]"` 배너 표시(내 코드 결과가 0건이어도 표시). `[포함해서 찾기]` 클릭 시 `"라이브러리 포함"` 토글을 켜고 `UsageScope::All`로 찾기 창에서 즉시 재검색. `SymbolPopup` 스크롤 인덱스 계산(`selected_scroll_child_index`)도 배너 오프셋 반영.
+  - **F-4**: `start_solution_and_branch_load` 백그라운드 작업 안에서 솔루션 읽기 직후 `SymbolIndex::set_solution(Some(&sln))`(솔루션 없으면 `None`) 호출. `.sln`/`.vcxproj`/`.vcxproj.filters` 변경 감시로 재로딩할 때도 동일하게 갱신.
+  - **F-5**: 정의로 이동(`F12`)과 심볼 검색은 범위 제한 없이 라이브러리까지 그대로 유지.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 71개 전체 통과 (신규 2개 + 보강 1개: `fixtures/solution-multi`·`samples/game-server` 실제 솔루션 로드·트리·위치 찾기, `Multi.sln` 상태바 위치 경로 및 `ThirdParty` 라이브러리 파일 `UsageScope::Project`/`All`·`library_files_mentioning` 통합 검증, `SymbolPopup` 이중 배너 스크롤 오프셋)
+- `cargo test -p ide-core` 74개 전체 통과 (ignored 4개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- 병합 외 `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client`·`samples/`·`fixtures/` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- macOS·Windows(winbox) 실제 창에서 2-3 픽셀 치수·색 비교, `GameServer.sln`·`fixtures/solution-multi` 솔루션 탭, `"라이브러리 포함"` 토글·안내 실기 동작, 그리고 E-1(Windows 최대화 빈 띠 — 아래 이전 기록 질문 참고).
+
+### 다음 할 일
+- Claude: `rider-ui` 브랜치를 macOS와 winbox(Rider와 나란히) 실제 창에서 확인(6장 픽셀 측정, `samples/game-server`·`fixtures/solution-multi` 솔루션 탭, 3장 F `"라이브러리 포함"` 토글 및 라이브러리 안내, E-2 마지막 탭 닫기 후 단축키, E-1 `gpui-pre-windows` 원인 확인).
+
+---
+
 ## 2026-12-02 · Antigravity · Rider 화면 맞추기 (`rider-ui` 브랜치, `ide-core::solution` 스텁 연동 전 화면 구현)
 
 ### 한 일 (`docs/rider-ui-contract.md` 2장·3장 A~E 반영, `crates/ide-app`만 수정)

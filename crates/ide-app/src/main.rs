@@ -24,7 +24,6 @@ mod theme;
 mod watch_bridge;
 
 use std::collections::{HashMap, HashSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -42,7 +41,9 @@ use ide_core::notes::{Note, NoteStatus, NoteStore, PreparedSend};
 use ide_core::project::{FileIndex, Project};
 use ide_core::review::{ChangeSet, DiffOptions, FileChange, ReviewRepo};
 use ide_core::solution::{self, Solution};
-use ide_core::symbols::{self, MacroRules, OutlineItem, Symbol, SymbolIndex, SymbolKind};
+use ide_core::symbols::{
+    self, MacroRules, OutlineItem, Symbol, SymbolIndex, SymbolKind, UsageScope,
+};
 use ide_core::text;
 use ide_core::watch::{FileEvent, ProjectWatcher};
 
@@ -256,9 +257,9 @@ struct Workbench {
     outline_dirty: bool,
     /// 커서 기반 비동기 탐색(`F12`, `⇧F12`, `⇧⌥F`, `⌥⌘F`의 `lookup`) 세대.
     goto_generation: u64,
-    /// 하단 찾기 도구 창(`⇧F12`, `⌥⌘F`) 비동기 `usages_of` 세대.
+    /// 하단 찾기 도구 창(`⇧F12`, `⌥⌘F`) 비동기 `usages_in` 세대.
     find_panel_generation: u64,
-    /// 커서 옆 사용처 팝업(`⇧⌥F`) 비동기 `usages_of` 세대.
+    /// 커서 옆 사용처 팝업(`⇧⌥F`) 비동기 `usages_in` 세대.
     usages_popup_generation: u64,
     /// 뒤로/앞으로 탐색 위치 기록 (4단계 8번).
     nav_history: NavHistory,
@@ -443,7 +444,7 @@ impl Workbench {
                 }
             },
         ));
-        // 찾기 도구 창 이벤트 처리 (4단계).
+        // 찾기 도구 창 이벤트 처리 (4단계 + 참조 찾기 범위).
         subscriptions.push(cx.subscribe_in(
             &find_panel,
             window,
@@ -457,6 +458,15 @@ impl Workbench {
                         FindViewMode::IncomingCalls => UsageFollowUp::IncomingCalls,
                     };
                     this.run_usages_for_symbol(sym.clone(), follow_up, None, window, cx);
+                }
+                FindPanelEvent::ScopeChanged(target) => {
+                    if let Some(sym) = target {
+                        let follow_up = match this.find_panel.read(cx).mode() {
+                            FindViewMode::Usages => UsageFollowUp::FindPanelUsages,
+                            FindViewMode::IncomingCalls => UsageFollowUp::IncomingCalls,
+                        };
+                        this.run_usages_for_symbol(sym.clone(), follow_up, None, window, cx);
+                    }
                 }
             },
         ));
@@ -741,8 +751,8 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 백그라운드에서 프로젝트 루트의 `.sln` 솔루션·트리와 git 브랜치를 읽는다.
-    /// `ide-core::solution` 뼈대(`todo!()`) 상태에서도 앱이 죽지 않도록 `catch_unwind`로 감싼다.
+    /// 백그라운드에서 프로젝트 루트의 `.sln` 솔루션·트리와 git 브랜치를 읽고,
+    /// `SymbolIndex::set_solution`에 내 코드 범위를 반영한다 (docs/rider-ui-contract.md 3장 F-4).
     fn start_solution_and_branch_load(
         &mut self,
         project: Project,
@@ -753,24 +763,24 @@ impl Workbench {
         self.solution_generation = self.solution_generation.wrapping_add(1);
         let sln_gen = self.solution_generation;
         let root = project.root().to_path_buf();
+        let symbol_index = self.symbol_index.clone();
 
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    let branch = catch_unwind(AssertUnwindSafe(|| solution::current_branch(&root)))
-                        .ok()
-                        .flatten();
-                    let sln_bundle = catch_unwind(AssertUnwindSafe(|| {
+                    let branch = solution::current_branch(&root);
+                    let sln_bundle = (|| {
                         let slns = solution::find_solutions(&root);
                         let first = slns.into_iter().next()?;
                         let sln = solution::load(&root, &first).ok()?;
                         let nodes = sln.tree();
                         let missing = project_tree::collect_missing_solution_files(&root, &sln);
                         Some((sln, nodes, missing))
-                    }))
-                    .ok()
-                    .flatten();
+                    })();
+                    if let Some(index) = &symbol_index {
+                        index.set_solution(sln_bundle.as_ref().map(|(sln, _, _)| sln));
+                    }
                     (branch, sln_bundle)
                 })
                 .await;
@@ -860,11 +870,7 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let branch = cx
                 .background_executor()
-                .spawn(async move {
-                    catch_unwind(AssertUnwindSafe(|| solution::current_branch(&root)))
-                        .ok()
-                        .flatten()
-                })
+                .spawn(async move { solution::current_branch(&root) })
                 .await;
             let _ = this.update(cx, |wb, cx| {
                 if wb.project_generation != project_gen {
@@ -2649,7 +2655,8 @@ impl Workbench {
         .detach();
     }
 
-    /// 확정된 대상 심볼에 대해 `SymbolIndex::usages_of`를 백그라운드 실행해 찾기 창이나 사용처 팝업에 띄운다.
+    /// 확정된 대상 심볼에 대해 `SymbolIndex::usages_in`을 백그라운드 실행해 찾기 창이나 사용처 팝업에 띄운다.
+    /// 기본 범위는 내 코드만(`UsageScope::Project`)이며, 찾기 창은 "라이브러리 포함" 토글 선택을 따른다.
     fn run_usages_for_symbol(
         &mut self,
         target: Symbol,
@@ -2663,6 +2670,12 @@ impl Workbench {
         };
         let project_gen = self.project_generation;
         let target_name = target.qualified_name();
+        let scope = match follow_up {
+            UsageFollowUp::FindPanelUsages | UsageFollowUp::IncomingCalls => {
+                self.find_panel.read(cx).usage_scope()
+            }
+            UsageFollowUp::ShowUsagesPopup => UsageScope::Project,
+        };
 
         let (req_gen, origin_nav, notice_gen) = match follow_up {
             UsageFollowUp::FindPanelUsages => {
@@ -2670,7 +2683,7 @@ impl Workbench {
                 let panel_gen = self.find_panel_generation;
                 self.bottom = Some(BottomTool::Find);
                 self.find_panel.update(cx, |p, cx| {
-                    p.set_loading(target_name.clone(), FindViewMode::Usages, cx);
+                    p.set_loading(target.clone(), FindViewMode::Usages, cx);
                 });
                 cx.notify();
                 (panel_gen, None, None)
@@ -2680,7 +2693,7 @@ impl Workbench {
                 let panel_gen = self.find_panel_generation;
                 self.bottom = Some(BottomTool::Find);
                 self.find_panel.update(cx, |p, cx| {
-                    p.set_loading(target_name.clone(), FindViewMode::IncomingCalls, cx);
+                    p.set_loading(target.clone(), FindViewMode::IncomingCalls, cx);
                 });
                 cx.notify();
                 (panel_gen, None, None)
@@ -2697,9 +2710,17 @@ impl Workbench {
 
         let started = Instant::now();
         cx.spawn_in(window, async move |this, cx| {
-            let usages = cx
+            let (usages, library_mentions) = cx
                 .background_executor()
-                .spawn(async move { index.usages_of(&target) })
+                .spawn(async move {
+                    let usages = index.usages_in(&target, scope);
+                    let library_mentions = if scope == UsageScope::Project {
+                        index.library_files_mentioning(&target)
+                    } else {
+                        0
+                    };
+                    (usages, library_mentions)
+                })
                 .await;
 
             let _ = this.update_in(cx, |wb, window, cx| {
@@ -2730,25 +2751,42 @@ impl Workbench {
                         }
                     }
                 }
+                let scope_label = match scope {
+                    UsageScope::Project => "내 코드",
+                    UsageScope::All => "라이브러리 포함",
+                };
                 eprintln!(
-                    "[ide] 참조 찾기 완료: {} ({}건, 다른 클래스 제외 {}건, {}ms)",
+                    "[ide] 참조 찾기 완료({scope_label}): {} ({}건, 다른 클래스 제외 {}건, 라이브러리 언급 {}파일, {}ms)",
                     usages.target.qualified_name(),
                     usages.items.len(),
                     usages.hidden_other_class,
+                    library_mentions,
                     started.elapsed().as_millis()
                 );
                 match follow_up {
                     UsageFollowUp::FindPanelUsages => {
                         wb.bottom = Some(BottomTool::Find);
                         wb.find_panel.update(cx, |p, cx| {
-                            p.set_result(usages, FindViewMode::Usages, cx);
+                            p.set_result(
+                                usages,
+                                FindViewMode::Usages,
+                                scope,
+                                library_mentions,
+                                cx,
+                            );
                         });
                         cx.notify();
                     }
                     UsageFollowUp::IncomingCalls => {
                         wb.bottom = Some(BottomTool::Find);
                         wb.find_panel.update(cx, |p, cx| {
-                            p.set_result(usages, FindViewMode::IncomingCalls, cx);
+                            p.set_result(
+                                usages,
+                                FindViewMode::IncomingCalls,
+                                scope,
+                                library_mentions,
+                                cx,
+                            );
                         });
                         cx.notify();
                     }
@@ -2760,6 +2798,8 @@ impl Workbench {
                             SymbolPopupKind::UsagesList {
                                 usages,
                                 show_uncertain: false,
+                                scope,
+                                library_mentions,
                             },
                             anchor,
                             window,
@@ -2805,15 +2845,46 @@ impl Workbench {
                     this.close_symbol_popup(window, cx);
                     this.run_usages_for_symbol(sym, fu, anc, window, cx);
                 }
-                SymbolPopupEvent::OpenInFindPanel(usages) => {
+                SymbolPopupEvent::OpenInFindPanel {
+                    usages,
+                    scope,
+                    library_mentions,
+                } => {
                     let usages = usages.clone();
+                    let scope = *scope;
+                    let library_mentions = *library_mentions;
                     this.close_symbol_popup(window, cx);
-                    this.find_panel_generation = this.find_panel_generation.wrapping_add(1);
-                    this.bottom = Some(BottomTool::Find);
+                    if this.find_panel.read(cx).usage_scope() != scope {
+                        // 찾기 창이 이미 "라이브러리 포함"을 켜 둔 상태라면 그 설정에 맞춰 다시 찾는다.
+                        this.run_usages_for_symbol(
+                            usages.target,
+                            UsageFollowUp::FindPanelUsages,
+                            None,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.find_panel_generation = this.find_panel_generation.wrapping_add(1);
+                        this.bottom = Some(BottomTool::Find);
+                        this.find_panel.update(cx, |p, cx| {
+                            p.set_result(usages, FindViewMode::Usages, scope, library_mentions, cx);
+                        });
+                        cx.notify();
+                    }
+                }
+                SymbolPopupEvent::IncludeLibrariesInFindPanel(sym) => {
+                    let sym = sym.clone();
+                    this.close_symbol_popup(window, cx);
                     this.find_panel.update(cx, |p, cx| {
-                        p.set_result(usages, FindViewMode::Usages, cx);
+                        p.set_include_libraries(true, cx);
                     });
-                    cx.notify();
+                    this.run_usages_for_symbol(
+                        sym,
+                        UsageFollowUp::FindPanelUsages,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
                 SymbolPopupEvent::SelectFile(path) => {
                     let path = path.clone();
@@ -4795,12 +4866,11 @@ fn build_status_breadcrumbs(
             .ok()
             .map(Path::to_path_buf)
     });
+    let solution_rel = project_tree::relative_norm_for_solution(project.root(), abs_path);
 
     let located_in_solution = solution.and_then(|sln| {
-        let rel = rel_path.as_deref()?;
-        catch_unwind(AssertUnwindSafe(|| sln.locate(rel)))
-            .ok()
-            .flatten()
+        sln.locate(Path::new(&solution_rel))
+            .or_else(|| rel_path.as_deref().and_then(|rel| sln.locate(rel)))
             .map(|(proj, filter)| (sln, proj.name.clone(), filter.map(str::to_string)))
     });
 
@@ -5244,5 +5314,90 @@ mod tests {
             Some(&origin),
             true
         ));
+    }
+
+    #[test]
+    fn builds_solution_breadcrumbs_and_filters_library_usages_by_scope() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use ide_core::project::Project;
+        use ide_core::solution;
+        use ide_core::symbols::{MacroRules, SymbolIndex, UsageScope};
+
+        use super::build_status_breadcrumbs;
+
+        // 1. fixtures/solution-multi 실제 솔루션으로 상태바 위치 경로 검증
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("저장소 루트")
+            .to_path_buf();
+        let multi_root = repo_root.join("fixtures/solution-multi");
+        let multi_proj = Project::open(&multi_root).expect("fixture 프로젝트 열기");
+        let multi_sln = solution::load(&multi_root, Path::new("Multi.sln")).expect("Multi.sln");
+        let session_abs = multi_root.join("Server/src/net/Session.cpp");
+        let crumbs = build_status_breadcrumbs(
+            Some(&multi_proj),
+            Some(&multi_sln),
+            Some(&session_abs),
+            Some(Path::new("Server/src/net/Session.cpp")),
+            None,
+        );
+        let labels: Vec<&str> = crumbs.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["Multi", "Server", "Network", "Session.cpp"]);
+
+        // 2. 임시 프로젝트(내 코드 + ThirdParty 라이브러리)에서 UsageScope::Project vs All + library_files_mentioning 검증
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("ide_scope_test_{nonce}"));
+        std::fs::create_dir_all(tmp.join("App")).unwrap();
+        std::fs::create_dir_all(tmp.join("ThirdParty/boost")).unwrap();
+        std::fs::write(
+            tmp.join("App/Main.cpp"),
+            "void Dispatch() {}\nvoid Run() { Dispatch(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("ThirdParty/boost/Helper.hpp"),
+            "void LibCall() { Dispatch(); }\n",
+        )
+        .unwrap();
+
+        let proj = Project::open(&tmp).expect("임시 프로젝트 열기");
+        let index = SymbolIndex::new(&proj, MacroRules::default());
+        index.set_solution(None);
+        index.build(|_, _| {});
+
+        let main_text = std::fs::read_to_string(tmp.join("App/Main.cpp")).unwrap();
+        let lookup = index
+            .lookup(Path::new("App/Main.cpp"), &main_text, 1, 6)
+            .expect("Dispatch 심볼 찾기");
+        let target = lookup
+            .here
+            .or_else(|| lookup.targets.into_iter().next())
+            .expect("Dispatch 대상");
+
+        // 기본(Project): ThirdParty 제외, library_files_mentioning == 1
+        let project_usages = index.usages_in(&target, UsageScope::Project);
+        assert!(
+            project_usages
+                .items
+                .iter()
+                .all(|u| !u.path.to_string_lossy().contains("ThirdParty"))
+        );
+        assert_eq!(index.library_files_mentioning(&target), 1);
+
+        // 라이브러리 포함(All): ThirdParty/boost/Helper.hpp 포함
+        let all_usages = index.usages_in(&target, UsageScope::All);
+        assert!(
+            all_usages
+                .items
+                .iter()
+                .any(|u| u.path.to_string_lossy().contains("ThirdParty"))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
