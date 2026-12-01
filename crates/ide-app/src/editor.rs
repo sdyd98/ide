@@ -11,28 +11,32 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::input::FoldRange;
 use gpui_kit::component::Icon;
 use gpui_kit::component::diff::{
     Diff, DiffAnnotation, DiffFile, DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode,
     DiffSide, DiffState,
 };
 use gpui_kit::component::input::{
-    Editor, EditorState, InputEvent, InputHitArea, LineDecorationCollection, Position,
-    RopeExt as _, Textarea, TextareaState, default_context_menu,
+    Editor, EditorState, GutterStyle, InputEvent, InputHitArea, LineDecorationCollection, Position,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, Textarea,
+    TextareaState, default_context_menu,
 };
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
 use ide_core::notes::{Note, NoteStatus};
 use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange, FilePatch};
-use ide_core::symbols::{self, Symbol};
+use ide_core::symbols::{self, OutlineItem, Symbol, SymbolKind};
 use ide_core::text::{self, Encoding, TextFormat};
 
 use crate::changes_panel::{default_diff_options, normalize_rel_path, status_visual};
+use crate::editor_folding;
 use crate::keymap;
 use crate::nav_history::NavLocation;
 use crate::note_decorations::{
@@ -41,7 +45,7 @@ use crate::note_decorations::{
 };
 use crate::notes_panel::{format_line_range, note_status_color};
 use crate::symbols_ui::{byte_col_to_char_col, extract_changed_line_ranges, symbol_kind_visual};
-use crate::theme::*;
+use crate::theme::{self, *};
 
 /// 이 크기 이상이면 첫 화면 지연을 줄이기 위해 구문 강조·접기를 끄고 연다 (1MB).
 pub const LARGE_FILE_BYTES: usize = 1024 * 1024;
@@ -126,6 +130,8 @@ pub enum EditorWorkspaceEvent {
     SetNoteStatus { id: u64, status: NoteStatus },
     /// 기존 지시 삭제.
     DeleteNote(u64),
+    /// 파일 열기 실패 (예: 솔루션 트리의 아직 생성되지 않은 파일 클릭 시 상태바 안내).
+    OpenFileFailed(String),
 }
 
 /// 상태바에 표시할 현재 파일 정보 스냅샷.
@@ -169,6 +175,12 @@ struct OpenTab {
     editor: Entity<EditorState>,
     /// 지시가 달린 줄의 배경 강조·거터 아이콘 컬렉션.
     note_decorations: LineDecorationCollection,
+    /// 커서 아래 같은 식별자 강조 컬렉션 (`#3C4248`, Visual Assist Dark).
+    occurrence_decorations: RangeDecorationCollection,
+    /// 직전에 같은 이름 강조를 계산한 단어와 버퍼 길이(변경 없을 때 재검색 생략).
+    last_occurrence_key: Option<(String, usize)>,
+    /// 함수 구분선(`1px #4D4D4D`)을 그릴 0-based 버퍼 줄 목록 (엔진 `outline`의 함수 정의 시작 줄).
+    function_separator_rows: Vec<usize>,
     /// 오른쪽 클릭 메뉴를 띄운 0-based 줄 (선택 영역이 비어 있을 때 대상 줄로 사용).
     last_context_row: Rc<Cell<Option<usize>>>,
     format: TextFormat,
@@ -312,6 +324,8 @@ impl WorkspaceTab {
 
 /// 중앙 멀티 탭 에디터·비교 화면 독립 엔티티.
 pub struct EditorWorkspace {
+    /// 열린 탭이 없을 때도 작업 창 단축키가 즉시 동작하도록 유지하는 에디터 영역 포커스 핸들.
+    focus_handle: FocusHandle,
     tabs: Vec<WorkspaceTab>,
     active: Option<usize>,
     /// 최근 연 편집 파일 목록(최신이 앞).
@@ -347,8 +361,9 @@ pub struct EditorWorkspace {
 impl EventEmitter<EditorWorkspaceEvent> for EditorWorkspace {}
 
 impl EditorWorkspace {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            focus_handle: cx.focus_handle(),
             tabs: Vec::new(),
             active: None,
             recent_files: Vec::new(),
@@ -615,10 +630,33 @@ impl EditorWorkspace {
     }
 
     /// 현재 활성 탭(에디터 또는 비교 화면)의 포커스 핸들을 돌려준다 (`Esc` 복귀 시 사용).
+    /// 열린 탭이 없으면 에디터 영역 자체 핸들을 돌려줘 작업 창 단축키가 끊기지 않게 한다.
     pub fn active_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
-        self.active
-            .and_then(|ix| self.tabs.get(ix))
-            .map(|t| t.focus_handle(cx))
+        Some(
+            self.active
+                .and_then(|ix| self.tabs.get(ix))
+                .map(|t| t.focus_handle(cx))
+                .unwrap_or_else(|| self.focus_handle.clone()),
+        )
+    }
+
+    /// 열린 편집 탭의 함수 구분선(`1px #4D4D4D`) 0-based 줄 목록을 갱신한다.
+    pub fn set_function_separator_rows(
+        &mut self,
+        abs_path: &Path,
+        rows: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .filter_map(WorkspaceTab::as_file_mut)
+            .find(|t| t.path == abs_path)
+            && tab.function_separator_rows != rows
+        {
+            tab.function_separator_rows = rows;
+            cx.notify();
+        }
     }
 
     /// 상태바에 표시할 현재 활성 탭 상태를 계산한다.
@@ -777,8 +815,13 @@ impl EditorWorkspace {
                         );
                     }
                     Err(e) => {
-                        workspace.banner_error =
-                            Some(format!("{} 열기 실패: {e}", file_display_name(&path)));
+                        let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                            format!("파일이 없어요: {}", file_display_name(&path))
+                        } else {
+                            format!("{} 열기 실패: {e}", file_display_name(&path))
+                        };
+                        workspace.banner_error = Some(msg.clone());
+                        cx.emit(EditorWorkspaceEvent::OpenFileFailed(msg));
                         cx.notify();
                     }
                 }
@@ -1052,19 +1095,26 @@ impl EditorWorkspace {
 
         let built = Instant::now();
         let is_large = byte_len >= LARGE_FILE_BYTES;
+        let is_cpp = symbols::is_cpp_file(&path);
         let lang = if is_large {
             "text"
         } else {
             language_for_path(&path)
         };
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language(lang)
-                .line_number(true)
-                .soft_wrap(false)
-                .folding(!is_large)
-                .default_value(content)
-        });
+        let include_groups = if !is_large && is_cpp {
+            editor_folding::find_include_groups(&content)
+        } else {
+            Vec::new()
+        };
+        let editor = build_configured_editor(
+            lang,
+            !is_large,
+            content,
+            &include_groups,
+            target_loc.map(|(line, _)| line.saturating_sub(1)),
+            window,
+            cx,
+        );
         let state_took = built.elapsed();
 
         let rel = relative_display(&path, project_root);
@@ -1086,8 +1136,10 @@ impl EditorWorkspace {
         });
 
         let provider = NoteLineDecorations::from_notes(&self.notes, &rel);
-        let note_decorations = editor.update(cx, |state, cx| {
-            state.create_line_decorations_collection(Rc::new(provider), cx)
+        let (note_decorations, occurrence_decorations) = editor.update(cx, |state, cx| {
+            let notes_col = state.create_line_decorations_collection(Rc::new(provider), cx);
+            let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
+            (notes_col, occ_col)
         });
         if NoteLineDecorations::from_notes(&self.notes, &rel).is_empty() {
             note_decorations.clear(cx);
@@ -1101,6 +1153,9 @@ impl EditorWorkspace {
             path: path.clone(),
             editor: editor.clone(),
             note_decorations,
+            occurrence_decorations,
+            last_occurrence_key: None,
+            function_separator_rows: Vec::new(),
             last_context_row: Rc::new(Cell::new(None)),
             format,
             byte_len,
@@ -1120,6 +1175,7 @@ impl EditorWorkspace {
             jump_to_location(&editor, line, col, true, window, cx);
             self.emit_status_if_changed(cx);
         }
+        self.refresh_active_occurrences(cx);
     }
 
     fn bind_editor_subscriptions(
@@ -1141,22 +1197,110 @@ impl EditorWorkspace {
                     .iter_mut()
                     .filter_map(WorkspaceTab::as_file_mut)
                     .find(|t| t.path == path_for_change)
-                    && !tab.format.is_lossy()
-                    && !tab.dirty
                 {
-                    tab.dirty = true;
-                    this.emit_status_if_changed(cx);
-                    cx.notify();
+                    // 버퍼가 바뀌었으므로 같은 이름 강조 캐시를 비운다.
+                    tab.last_occurrence_key = None;
+                    if !tab.format.is_lossy() && !tab.dirty {
+                        tab.dirty = true;
+                        this.emit_status_if_changed(cx);
+                        cx.notify();
+                    }
                 }
                 if is_active {
+                    this.refresh_active_occurrences(cx);
                     cx.emit(EditorWorkspaceEvent::ActiveBufferEdited);
                 }
             }
         });
         let sub_observe = cx.observe(editor, |this, _, cx| {
             this.emit_status_if_changed(cx);
+            this.refresh_active_occurrences(cx);
         });
         vec![sub_change, sub_observe]
+    }
+
+    /// 현재 활성 편집 탭의 커서 아래 식별자와 같은 단어들을 `#3C4248` 배경으로 강조한다.
+    fn refresh_active_occurrences(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(ix).and_then(WorkspaceTab::as_file_mut) else {
+            return;
+        };
+        if tab.large_file_degraded {
+            if tab.last_occurrence_key.take().is_some() {
+                tab.occurrence_decorations.clear(cx);
+            }
+            return;
+        }
+        let state = tab.editor.read(cx);
+        let search = state.search_session();
+        let search_active = search.is_active() && !search.query.is_empty();
+        let search_query = search_active.then(|| (search.query.clone(), search.case_insensitive));
+        let sel = state.selected_range();
+        let cursor = state.cursor();
+        let text = state.value();
+        let text_len = text.len();
+
+        // 찾기(⌘F/Ctrl+F)가 열려 있으면 찾은 글자를 `#636668`으로 강조하고, 아니면 커서 아래 같은 이름을 `#3C4248`으로 강조한다.
+        if let Some((query, case_insensitive)) = search_query {
+            let next_key = Some((format!("search:{case_insensitive}:{query}"), text_len));
+            if tab.last_occurrence_key == next_key {
+                return;
+            }
+            tab.last_occurrence_key = next_key;
+            let ranges = find_substring_matches(&text, &query, case_insensitive, 500);
+            if ranges.is_empty() {
+                tab.occurrence_decorations.clear(cx);
+            } else {
+                let color: Hsla = rgb(EDITOR_SEARCH_MATCH_BG).into();
+                let decorations = ranges
+                    .into_iter()
+                    .map(|r| {
+                        RangeDecoration::new(r)
+                            .with_style(RangeDecorationStyle::Fill)
+                            .with_color(color)
+                    })
+                    .collect();
+                tab.occurrence_decorations.set(decorations, cx);
+            }
+            return;
+        }
+
+        let word_opt = if sel.is_empty() {
+            identifier_at_offset(&text, cursor).map(str::to_string)
+        } else {
+            // 단어 하나만 선택한 경우에도 같은 이름을 강조한다.
+            text.get(sel.start..sel.end)
+                .filter(|s| is_highlightable_identifier(s))
+                .map(str::to_string)
+        };
+
+        let next_key = word_opt.as_ref().map(|w| (w.clone(), text_len));
+        if tab.last_occurrence_key == next_key {
+            return;
+        }
+        tab.last_occurrence_key = next_key;
+
+        let Some(word) = word_opt else {
+            tab.occurrence_decorations.clear(cx);
+            return;
+        };
+        let ranges = find_word_occurrences(&text, &word, 500);
+        if ranges.len() < 2 {
+            tab.occurrence_decorations.clear(cx);
+            return;
+        }
+        let color: Hsla = rgb(EDITOR_OCCURRENCE_BG).into();
+        let decorations = ranges
+            .into_iter()
+            .map(|r| {
+                RangeDecoration::new(r)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        tab.occurrence_decorations.set(decorations, cx);
     }
 
     fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1178,6 +1322,7 @@ impl EditorWorkspace {
         }
         let handle = self.tabs[ix].focus_handle(cx);
         window.focus(&handle, cx);
+        self.refresh_active_occurrences(cx);
         self.emit_status_if_changed(cx);
         cx.notify();
     }
@@ -1223,6 +1368,9 @@ impl EditorWorkspace {
         }
         if self.tabs.is_empty() {
             self.active = None;
+            // 마지막 탭을 닫으면 닫힌 에디터가 들고 있던 포커스가 사라지므로,
+            // 즉시 에디터 작업 영역(워크벤치 하위)으로 포커스를 돌려 단축키가 바로 먹게 한다.
+            window.focus(&self.focus_handle, cx);
         } else {
             let next = match self.active {
                 Some(cur) if cur == ix => ix.min(self.tabs.len() - 1),
@@ -1233,6 +1381,7 @@ impl EditorWorkspace {
             self.active = Some(next);
             let handle = self.tabs[next].focus_handle(cx);
             window.focus(&handle, cx);
+            self.refresh_active_occurrences(cx);
         }
         self.emit_status_if_changed(cx);
         cx.notify();
@@ -1426,14 +1575,7 @@ impl EditorWorkspace {
         let prev_pos = tab.editor.read(cx).cursor_position();
         let prev_scroll = tab.editor.read(cx).scroll_offset();
         let lang = language_for_path(&path);
-        let new_editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language(lang)
-                .line_number(true)
-                .soft_wrap(false)
-                .folding(true)
-                .default_value(text)
-        });
+        let new_editor = build_configured_editor(lang, true, text, &[], None, window, cx);
         new_editor.update(cx, |state, cx| {
             state.set_cursor_position(prev_pos, window, cx);
             state.set_scroll_offset(prev_scroll, cx);
@@ -1447,8 +1589,10 @@ impl EditorWorkspace {
             .unwrap_or_default();
         let provider = NoteLineDecorations::from_notes(&self.notes, &rel_display);
         let is_empty = provider.is_empty();
-        let new_decorations = new_editor.update(cx, |state, cx| {
-            state.create_line_decorations_collection(Rc::new(provider), cx)
+        let (new_decorations, new_occurrences) = new_editor.update(cx, |state, cx| {
+            let notes_col = state.create_line_decorations_collection(Rc::new(provider), cx);
+            let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
+            (notes_col, occ_col)
         });
         if is_empty {
             new_decorations.clear(cx);
@@ -1456,9 +1600,12 @@ impl EditorWorkspace {
         if let Some(tab) = self.tabs.get_mut(ix).and_then(WorkspaceTab::as_file_mut) {
             tab.editor = new_editor;
             tab.note_decorations = new_decorations;
+            tab.occurrence_decorations = new_occurrences;
+            tab.last_occurrence_key = None;
             tab.large_file_degraded = false;
             tab._subscriptions = subscriptions;
         }
+        self.refresh_active_occurrences(cx);
         self.emit_status_if_changed(cx);
         cx.notify();
     }
@@ -1764,77 +1911,100 @@ impl EditorWorkspace {
         }
     }
 
-    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_bar(&self, window_active: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let inactive_tab_fg = Hsla::from(rgb(TEXT)).opacity(TAB_UNSELECTED_ALPHA);
+        let active_bg = if window_active {
+            TAB_ACTIVE_BG
+        } else {
+            TAB_INACTIVE_WIN_BG
+        };
+        let active_border = if window_active {
+            TAB_ACTIVE_BORDER
+        } else {
+            TAB_INACTIVE_WIN_BORDER
+        };
+
         div()
             .id("editor-tab-bar")
             .flex_shrink_0()
-            .h(px(34.))
-            .bg(rgb(PANEL_BG))
+            .h(px(TAB_BAR_H))
+            .px_1p5()
+            .bg(rgb(ISLAND_BG))
             .border_b_1()
             .border_color(rgb(SEAM))
             .flex()
-            .items_stretch()
+            .items_center()
+            .gap_1()
             .overflow_x_scroll()
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let is_active = self.active == Some(ix);
-                let (name, rel_tip, is_diff, is_lossy, dirty, externally_changed, diff_color) =
-                    match tab {
-                        WorkspaceTab::File(t) => (
+                let (
+                    name,
+                    rel_tip,
+                    is_diff,
+                    is_lossy,
+                    dirty,
+                    externally_changed,
+                    icon_name,
+                    icon_color,
+                ) = match tab {
+                    WorkspaceTab::File(t) => {
+                        let (icon, color) = file_type_icon(&t.path);
+                        (
                             t.name.clone(),
                             t.relative_path.clone(),
                             false,
                             t.format.is_lossy(),
                             t.dirty,
                             t.externally_changed,
-                            INFO,
-                        ),
-                        WorkspaceTab::Diff(t) => {
-                            let (_, color, _) = status_visual(t.change.status);
-                            (
-                                t.name.clone(),
-                                format!("비교 · {}", t.display_path),
-                                true,
-                                false,
-                                false,
-                                false,
-                                color,
-                            )
-                        }
-                    };
+                            icon,
+                            color,
+                        )
+                    }
+                    WorkspaceTab::Diff(t) => {
+                        let (_, color, _) = status_visual(t.change.status);
+                        (
+                            t.name.clone(),
+                            format!("비교 · {}", t.display_path),
+                            true,
+                            false,
+                            false,
+                            false,
+                            IconName::FileDiff,
+                            color,
+                        )
+                    }
+                };
                 div()
                     .id(("editor-tab", ix))
                     .flex_shrink_0()
-                    .px_3()
+                    .h(px(24.))
+                    .px_2()
+                    .rounded(px(4.))
+                    .border_1()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .cursor_pointer()
-                    .border_r_1()
-                    .border_color(rgb(SEAM))
                     .when(is_active, |d| {
-                        d.bg(rgb(EDITOR_BG))
-                            .border_b_2()
-                            .border_color(rgb(ACCENT))
+                        d.bg(rgb(active_bg))
+                            .border_color(rgb(active_border))
                             .text_color(rgb(TEXT))
                     })
                     .when(!is_active, |d| {
-                        d.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER_BG)))
+                        d.border_color(transparent_black())
+                            .text_color(inactive_tab_fg)
+                            .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
                     })
                     .tooltip(move |window, cx| Tooltip::new(rel_tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_tab(ix, window, cx);
                     }))
-                    .when(is_diff, |d| {
-                        d.child(
-                            Icon::new(IconName::FileDiff)
-                                .size_3p5()
-                                .text_color(rgb(diff_color)),
-                        )
-                    })
+                    .child(Icon::new(icon_name).size_3p5().text_color(rgb(icon_color)))
                     .when(is_lossy, |d| {
                         d.child(Icon::new(IconName::Lock).size_3().text_color(rgb(WARNING)))
                     })
-                    .child(div().text_size(px(FONT)).child(name))
+                    .child(div().text_size(px(FONT_SMALL)).child(name))
                     .when(is_diff, |d| {
                         d.child(
                             div()
@@ -1852,14 +2022,14 @@ impl EditorWorkspace {
                     .child(
                         div()
                             .id(("editor-tab-close", ix))
-                            .ml_1()
-                            .size(px(18.))
+                            .ml_0p5()
+                            .size(px(16.))
                             .rounded(px(4.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(SUBTLE))
-                            .hover(|s| s.bg(rgb(SELECTED_BG)).text_color(rgb(TEXT)))
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
                             .tooltip(|window, cx| {
                                 Tooltip::new(keymap::tooltip_with_shortcut(
                                     "탭 닫기",
@@ -2388,40 +2558,34 @@ impl EditorWorkspace {
                 }
                 let entries = Rc::new(entries);
 
-                div()
-                    .size_full()
-                    .child(
-                        Diff::new(&tab.diff_state)
-                            .h_full()
-                            .header_visible(false)
-                            .line_number(true)
-                            .syntax_highlight(true)
-                            .soft_wrap(false)
-                            .hover_highlight(DiffHoverHighlight::Line)
-                            .annotations(annotations)
-                            .render_annotation(move |annotation, _window, _cx| {
-                                let Some(entry) = entries.get(annotation.id()) else {
-                                    return div().into_any_element();
-                                };
-                                render_diff_annotation_card(entry, weak_render.clone())
-                            })
-                            .on_add_annotation(move |range, window, cx| {
-                                let _ = weak_add.update(cx, |ws, cx| {
-                                    ws.open_diff_note_composer(
-                                        &display_path_add,
-                                        range,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            })
-                            .on_line_click(move |position, _event, _window, cx| {
-                                let _ = weak_click.update(cx, |ws, cx| {
-                                    ws.handle_diff_line_click(&display_path_click, position, cx);
-                                });
-                            }),
-                    )
-                    .into_any_element()
+                let mut wrapper = div().size_full().child(
+                    Diff::new(&tab.diff_state)
+                        .h_full()
+                        .header_visible(false)
+                        .line_number(true)
+                        .syntax_highlight(true)
+                        .soft_wrap(false)
+                        .hover_highlight(DiffHoverHighlight::Line)
+                        .annotations(annotations)
+                        .render_annotation(move |annotation, _window, _cx| {
+                            let Some(entry) = entries.get(annotation.id()) else {
+                                return div().into_any_element();
+                            };
+                            render_diff_annotation_card(entry, weak_render.clone())
+                        })
+                        .on_add_annotation(move |range, window, cx| {
+                            let _ = weak_add.update(cx, |ws, cx| {
+                                ws.open_diff_note_composer(&display_path_add, range, window, cx);
+                            });
+                        })
+                        .on_line_click(move |position, _event, _window, cx| {
+                            let _ = weak_click.update(cx, |ws, cx| {
+                                ws.handle_diff_line_click(&display_path_click, position, cx);
+                            });
+                        }),
+                );
+                wrapper.style().text.font_fallbacks = Some(theme::editor_font_fallbacks(cx));
+                wrapper.into_any_element()
             }
         }
     }
@@ -2981,9 +3145,11 @@ impl EditorWorkspace {
 }
 
 impl Render for EditorWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_active = window.is_window_active();
         let Some(active_ix) = self.active.filter(|&ix| ix < self.tabs.len()) else {
             return div()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .flex()
                 .flex_col()
@@ -2996,6 +3162,8 @@ impl Render for EditorWorkspace {
                 let readonly = active_tab.format.is_lossy();
                 let is_cpp = symbols::is_cpp_file(&active_tab.path);
                 let editor_entity = active_tab.editor.clone();
+                let editor_for_overlay = editor_entity.clone();
+                let separator_rows = active_tab.function_separator_rows.clone();
                 let editor_for_menu = editor_entity.clone();
                 let editor_for_down = editor_entity.clone();
                 let editor_for_up = editor_entity.clone();
@@ -3005,13 +3173,15 @@ impl Render for EditorWorkspace {
                 let banners = self.tab_banners(active_tab, cx);
                 let notes_strip = self.file_notes_strip(active_tab, cx);
                 let popup = self.editor_note_popup_overlay(active_tab, cx);
+                let fallbacks = theme::editor_font_fallbacks(cx);
 
                 div()
+                    .track_focus(&self.focus_handle)
                     .size_full()
                     .flex()
                     .flex_col()
                     .bg(rgb(EDITOR_BG))
-                    .child(self.tab_bar(cx))
+                    .child(self.tab_bar(window_active, cx))
                     .when_some(banners, |d, b| d.child(b))
                     .when_some(notes_strip, |d, strip| d.child(strip))
                     .child(
@@ -3091,11 +3261,22 @@ impl Render for EditorWorkspace {
                                     }
                                 }),
                             )
-                            .child(
-                                Editor::new(&editor_entity)
+                            .child({
+                                let mut ed = Editor::new(&editor_entity)
                                     .h_full()
                                     .bordered(false)
                                     .readonly(readonly)
+                                    .text_color(rgb(EDITOR_TEXT))
+                                    .font_family(EDITOR_FONT_FAMILY)
+                                    .text_size(px(EDITOR_FONT_SIZE))
+                                    .line_height(px(EDITOR_LINE_HEIGHT))
+                                    .gutter_style(
+                                        GutterStyle::default()
+                                            .with_line_number_color(rgb(EDITOR_LINE_NUMBER).into())
+                                            .with_active_line_number_color(
+                                                rgb(EDITOR_LINE_NUMBER).into(),
+                                            ),
+                                    )
                                     .context_menu(move |menu, _, cx| {
                                         let state = editor_for_menu.read(cx);
                                         let hit_row =
@@ -3157,8 +3338,11 @@ impl Render for EditorWorkspace {
                                             menu,
                                             state.context_menu_capabilities(),
                                         )
-                                    }),
-                            )
+                                    });
+                                ed.style().text.font_fallbacks = Some(fallbacks);
+                                ed
+                            })
+                            .child(editor_guides_overlay(editor_for_overlay, separator_rows))
                             .when_some(popup, |d, card| d.child(card)),
                     )
             }
@@ -3169,11 +3353,12 @@ impl Render for EditorWorkspace {
                 let body = self.diff_body(active_diff, cx);
 
                 div()
+                    .track_focus(&self.focus_handle)
                     .size_full()
                     .flex()
                     .flex_col()
                     .bg(rgb(EDITOR_BG))
-                    .child(self.tab_bar(cx))
+                    .child(self.tab_bar(window_active, cx))
                     .child(header)
                     .when_some(changed_strip, |d, strip| d.child(strip))
                     .when_some(notice, |d, msg| {
@@ -3194,6 +3379,384 @@ impl Render for EditorWorkspace {
             }
         }
     }
+}
+
+/// 파일 확장자에 따른 Rider 계열 파일 종류 아이콘과 색을 돌려준다.
+/// 헤더(`.h`/`.hpp` 등)는 보라, 소스(`.cpp`/`.c` 등)는 파랑, 그 외는 흐린 회색.
+pub fn file_type_icon(path: &Path) -> (IconName, u32) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("h" | "hpp" | "hh" | "hxx" | "inl" | "ixx") => (IconName::FileCode, ICON_HEADER),
+        Some("cpp" | "cc" | "cxx" | "c" | "mm" | "m") => (IconName::FileCode, ICON_SOURCE),
+        Some("sln") => (IconName::Layers, ACCENT),
+        Some("vcxproj" | "filters" | "props" | "targets") => (IconName::Boxes, ICON_PROJECT),
+        _ => (IconName::File, ICON_OTHER),
+    }
+}
+
+/// 편집기 상태(`EditorState`)를 Rider 설정(들여쓰기 안내선, 검색, `#include` 접기 포함 하이라이터, 접힘 상자)으로 초기화한다.
+fn build_configured_editor(
+    lang: &'static str,
+    folding: bool,
+    content: String,
+    include_groups: &[(usize, usize)],
+    target_row_0: Option<usize>,
+    window: &mut Window,
+    cx: &mut Context<EditorWorkspace>,
+) -> Entity<EditorState> {
+    cx.new(|cx| {
+        let mut state = EditorState::new(window, cx)
+            .language(lang)
+            .line_number(true)
+            .soft_wrap(false)
+            .indent_guides(true)
+            .searchable(true)
+            .folding(folding)
+            .default_value(content);
+        if folding {
+            state.set_highlighter_factory(editor_folding::editor_highlighter_factory(), cx);
+            state.set_fold_placeholder_renderer(
+                Some(Rc::new(|_buffer_line| {
+                    div()
+                        .ml_1p5()
+                        .px_1p5()
+                        .h(px(18.))
+                        .rounded(px(3.))
+                        .bg(rgb(SURFACE_BG))
+                        .border_1()
+                        .border_color(rgb(EDITOR_FOLD_BORDER))
+                        .flex()
+                        .items_center()
+                        .text_size(px(FONT_SMALL))
+                        .text_color(rgb(EDITOR_FOLD_BORDER))
+                        .child("...")
+                        .into_any_element()
+                })),
+                cx,
+            );
+            if !include_groups.is_empty() {
+                let candidates: Vec<FoldRange> = include_groups
+                    .iter()
+                    .map(|&(start, end_excl)| FoldRange::new(start, end_excl))
+                    .collect();
+                state.apply_highlighter_fold_candidates(candidates, cx);
+                for &(start, end_excl) in include_groups {
+                    // 이동 대상 줄이 이 `#include` 묶음 안이면 펼친 채로 둔다.
+                    let contains_target =
+                        target_row_0.is_some_and(|row| row >= start && row < end_excl);
+                    if !contains_target {
+                        state.set_folded(start, true, cx);
+                    }
+                }
+            }
+        }
+        state
+    })
+}
+
+/// 편집기 위에 포인터를 통과시키며 120열 오른쪽 여백선과 함수 정의 사이 1px 가로 구분선을 그린다.
+fn editor_guides_overlay(
+    editor: Entity<EditorState>,
+    separator_rows: Vec<usize>,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |_bounds, (), window, cx| {
+            let state = editor.read(cx);
+            // 첫 레이아웃 전에는 좌표가 아직 준비되지 않았다.
+            if state.text_bounds().is_none() {
+                return;
+            }
+            let Some(text_origin_x) = state.text_origin_offset() else {
+                return;
+            };
+            // `text_bounds()`는 가로 스크롤 오프셋이 이미 더해진 값이라, 스크롤되지 않은 뷰포트 경계(`input_bounds()`)를 기준으로 계산한다.
+            let viewport = state.input_bounds();
+            let content_left = viewport.origin.x + text_origin_x;
+            let content_right = viewport.right();
+            if content_right <= content_left || viewport.size.height <= px(0.) {
+                return;
+            }
+            let rule_color: Hsla = rgb(EDITOR_RULE).into();
+
+            // 1. 오른쪽 여백선 (120열, 1px #4D4D4D)
+            let run = TextRun {
+                len: 1,
+                font: Font {
+                    family: EDITOR_FONT_FAMILY.into(),
+                    ..Default::default()
+                },
+                color: Hsla::transparent_black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let char_width = window
+                .text_system()
+                .shape_line(SharedString::from("0"), px(EDITOR_FONT_SIZE), &[run], None)
+                .width;
+            if char_width > px(0.) {
+                let scroll_x = state.scroll_offset().x;
+                let ruler_x =
+                    content_left + char_width * (EDITOR_RIGHT_MARGIN_COL as f32) + scroll_x;
+                if ruler_x >= content_left && ruler_x < content_right {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(ruler_x.round(), viewport.top()),
+                            size(px(1.), viewport.size.height),
+                        ),
+                        rule_color,
+                    ));
+                }
+            }
+
+            // 2. 함수 구분선 (함수 정의 시작 줄 위쪽 1px #4D4D4D 가로줄)
+            let line_width = content_right - content_left;
+            for &row in &separator_rows {
+                if let Some(row_b) = state.row_bounds(row) {
+                    let y = row_b.top().round();
+                    if y >= viewport.top() && y < viewport.bottom() {
+                        window.paint_quad(fill(
+                            Bounds::new(point(content_left, y), size(line_width, px(1.))),
+                            rule_color,
+                        ));
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// 엔진 `outline` 결과에서 함수 구분선(`1px #4D4D4D`)을 그릴 0-based 줄 목록을 뽑는다.
+/// 첫 번째 함수·메서드 정의를 제외한 이후 함수·메서드 정의들의 시작 줄 위에 구분선을 둔다.
+pub fn compute_function_separator_rows(outline: &[OutlineItem]) -> Vec<usize> {
+    let mut rows: Vec<usize> = outline
+        .iter()
+        .map(|item| &item.symbol)
+        .filter(|s| {
+            matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                && s.is_definition
+                && s.line > 1
+        })
+        .map(|s| (s.line as usize).saturating_sub(1))
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    if rows.len() <= 1 {
+        return Vec::new();
+    }
+    // 함수와 함수 사이(두 번째 함수 정의부터)에 가로줄을 그린다.
+    rows.split_off(1)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// 커서 아래 강조 대상으로 삼을 식별자인지 확인한다 (길이 2 이상, 숫자 시작·C++ 기본 키워드 제외).
+pub fn is_highlightable_identifier(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    if !bytes.iter().all(|&b| is_ident_byte(b)) {
+        return false;
+    }
+    !matches!(
+        word,
+        "if" | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "default"
+            | "break"
+            | "continue"
+            | "return"
+            | "goto"
+            | "void"
+            | "bool"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+            | "auto"
+            | "const"
+            | "constexpr"
+            | "static"
+            | "extern"
+            | "inline"
+            | "virtual"
+            | "override"
+            | "final"
+            | "explicit"
+            | "mutable"
+            | "volatile"
+            | "class"
+            | "struct"
+            | "enum"
+            | "union"
+            | "namespace"
+            | "using"
+            | "typedef"
+            | "typename"
+            | "template"
+            | "public"
+            | "protected"
+            | "private"
+            | "this"
+            | "true"
+            | "false"
+            | "nullptr"
+            | "new"
+            | "delete"
+            | "sizeof"
+            | "try"
+            | "catch"
+            | "throw"
+            | "noexcept"
+            | "include"
+            | "define"
+            | "ifdef"
+            | "ifndef"
+            | "endif"
+            | "pragma"
+    )
+}
+
+/// `text`의 바이트 오프셋 `offset`에 걸친 C++ 식별자를 돌려준다.
+pub fn identifier_at_offset(text: &str, offset: usize) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let idx = if offset < bytes.len() && is_ident_byte(bytes[offset]) {
+        offset
+    } else if offset > 0 && offset <= bytes.len() && is_ident_byte(bytes[offset - 1]) {
+        offset - 1
+    } else {
+        return None;
+    };
+    let mut start = idx;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    let word = text.get(start..end)?;
+    is_highlightable_identifier(word).then_some(word)
+}
+
+/// `text`에서 단어 경계가 일치하는 `word`의 모든 UTF-8 바이트 범위를 최대 `max_matches`개까지 찾는다.
+pub fn find_word_occurrences(text: &str, word: &str, max_matches: usize) -> Vec<Range<usize>> {
+    if word.is_empty() || max_matches == 0 {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let wlen = word.len();
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(word) {
+        let start = cursor + rel;
+        let end = start + wlen;
+        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            out.push(start..end);
+            if out.len() >= max_matches {
+                break;
+            }
+        }
+        cursor = end;
+    }
+    out
+}
+
+/// `text`에서 검색어 `query`와 일치하는 모든 UTF-8 바이트 범위를 찾는다 (찾은 글자 `#636668` 강조용).
+pub fn find_substring_matches(
+    text: &str,
+    query: &str,
+    case_insensitive: bool,
+    max_matches: usize,
+) -> Vec<Range<usize>> {
+    if query.is_empty() || max_matches == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !case_insensitive {
+        let mut cursor = 0;
+        while let Some(rel) = text[cursor..].find(query) {
+            let start = cursor + rel;
+            let end = start + query.len();
+            out.push(start..end);
+            if out.len() >= max_matches {
+                break;
+            }
+            cursor = end;
+        }
+        return out;
+    }
+    // 대소문자 무시 검색은 ASCII 검색어에 대해 원본 UTF-8 바이트 인덱스를 정확히 유지한다.
+    if query.is_ascii() {
+        let qbytes = query.as_bytes();
+        let bytes = text.as_bytes();
+        let qlen = qbytes.len();
+        let mut i = 0;
+        while i + qlen <= bytes.len() {
+            if bytes[i..i + qlen].eq_ignore_ascii_case(qbytes) {
+                out.push(i..i + qlen);
+                if out.len() >= max_matches {
+                    break;
+                }
+                i += qlen;
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+    let q_lower = query.to_lowercase();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        if let Some(ch) = text[cursor..].chars().next() {
+            let mut end = cursor;
+            let mut acc = String::new();
+            for c in text[cursor..].chars() {
+                acc.extend(c.to_lowercase());
+                end += c.len_utf8();
+                if acc.len() >= q_lower.len() {
+                    break;
+                }
+            }
+            if acc == q_lower {
+                out.push(cursor..end);
+                if out.len() >= max_matches {
+                    break;
+                }
+                cursor = end;
+                continue;
+            }
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn refresh_file_tab_decorations(notes: &[Note], tab: &OpenTab, cx: &mut App) {
@@ -4505,5 +5068,90 @@ mod tests {
         assert!(is_click_within_tolerance(p0, point(px(103.), px(197.))));
         assert!(!is_click_within_tolerance(p0, point(px(105.), px(200.))));
         assert!(!is_click_within_tolerance(p0, point(px(100.), px(204.))));
+    }
+
+    #[test]
+    fn finds_cursor_identifier_and_whole_word_occurrences() {
+        use super::{find_word_occurrences, identifier_at_offset};
+
+        let code = "void Session::Send(int id) { session_id = id; Send(id); }";
+        // "Send" 위 커서
+        let send_at = code.find("Send").unwrap();
+        assert_eq!(identifier_at_offset(code, send_at), Some("Send"));
+        assert_eq!(identifier_at_offset(code, send_at + 4), Some("Send"));
+        // 키워드 "void", "int"는 강조 대상에서 제외
+        assert_eq!(identifier_at_offset(code, 0), None);
+        // "id"는 단어 경계 일치만 잡히고 "session_id" 안에는 안 걸린다.
+        let id_ranges = find_word_occurrences(code, "id", 100);
+        assert_eq!(id_ranges.len(), 3);
+        for r in &id_ranges {
+            assert_eq!(&code[r.clone()], "id");
+        }
+    }
+
+    #[test]
+    fn computes_function_separator_rows_between_definitions() {
+        use std::path::PathBuf;
+
+        use ide_core::symbols::{OutlineItem, Symbol, SymbolKind};
+
+        use super::compute_function_separator_rows;
+
+        let mk = |name: &str, kind: SymbolKind, is_def: bool, line: u32| OutlineItem {
+            symbol: Symbol {
+                name: name.into(),
+                scope: Some("Session".into()),
+                kind,
+                path: PathBuf::from("src/Session.cpp"),
+                line,
+                col: 0,
+                end_line: line + 5,
+                is_definition: is_def,
+                from_macro: false,
+            },
+            depth: 0,
+        };
+
+        let syms = vec![
+            mk("Session", SymbolKind::Class, true, 5),
+            mk("Init", SymbolKind::Method, false, 7), // 선언은 제외
+            mk("Init", SymbolKind::Method, true, 12), // 첫 메서드 정의 (위엔 구분선 없음)
+            mk("Send", SymbolKind::Method, true, 25), // 두 번째 메서드 정의 → row 24
+            mk("Close", SymbolKind::Function, true, 40), // 세 번째 함수 정의 → row 39
+        ];
+        assert_eq!(compute_function_separator_rows(&syms), vec![24, 39]);
+    }
+
+    #[test]
+    fn maps_file_extensions_to_rider_icon_colors() {
+        use std::path::Path;
+
+        use super::file_type_icon;
+        use crate::theme::{ICON_HEADER, ICON_OTHER, ICON_SOURCE};
+
+        assert_eq!(file_type_icon(Path::new("net/Session.h")).1, ICON_HEADER);
+        assert_eq!(file_type_icon(Path::new("net/Session.hpp")).1, ICON_HEADER);
+        assert_eq!(file_type_icon(Path::new("net/Session.cpp")).1, ICON_SOURCE);
+        assert_eq!(file_type_icon(Path::new("README.md")).1, ICON_OTHER);
+    }
+
+    #[test]
+    fn finds_substring_matches_case_sensitive_and_insensitive() {
+        use super::find_substring_matches;
+
+        let text = "SendPacket sendpacket 한글검색 SEND";
+        let sens = find_substring_matches(text, "Send", false, 100);
+        assert_eq!(sens.len(), 1);
+        assert_eq!(&text[sens[0].clone()], "Send");
+
+        let insens = find_substring_matches(text, "send", true, 100);
+        assert_eq!(insens.len(), 3);
+        assert_eq!(&text[insens[0].clone()], "Send");
+        assert_eq!(&text[insens[1].clone()], "send");
+        assert_eq!(&text[insens[2].clone()], "SEND");
+
+        let kr = find_substring_matches(text, "한글", true, 100);
+        assert_eq!(kr.len(), 1);
+        assert_eq!(&text[kr[0].clone()], "한글");
     }
 }

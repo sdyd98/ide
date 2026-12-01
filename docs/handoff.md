@@ -4,6 +4,59 @@
 
 ---
 
+## 2026-12-02 · Antigravity · Rider 화면 맞추기 (`rider-ui` 브랜치, `ide-core::solution` 스텁 연동 전 화면 구현)
+
+### 한 일 (`docs/rider-ui-contract.md` 2장·3장 A~E 반영, `crates/ide-app`만 수정)
+- **A. 편집기 느낌 (`assets/fonts/`, `theme.rs`, `syntax.rs`, `editor_folding.rs`, `editor.rs`, `main.rs`)**:
+  - **내장 글꼴**: JetBrains Mono v2.304 정식 `.ttf` 4종(`Regular`, `Bold`, `Italic`, `BoldItalic`)과 `OFL.txt`(SIL OFL 1.1)를 `crates/ide-app/assets/fonts/`에 넣고 `include_bytes!` + `theme::load_embedded_fonts`로 앱 시작 시 등록.
+  - **크기·줄 높이·한글 대체**: 편집기 `JetBrains Mono` `17px`, 줄 높이 `29px`(winbox 1080p 100% 실측치 = 자연 높이 24px × Rider 줄 간격 1.2). `theme::resolve_korean_fallback_names`로 시스템에 `netmarble`이 있으면 최우선, 없으면 macOS `Apple SD Gothic Neo` / Windows `Malgun Gothic`을 대체 글꼴(`FontFallbacks`)로 적용(편집기·비교 화면 공통).
+  - **Visual Assist Dark 색 보강**: 기본 코드 글자 `#DCDCDC`, 줄 번호 `#2B91AF`(`GutterStyle` 명시), 현재 줄 `#0F0F0F`, 선택 `#245B82`, 들여쓰기 안내선 `#464646`(`c.border = #4D4D4D`로 `border.opacity(0.85)`가 `#1E1E1E` 위에서 `#464646`이 되도록 맞춤), 커서 아래 같은 식별자 `#3C4248`·찾기 검색어 `#636668`(`RangeDecorationCollection`), 접힌 글자 테두리 `#A9A9A9`, 열거값 `#B9771E`(`enumerator` → `@variant`), 네임스페이스 `#B8D7A3`(`namespace_identifier` → `@title`).
+  - **함수 구분선 & 120열 오른쪽 여백선**: 포인터를 통과시키는 `editor_guides_overlay` 캔버스에서 언스크롤 뷰포트(`state.input_bounds()`) + `text_origin_offset()` + `scroll_offset().x` 기준으로 120열 세로선(`1px #4D4D4D`)을 그리고, 엔진 `outline`의 두 번째 함수·메서드 정의부터 `state.row_bounds(row)` 위에 가로 구분선(`1px #4D4D4D`) 표시(접힘·스크롤 반영).
+  - **`#include` 묶음 자동 접기**: `editor_folding.rs`에 커스텀 `InputHighlighter`(`IdeInputHighlighter`)를 추가해 연속된 `#include` 묶음(중간 빈 줄·`//` 주석 포함, `#ifdef` 등에서 분리)을 접기 후보로 올리고, C/C++ 파일 열기 시 이동 대상 줄을 포함하지 않는 묶음을 자동 접힘 처리. `#A9A9A9` 테두리 `...` 접힘 상자(클릭 시 펼침) 연결.
+- **B. 전체 틀 — Islands Dark (`theme.rs`, `editor.rs`, `main.rs`)**:
+  - 바깥 바탕 `#26282C` 위에 도구 창(`#191A1C`)·편집기(`#1E1E1E`)를 `island_panel`(둥글기 `16px`, `overflow_hidden`)로 감싸고 맞닿는 섬 사이에 `3px`(`#26282C`) 틈과 투명 크기 조절 핸들(`island_resize_handle`, 호버/드래그 시만 `#3871E1` 2px 선) 적용.
+  - **탭 줄**: 높이 `31px`, 바탕 `#191A1C`, 파일 종류별 아이콘(`.h`/`.hpp` 보라 `#BD63C5`, `.cpp`/`.c` 파랑 `#548AF7`, 비교·기타 구분), 활성 탭 둥근 상자(둥글기 `4px`, 활성 창 `#233558`/`#2E4D89`, 비활성 창 `#26282C`/`#40434A`), 안 고른 탭 글자 불투명도 `0.75`.
+  - **상태바**: 높이 `24px`, 바탕 `#26282C`. 왼쪽에 클릭 이동 가능한 위치 경로(`솔루션 › 프로젝트 › 필터… › 파일 › 클래스 › 함수`, 솔루션 없으면 `프로젝트 › 폴더… › 파일 › 클래스 › 함수`), 오른쪽은 `줄:열 · 줄바꿈 · 인코딩 · herdr` 유지.
+  - **도구 막대**: 폭 `35px`, 바탕 `#26282C`, 고른 버튼 파란 바탕 `#3871E1` + 흰 아이콘 `#FFFFFF`.
+- **C. 프로젝트 창 (`project_tree.rs`, `main.rs`)**:
+  - 상단 `"솔루션 / 파일"` 두 탭 추가(`.sln`이 있으면 `"솔루션"` 기본, 없으면 `"파일"` 탭만 표시).
+  - 솔루션 탭은 `Solution::tree()`를 `솔루션 이름 · N 프로젝트` → 솔루션 폴더 → 프로젝트(C++ 아이콘, `!loaded`면 `"(읽지 못함)"`) → 필터 폴더 → 파일(헤더·소스·기타 아이콘, 미생성 파일은 흐리게 표시하고 클릭 시 상태바 `"파일이 없어요: …"` 안내) 순으로 렌더링.
+  - 줄 높이 `22px`, 선택 줄 둥근 상자(포커스 있음 `#2A4371` / 없음 `#33353B`), 마우스 올림 `#FFFFFF17`. 열린 파일 따라가기(`locate_file`), 파일 열기, 우클릭 메뉴(열기/접기·펼치기/상대·전체 경로 복사/열린 파일 위치 찾기/새로고침)를 두 탭 모두 동일하게 연결. `.sln`/`.vcxproj`/`.vcxproj.filters` 변경 시 백그라운드 자동 재로딩.
+- **D. 제목 줄 (`main.rs`)**:
+  - 높이 `34px`, 바탕 `#26282C`, 하단 경계선 제거.
+  - 왼쪽: 프로젝트 칩, git 브랜치(`ide_core::solution::current_branch`, 없으면 숨김, `.git/HEAD` 변경 시 갱신), 뒤로/앞으로, `"검토 후 변경 N개"` 칩 유지.
+  - 오른쪽: 빌드 구성 고르기 드롭다운(`Solution::configurations`, `"Release | x64"` 형식 표시), 실행 대상(프로젝트 이름) 고르기 드롭다운, 5단계 전 비활성 빌드(`Hammer`)·실행(`Play`) 아이콘, 검색 버튼.
+  - 아직 `rider-ui-engine` 병합 전이라 `ide_core::solution::{find_solutions, load, current_branch, locate}` 호출을 임시 `catch_unwind`로 감싸 `todo!()` 패닉 없이 앱이 뜨도록 처리(병합 후 즉시 실데이터 동작, 정리 예정).
+- **E-2. 마지막 탭 닫은 뒤 단축키 무반응 수정 (`editor.rs`)**:
+  - `EditorWorkspace`에 자체 `focus_handle`을 두고 모든 렌더 분기 루트에 `track_focus` 연결, `close_tab`에서 `self.tabs.is_empty()`일 때 즉시 `window.focus(&self.focus_handle, cx)` 호출(및 `active_focus_handle` 폴백 반환)해 닫힌 에디터와 함께 포커스가 사라지지 않게 수정.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 69개 전체 통과 (신규 10개 포함: 내장 JetBrains Mono TTF 유효성, 한글 대체 글꼴 `netmarble`→OS 폴백, `#include` 묶음 접기, 열거값·네임스페이스 Visual Assist 색, 커서 아래 같은 이름·검색어 부분 일치, 함수 구분선 줄 계산, 파일 종류별 아이콘 색, 솔루션 트리 평탄화·위치 찾기·`..` 경로·`(읽지 못함)`·미생성 파일, 빌드 구성 표기·감시 경로 판정, 상태바 클래스·함수 위치 경로)
+- `cargo test -p ide-core` 66개 전체 통과 (ignored 1개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client`·`samples/` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 Metal·Unix 소켓 제한).
+- `rider-ui-engine` 병합 후 실제 `GameServer.sln` 솔루션 트리·git 브랜치·빌드 구성 동작.
+- macOS·Windows(winbox) 실제 창에서의 2-3 픽셀 치수·색 비교 및 마지막 탭 닫기(`⌥⌘W` → `⌥⌘L`) 실기 검증.
+- **E-1 (Windows 최대화 시 맨 위 빈 띠 약 24px)**: 아래 질문 참고 (`crates/ide-app` 밖 원인으로 미수정).
+
+### 다음 할 일
+- Claude가 `rider-ui-engine` 병합 신호를 주면 `rider-ui`에 `git merge rider-ui-engine` 후 임시 `catch_unwind` 정리 및 실데이터 통합 테스트 추가.
+- Claude: winbox에서 Rider와 나란히 띄워 2-3 치수·색 비교 및 E-1 원인 확인.
+
+### 질문
+- **E-1 (Windows 최대화 맨 위 약 24px 빈 띠) 원인 파악 결과**:
+  - `crates/ide-app`과 `gpui-component` 렌더 스택(`Root` → `WindowBorder` → `Workbench` → `TitleBar`)을 끝까지 추적한 결과, Windows(`Decorations::Server`)에서 `window_paddings`/`window_content_insets`는 모두 `0px`이고 `TitleBar::window_options()`는 `appears_transparent: true`, `TitleBar`도 `y = 0`에 `h(34px)`·`border_b_0()`으로 붙어 있어 앱 코드에서는 상단 여백을 만들지 않습니다.
+  - 반면 `gpui-pre-windows-0.3.15` 쪽에서 (1) `window.rs:495-512` `CreateWindowExW`가 `WS_CAPTION` 없이 `WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX`로 생성, (2) `events.rs:777-798` `handle_calc_client_size`가 `is_maximized()`일 때 `rgrc[0].top += get_frame_thicknessx(dpi)`를 더하고 `wparam == 0`이면 `None` 반환, (3) `events.rs:892-921` `handle_dpi_changed_msg`가 최대화 창을 `work_area.top`에 `SWP_FRAMECHANGED`로 배치해 `WM_NCCALCSIZE` 상단 오프셋이 겹치는 동작이 확인됩니다.
+  - 이번 브랜치는 `Cargo.toml`·`Cargo.lock`·`vendor/`를 건드리지 않는 조건이라 `crates/ide-app`만 수정했습니다. winbox에서 실제로 `gpui-pre-windows` 쪽 원인인지 확인 후, `vendor/gpui-pre-macos`처럼 `vendor/gpui-pre-windows` 패치로 처리할지 판단 부탁드립니다.
+
+---
+
 ## 2026-12-02 · Antigravity · 1단계 단축키 Rider 맞춤 및 마우스 가운데 클릭 정의 이동 (`keys-rider` 브랜치)
 
 ### 한 일 (`docs/rider-keymap-check.md` '맞추기' 표 반영, `crates/ide-app`만 수정)

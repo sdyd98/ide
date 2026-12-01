@@ -1,28 +1,72 @@
-//! Rider New UI(다크)와 비슷한 느낌의 색.
-//! JetBrains 테마 파일을 가져온 것이 아니라, 같은 계열로 맞춘 자체 값이다.
+//! Rider Islands Dark + Visual Assist Dark 기준 색·치수·글꼴 (docs/rider-ui-contract.md 2장).
+//!
+//! 편집기 글꼴은 앱에 넣은 JetBrains Mono(SIL OFL 1.1, `assets/fonts/`)를 쓰고,
+//! 한글 대체 글꼴은 시스템에 `netmarble`이 있으면 우선 사용하며 없으면 OS 기본 한글 글꼴을 쓴다.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, px, rgb};
+use gpui_kit::{App, FontFallbacks, Global, Hsla, px, rgb, rgba};
 
-/// 에디터 바탕. 코드 색(Visual Assist / Visual Studio 다크)의 바탕과 같게 맞춰, 빈 화면과 파일을 연 화면의 밝기를 같게 한다.
+/// 앱에 포함한 JetBrains Mono 정식 글꼴 파일 (SIL OFL 1.1, `assets/fonts/OFL.txt`).
+const JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+const JETBRAINS_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
+const JETBRAINS_MONO_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf");
+const JETBRAINS_MONO_BOLD_ITALIC: &[u8] =
+    include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf");
+
+/// 편집기 글꼴 이름 (앱 내장 JetBrains Mono).
+pub const EDITOR_FONT_FAMILY: &str = "JetBrains Mono";
+/// 편집기 글자 크기 (Rider 설정: JetBrains Mono 17).
+pub const EDITOR_FONT_SIZE: f32 = 17.;
+/// 편집기 줄 높이 (winbox 1080p 100% 실측 29px = JetBrains Mono 17 자연 높이 24px × Rider 줄 간격 1.2).
+/// CSS/GPUI의 `relative(1.2)`는 em 크기 기준(20.4px)이라 좁아지므로 실측 줄 높이 29px을 직접 쓴다.
+pub const EDITOR_LINE_HEIGHT: f32 = 29.;
+/// 오른쪽 여백 안내선 열 위치 (Rider 기준 120열).
+pub const EDITOR_RIGHT_MARGIN_COL: usize = 120;
+
+/// 바깥 바탕 (섬 사이 틈, 제목 줄, 상태바, 도구 막대 — `ManyIslandsDark.theme.json`).
+pub const CANVAS_BG: u32 = 0x26282c;
+/// 섬 바탕 (도구 창, 탭 줄 — `ToolWindow.background`, `EditorTabs.background`).
+pub const ISLAND_BG: u32 = 0x191a1c;
+/// 도구 창 내부 기본 바탕 (섬 바탕과 같음).
+pub const PANEL_BG: u32 = ISLAND_BG;
+/// 팝오버·메뉴·알림 배너 등 한 단계 띄운 어두운 바탕.
+pub const SURFACE_BG: u32 = 0x2b2d30;
+/// 편집기 바탕 (Visual Assist Dark `TEXT`).
 pub const EDITOR_BG: u32 = 0x1e1e1e;
-/// 도구 창, 툴바, 상태바 바탕.
-pub const PANEL_BG: u32 = 0x2b2d30;
-/// 패널과 패널 사이 1px 선.
-pub const SEAM: u32 = 0x1e1f22;
-pub const HOVER_BG: u32 = 0x393b40;
-/// 선택된 도구 창 막대 버튼.
-pub const SELECTED_BG: u32 = 0x43454a;
+/// 구분선 (`*.separatorColor`).
+pub const SEAM: u32 = 0x33353b;
+/// 마우스 올림 불투명 근사 색 (투명 `#FFFFFF17`을 쓸 수 없는 곳용).
+pub const HOVER_BG: u32 = 0x34363c;
+/// 선택 배경 (포커스 있음 — `*.selectionBackground`).
+pub const SELECTED_BG: u32 = 0x2a4371;
+/// 선택 배경 (포커스 없음 — `*.selectionInactiveBackground`).
+pub const SELECTED_INACTIVE_BG: u32 = 0x33353b;
 
-pub const TEXT: u32 = 0xdfe1e5;
-pub const MUTED: u32 = 0x868a91;
+/// 활성 탭 바탕·테두리 (`EditorTabs.underlinedTabBackground`).
+pub const TAB_ACTIVE_BG: u32 = 0x233558;
+pub const TAB_ACTIVE_BORDER: u32 = 0x2e4d89;
+/// 비활성 창의 활성 탭 바탕·테두리 (`EditorTabs.inactiveUnderlined*`).
+pub const TAB_INACTIVE_WIN_BG: u32 = 0x26282c;
+pub const TAB_INACTIVE_WIN_BORDER: u32 = 0x40434a;
+/// 안 고른 탭 글자 불투명도 (`EditorTabs.unselectedAlpha`).
+pub const TAB_UNSELECTED_ALPHA: f32 = 0.75;
+
+/// 도구 막대 고른 버튼 바탕 (`ToolWindow.Button.selected*`).
+pub const STRIPE_ACTIVE_BG: u32 = 0x3871e1;
+
+/// UI 기본 글자 (`*.foreground`).
+pub const TEXT: u32 = 0xd1d3d9;
+/// 흐린 글자 (상태바, 위치 경로 — `StatusBar.Widget.foreground`).
+pub const MUTED: u32 = 0x9fa2a8;
+/// 비활성·약한 보조 글자.
 pub const SUBTLE: u32 = 0x6f737a;
 /// 단축키 안내 같은 강조 글자.
 pub const LINK: u32 = 0x548af7;
-pub const ACCENT: u32 = 0x3574f0;
+pub const ACCENT: u32 = 0x3871e1;
 
 pub const WARNING: u32 = 0xe08855;
 pub const WARNING_BG: u32 = 0x3d2e22;
@@ -32,87 +76,196 @@ pub const INFO: u32 = 0x548af7;
 /// 변경 목록·비교 화면의 삭제/이름 바뀜 표시 색.
 pub const DELETED: u32 = 0xd96b6b;
 pub const RENAMED: u32 = 0xc77dff;
-/// 토글 활성 배경( Rider 다크 계열 파란 틴트 ).
-pub const TOGGLE_ACTIVE_BG: u32 = 0x2d3f5e;
+/// 토글 활성 배경 (Islands Dark 파란 틴트).
+pub const TOGGLE_ACTIVE_BG: u32 = 0x233558;
 
-/// 기본 글자 크기 (Rider New UI 기본 UI 글꼴 13px).
+/// Visual Assist Dark 편집기 요소 색 (docs/rider-ui-contract.md 2-4).
+pub const EDITOR_TEXT: u32 = 0xdcdcdc;
+pub const EDITOR_LINE_NUMBER: u32 = 0x2b91af;
+pub const EDITOR_ACTIVE_LINE: u32 = 0x0f0f0f;
+pub const EDITOR_SELECTION: u32 = 0x245b82;
+/// `gpui-base`가 들여쓰기 안내선을 `border.opacity(0.85)`로 그리므로 `#1E1E1E` 위에서 `#464646`이 나오게 역산한 값(`#4D4D4D`).
+pub const EDITOR_INDENT_GUIDE_BORDER: u32 = 0x4d4d4d;
+pub const EDITOR_OCCURRENCE_BG: u32 = 0x3c4248;
+pub const EDITOR_SEARCH_MATCH_BG: u32 = 0x636668;
+pub const EDITOR_FOLD_BORDER: u32 = 0xa9a9a9;
+/// 함수 구분선·오른쪽 여백선 1px 색.
+pub const EDITOR_RULE: u32 = 0x4d4d4d;
+
+/// 파일·프로젝트 종류별 아이콘 색 (Rider 계열).
+pub const ICON_HEADER: u32 = 0xbd63c5;
+pub const ICON_SOURCE: u32 = 0x548af7;
+pub const ICON_PROJECT: u32 = 0xc77dff;
+pub const ICON_OTHER: u32 = 0x9fa2a8;
+
+/// Islands Dark 치수 (docs/rider-ui-contract.md 2-2, 2-3).
+pub const TITLE_BAR_H: f32 = 34.;
+pub const TAB_BAR_H: f32 = 31.;
+pub const STATUS_BAR_H: f32 = 24.;
+pub const STRIPE_W: f32 = 35.;
+pub const ISLAND_GAP: f32 = 3.;
+pub const ISLAND_RADIUS: f32 = 16.;
+pub const CONTROL_RADIUS: f32 = 8.;
+pub const TREE_ROW_H: f32 = 22.;
+
+/// 기본 UI 글자 크기 (Rider New UI 기본 13px).
 pub const FONT: f32 = 13.;
-/// 보조 글자 크기.
+/// 보조 UI 글자 크기.
 pub const FONT_SMALL: f32 = 12.;
+
+/// Islands Dark 마우스 올림 반투명 색 (`#FFFFFF17`).
+pub fn hover_overlay() -> Hsla {
+    rgba(0xffffff17).into()
+}
 
 fn hsla(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-/// `gpui-component` 테마를 다크로 바꾸고, 기본 색과 글자 크기를 위 값에 맞춘다.
-/// (스크롤바, 입력창, 창 버튼 같은 라이브러리 위젯도 같은 느낌이 되게)
+/// 앱 시작 시 계산해 두는 편집기 한글 대체 글꼴 목록.
+struct EditorFontState {
+    fallbacks: FontFallbacks,
+}
+
+impl Global for EditorFontState {}
+
+/// OS 기본 한글 글꼴 이름.
+pub fn os_korean_font_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Apple SD Gothic Neo"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Malgun Gothic"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Noto Sans CJK KR"
+    }
+}
+
+/// 시스템 글꼴 목록에서 `netmarble`(대소문자 무시)을 찾고, 없으면 시스템 한글 글꼴을 뒤에 붙인다.
+pub fn resolve_korean_fallback_names(available_fonts: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    // 정확히 "netmarble"이 있으면 최우선, 아니면 "netmarble"로 시작하는 글꼴(예: "netmarble Medium")을 찾는다.
+    if let Some(exact) = available_fonts
+        .iter()
+        .find(|f| f.eq_ignore_ascii_case("netmarble"))
+    {
+        names.push(exact.clone());
+    } else if let Some(prefixed) = available_fonts
+        .iter()
+        .find(|f| f.to_ascii_lowercase().starts_with("netmarble"))
+    {
+        names.push(prefixed.clone());
+    }
+    let os_fallback = os_korean_font_name();
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(os_fallback)) {
+        names.push(os_fallback.to_string());
+    }
+    names
+}
+
+/// 내장 JetBrains Mono 글꼴을 텍스트 시스템에 등록한다. `theme::apply` 전에 한 번 부른다.
+pub fn load_embedded_fonts(cx: &mut App) {
+    let fonts = vec![
+        Cow::Borrowed(JETBRAINS_MONO_REGULAR),
+        Cow::Borrowed(JETBRAINS_MONO_BOLD),
+        Cow::Borrowed(JETBRAINS_MONO_ITALIC),
+        Cow::Borrowed(JETBRAINS_MONO_BOLD_ITALIC),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        eprintln!("[ide] JetBrains Mono 글꼴 등록 실패: {err}");
+    }
+}
+
+/// 편집기·비교 화면에 적용할 한글 대체 글꼴 목록.
+pub fn editor_font_fallbacks(cx: &App) -> FontFallbacks {
+    cx.try_global::<EditorFontState>()
+        .map(|s| s.fallbacks.clone())
+        .unwrap_or_else(|| FontFallbacks::from_fonts(vec![os_korean_font_name().to_string()]))
+}
+
+/// `gpui-component` 테마를 Islands Dark + Visual Assist Dark로 맞춘다.
 ///
 /// `Theme::global_mut`이 아니라 `Theme::update`를 쓴다. 그래야 라이브러리 안의 두 번째 색 사본(tokens)과
 /// 기반 계층 투영까지 함께 갱신된다.
 pub fn apply(cx: &mut App) {
+    let available = cx.text_system().all_font_names();
+    let fallback_names = resolve_korean_fallback_names(&available);
+    cx.set_global(EditorFontState {
+        fallbacks: FontFallbacks::from_fonts(fallback_names),
+    });
+
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |theme| {
         // 라이브러리는 이 값을 rem 크기로 쓴다. 간격(p_3, gap_2 등)도 같은 비율로 촘촘해진다.
         theme.font_size = px(FONT);
+        theme.mono_font_family = EDITOR_FONT_FAMILY.into();
+        theme.mono_font_size = px(EDITOR_FONT_SIZE);
         let c = &mut theme.colors;
-        c.background = hsla(EDITOR_BG);
+        c.background = hsla(CANVAS_BG);
         c.foreground = hsla(TEXT);
         c.muted_foreground = hsla(MUTED);
-        c.border = hsla(SEAM);
-        c.title_bar = hsla(PANEL_BG);
-        c.title_bar_border = hsla(SEAM);
-        c.sidebar = hsla(PANEL_BG);
-        c.tab_bar = hsla(PANEL_BG);
-        c.popover = hsla(PANEL_BG);
+        c.selection = hsla(EDITOR_SELECTION);
+        // `gpui-base` 편집기의 들여쓰기 안내선은 `border.opacity(0.85)`로 그려져 `#1E1E1E` 위에서 `#464646`이 된다.
+        c.border = hsla(EDITOR_INDENT_GUIDE_BORDER);
+        c.title_bar = hsla(CANVAS_BG);
+        c.title_bar_border = hsla(CANVAS_BG);
+        c.sidebar = hsla(ISLAND_BG);
+        c.tab_bar = hsla(ISLAND_BG);
+        c.popover = hsla(SURFACE_BG);
         c.list_active = hsla(SELECTED_BG);
         c.accent = hsla(HOVER_BG);
-        c.secondary = hsla(PANEL_BG);
+        c.secondary = hsla(ISLAND_BG);
         c.secondary_hover = hsla(HOVER_BG);
         c.secondary_active = hsla(SELECTED_BG);
-        c.primary = hsla(ACCENT);
+        c.primary = hsla(STRIPE_ACTIVE_BG);
         theme.highlight_theme = Arc::new(visual_assist_dark());
     });
 }
 
-/// 코드 색: Visual Assist(Visual Studio 다크) 느낌 (사용자 결정).
-///
-/// Visual Assist 자체 기본값은 공식 문서에 숫자로 나와 있지 않아서, Visual Assist를 본뜬 공개 테마
-/// (github.com/artem-ogre/visual-assist-theme-qtcreator, `visual-assist-enhanced-syntax.xml`)의 값을 쓰고,
-/// 바탕·일반 글자·줄 번호는 Visual Studio 다크 값을 쓴다.
+/// 코드 색: Rider "Visual Assist Dark" 기준 (docs/rider-ui-contract.md 2-4).
 ///
 /// | 대상 | 색 |
 /// | :-- | :-- |
-/// | 클래스·구조체·타입·네임스페이스 | 금색 `#FFD700` |
+/// | 클래스·구조체·타입 | 금색 `#FFD700` |
+/// | 네임스페이스 (`title` 슬롯) | 연두 `#B8D7A3` |
+/// | 열거값 (`variant` 슬롯) | 주황 갈색 `#B9771E` |
 /// | 함수·메서드 | 주황 `#FF8000` |
 /// | 변수·멤버 변수 | 카키 `#BDB76B` |
 /// | 매크로·대문자 상수 | 보라 `#BD63C5` |
 /// | 키워드 | 파랑 `#569CD6` |
 /// | 전처리 지시어 | 회색 `#9B9B9B` |
 /// | 문자열 / 숫자 / 주석 | `#D69D85` / `#B5CEA8` / `#57A64A` |
-///
-/// 한계: tree-sitter는 의미 분석을 하지 않아서 매개변수와 지역 변수, 멤버 변수를 Visual Assist만큼
-/// 나눠 칠하지 못한다. 더 정확한 색은 clangd 의미 토큰(6단계)으로 보강할 수 있다.
+/// | 줄 번호 / 현재 줄 / 선택 | `#2B91AF` / `#0F0F0F` / `#245B82` |
 pub fn visual_assist_dark() -> HighlightTheme {
+    let editor_bg = format!("#{EDITOR_BG:06X}");
+    let editor_fg = format!("#{EDITOR_TEXT:06X}");
+    let active_line = format!("#{EDITOR_ACTIVE_LINE:06X}");
+    let line_number = format!("#{EDITOR_LINE_NUMBER:06X}");
     let theme = serde_json::json!({
         "name": "Visual Assist Dark",
         "appearance": "dark",
         "style": {
-            "editor.background": "#1E1E1E",
-            "editor.foreground": "#DCDCDC",
-            "editor.active_line.background": "#FFFFFF0A",
-            "editor.line_number": "#2B91AF",
-            "editor.active_line_number": "#DCDCDC",
+            "editor.background": editor_bg,
+            "editor.foreground": editor_fg,
+            "editor.active_line.background": active_line,
+            "editor.line_number": line_number,
+            "editor.active_line_number": line_number,
             "editor.invisible": "#3B3B3B",
             "syntax": {
                 "type": { "color": "#FFD700" },
                 "constructor": { "color": "#FFD700" },
                 "enum": { "color": "#FFD700" },
+                "title": { "color": "#B8D7A3" },
                 "function": { "color": "#FF8000" },
                 "variable": { "color": "#BDB76B" },
                 "property": { "color": "#BDB76B" },
                 "variable.special": { "color": "#569CD6" },
                 "constant": { "color": "#BD63C5" },
-                "variant": { "color": "#BD63C5" },
+                "variant": { "color": "#B9771E" },
                 "keyword": { "color": "#569CD6" },
                 "boolean": { "color": "#569CD6" },
                 "preproc": { "color": "#9B9B9B" },
@@ -136,9 +289,57 @@ pub fn visual_assist_dark() -> HighlightTheme {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn visual_assist_theme_parses() {
+    fn visual_assist_theme_parses_with_rider_colors() {
         let theme = super::visual_assist_dark();
         assert!(theme.style.syntax.function.is_some());
         assert!(theme.style.syntax.type_.is_some());
+        assert!(theme.style.syntax.variant.is_some());
+        assert!(theme.style.syntax.title.is_some());
+        assert!(theme.style.editor_active_line.is_some());
+    }
+
+    #[test]
+    fn embedded_jetbrains_mono_fonts_are_valid_ttf() {
+        for bytes in [
+            super::JETBRAINS_MONO_REGULAR,
+            super::JETBRAINS_MONO_BOLD,
+            super::JETBRAINS_MONO_ITALIC,
+            super::JETBRAINS_MONO_BOLD_ITALIC,
+        ] {
+            // TrueType sfnt 헤더(0x00010000) 확인.
+            assert!(bytes.len() > 100_000);
+            assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x00]);
+        }
+    }
+
+    #[test]
+    fn korean_fallback_prefers_netmarble_then_os_font() {
+        let with_netmarble = vec![
+            "Arial".to_string(),
+            "netmarble".to_string(),
+            "Consolas".to_string(),
+        ];
+        assert_eq!(
+            super::resolve_korean_fallback_names(&with_netmarble),
+            vec![
+                "netmarble".to_string(),
+                super::os_korean_font_name().to_string()
+            ]
+        );
+
+        let with_prefixed = vec!["Netmarble Medium".to_string()];
+        assert_eq!(
+            super::resolve_korean_fallback_names(&with_prefixed),
+            vec![
+                "Netmarble Medium".to_string(),
+                super::os_korean_font_name().to_string()
+            ]
+        );
+
+        let without_netmarble = vec!["Arial".to_string(), "JetBrains Mono".to_string()];
+        assert_eq!(
+            super::resolve_korean_fallback_names(&without_netmarble),
+            vec![super::os_korean_font_name().to_string()]
+        );
     }
 }

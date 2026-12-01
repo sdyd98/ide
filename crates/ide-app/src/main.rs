@@ -7,6 +7,7 @@
 mod agents;
 mod changes_panel;
 mod editor;
+mod editor_folding;
 mod find_panel;
 mod keymap;
 mod nav_history;
@@ -23,11 +24,14 @@ mod theme;
 mod watch_bridge;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, TitleBar};
@@ -37,7 +41,8 @@ use ide_core::buildfiles::{self, BuildFileIssue};
 use ide_core::notes::{Note, NoteStatus, NoteStore, PreparedSend};
 use ide_core::project::{FileIndex, Project};
 use ide_core::review::{ChangeSet, DiffOptions, FileChange, ReviewRepo};
-use ide_core::symbols::{self, MacroRules, Symbol, SymbolIndex};
+use ide_core::solution::{self, Solution};
+use ide_core::symbols::{self, MacroRules, OutlineItem, Symbol, SymbolIndex, SymbolKind};
 use ide_core::text;
 use ide_core::watch::{FileEvent, ProjectWatcher};
 
@@ -95,6 +100,7 @@ gpui_kit::assets::icon_assets!(
         Package,
         Pencil,
         PhoneIncoming,
+        Play,
         Rows2,
         Save,
         SearchCode,
@@ -152,6 +158,41 @@ enum RightTool {
     Notes,
 }
 
+/// 제목 줄 오른쪽 드롭다운 선택기 열림 상태.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolbarDropdown {
+    BuildConfig,
+    RunTarget,
+}
+
+/// 상태바 왼쪽 위치 경로 한 조각을 눌렀을 때 이동할 대상.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BreadcrumbTarget {
+    SolutionRoot,
+    SolutionProject {
+        project_name: String,
+    },
+    SolutionFilter {
+        project_name: String,
+        filter_prefix: String,
+    },
+    ProjectRoot,
+    Directory(PathBuf),
+    File(PathBuf),
+    Symbol {
+        path: PathBuf,
+        line: u32,
+        col: u32,
+    },
+}
+
+/// 상태바 왼쪽 위치 경로 항목.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BreadcrumbItem {
+    label: String,
+    target: BreadcrumbTarget,
+}
+
 /// 에이전트가 작업 중일 때 IDE 안에 잠시 담아 두는 전송 대기 항목.
 struct QueuedSend {
     pane_id: String,
@@ -180,6 +221,18 @@ struct Workbench {
     _symbol_popup_sub: Option<Subscription>,
     project: Option<Project>,
     project_generation: u64,
+    /// 현재 프로젝트 루트의 솔루션(`.sln`). 없으면 `None`.
+    solution: Option<Solution>,
+    solution_generation: u64,
+    solution_reload_pending: bool,
+    /// 현재 git 브랜치(또는 분리된 HEAD 짧은 해시). 없으면 제목 줄에서 숨긴다.
+    git_branch: Option<String>,
+    /// 제목 줄에서 선택한 빌드 구성 (예: `"Release|x64"`). 5단계 빌드 전까지는 선택만 유지.
+    selected_configuration: Option<String>,
+    /// 제목 줄에서 선택한 실행 대상 프로젝트 이름.
+    selected_run_target: Option<String>,
+    /// 제목 줄 드롭다운(빌드 구성 / 실행 대상) 열림 상태.
+    toolbar_dropdown: Option<ToolbarDropdown>,
     file_index: Option<Arc<FileIndex>>,
     indexing: bool,
     rescan_pending: bool,
@@ -194,11 +247,12 @@ struct Workbench {
     /// 프로젝트 `.ide/macros.txt` 경로와 잘못된 줄 경고 목록.
     macro_rules_path: Option<PathBuf>,
     macro_warnings: Vec<String>,
-    /// 구조 도구 창(`outline`) 갱신 세대·디바운스.
+    /// 구조 도구 창·함수 구분선·상태바 위치 경로가 공유하는 활성 파일 `outline` 캐시.
     outline_generation: u64,
     outline_last_file: Option<PathBuf>,
     outline_refresh_pending: bool,
-    /// 구조 창이 닫혀 있는 동안 탭 전환·편집·재색인이 일어났으면 `true`로 표시해 열릴 때 다시 파싱한다.
+    active_outline: Option<(PathBuf, Vec<OutlineItem>)>,
+    /// 편집·파일 감시·재색인으로 다시 파싱해야 할 때 `true`.
     outline_dirty: bool,
     /// 커서 기반 비동기 탐색(`F12`, `⇧F12`, `⇧⌥F`, `⌥⌘F`의 `lookup`) 세대.
     goto_generation: u64,
@@ -241,13 +295,13 @@ impl Workbench {
         let focus_handle = cx.focus_handle();
         let h_split = cx.new(|_| ResizableState::default());
         let v_split = cx.new(|_| ResizableState::default());
-        let project_panel = cx.new(|_| ProjectPanel::new());
+        let project_panel = cx.new(ProjectPanel::new);
         let changes_panel = cx.new(|_| ChangesPanel::new());
         let structure_panel = cx.new(|_| StructurePanel::new());
         let find_panel = cx.new(|_| FindPanel::new());
         let problems_panel = cx.new(|_| ProblemsPanel::new());
         let notes_panel = cx.new(|_| NotesPanel::new());
-        let editor = cx.new(|_| EditorWorkspace::new());
+        let editor = cx.new(EditorWorkspace::new);
         let agents = cx.new(|cx| AgentsPanel::new(launched, cx));
 
         let mut subscriptions = Vec::new();
@@ -301,9 +355,7 @@ impl Workbench {
                     this.goto_generation = this.goto_generation.wrapping_add(1);
                     this.usages_popup_generation = this.usages_popup_generation.wrapping_add(1);
                     this.outline_dirty = true;
-                    if this.is_structure_visible(cx) {
-                        this.schedule_outline_refresh(cx);
-                    }
+                    this.schedule_outline_refresh(cx);
                 }
                 EditorWorkspaceEvent::GoToDefinitionRequested { anchor } => {
                     this.trigger_go_to_definition(*anchor, window, cx);
@@ -363,6 +415,9 @@ impl Workbench {
                 }
                 EditorWorkspaceEvent::DeleteNote(id) => {
                     this.delete_note(*id, cx);
+                }
+                EditorWorkspaceEvent::OpenFileFailed(msg) => {
+                    this.set_transient_notice(msg.clone(), cx);
                 }
             },
         ));
@@ -444,6 +499,12 @@ impl Workbench {
                 ProjectPanelEvent::RequestLocateCurrentFile => {
                     this.on_locate_current_file(&LocateCurrentFile, window, cx);
                 }
+                ProjectPanelEvent::RequestReloadSolution => {
+                    this.schedule_solution_reload(cx);
+                }
+                ProjectPanelEvent::Notice(msg) => {
+                    this.set_transient_notice(msg.clone(), cx);
+                }
             },
         ));
         // 변경 도구 창 이벤트 처리.
@@ -513,6 +574,13 @@ impl Workbench {
             _symbol_popup_sub: None,
             project: None,
             project_generation: 0,
+            solution: None,
+            solution_generation: 0,
+            solution_reload_pending: false,
+            git_branch: None,
+            selected_configuration: None,
+            selected_run_target: None,
+            toolbar_dropdown: None,
             file_index: None,
             indexing: false,
             rescan_pending: false,
@@ -526,6 +594,7 @@ impl Workbench {
             outline_generation: 0,
             outline_last_file: None,
             outline_refresh_pending: false,
+            active_outline: None,
             outline_dirty: false,
             goto_generation: 0,
             find_panel_generation: 0,
@@ -600,6 +669,13 @@ impl Workbench {
         let name = project.name();
         window.set_window_title(&format!("{name} — IDE (가칭)"));
         self.project = Some(project.clone());
+        self.solution = None;
+        self.solution_generation = self.solution_generation.wrapping_add(1);
+        self.solution_reload_pending = false;
+        self.git_branch = None;
+        self.selected_configuration = None;
+        self.selected_run_target = None;
+        self.toolbar_dropdown = None;
         self.file_index = None;
         self.indexing = false;
         self.rescan_pending = false;
@@ -613,6 +689,7 @@ impl Workbench {
         self.outline_generation = self.outline_generation.wrapping_add(1);
         self.outline_last_file = None;
         self.outline_refresh_pending = false;
+        self.active_outline = None;
         self.outline_dirty = false;
         self.goto_generation = self.goto_generation.wrapping_add(1);
         self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
@@ -656,11 +733,150 @@ impl Workbench {
         });
 
         self.start_file_scan(project.clone(), generation, cx);
+        self.start_solution_and_branch_load(project.clone(), generation, true, cx);
         self.start_symbol_index(project.clone(), generation, cx);
         self.start_review_repo(project.clone(), generation, cx);
         self.start_note_store(project.clone(), generation, cx);
         self.start_watcher(project, generation, window, cx);
         cx.notify();
+    }
+
+    /// 백그라운드에서 프로젝트 루트의 `.sln` 솔루션·트리와 git 브랜치를 읽는다.
+    /// `ide-core::solution` 뼈대(`todo!()`) 상태에서도 앱이 죽지 않도록 `catch_unwind`로 감싼다.
+    fn start_solution_and_branch_load(
+        &mut self,
+        project: Project,
+        project_gen: u64,
+        initial_load: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.solution_generation = self.solution_generation.wrapping_add(1);
+        let sln_gen = self.solution_generation;
+        let root = project.root().to_path_buf();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let branch = catch_unwind(AssertUnwindSafe(|| solution::current_branch(&root)))
+                        .ok()
+                        .flatten();
+                    let sln_bundle = catch_unwind(AssertUnwindSafe(|| {
+                        let slns = solution::find_solutions(&root);
+                        let first = slns.into_iter().next()?;
+                        let sln = solution::load(&root, &first).ok()?;
+                        let nodes = sln.tree();
+                        let missing = project_tree::collect_missing_solution_files(&root, &sln);
+                        Some((sln, nodes, missing))
+                    }))
+                    .ok()
+                    .flatten();
+                    (branch, sln_bundle)
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen || wb.solution_generation != sln_gen {
+                    return;
+                }
+                let (branch, sln_bundle) = loaded;
+                wb.git_branch = branch;
+                if let Some((sln, nodes, missing)) = sln_bundle {
+                    // 기존 선택이 새 구성/프로젝트 목록에 없으면 기본값으로 채운다.
+                    if wb
+                        .selected_configuration
+                        .as_ref()
+                        .is_none_or(|cur| !sln.configurations.contains(cur))
+                    {
+                        wb.selected_configuration = sln
+                            .configurations
+                            .iter()
+                            .find(|c| c.eq_ignore_ascii_case("Release|x64"))
+                            .or_else(|| sln.configurations.first())
+                            .cloned();
+                    }
+                    if wb
+                        .selected_run_target
+                        .as_ref()
+                        .is_none_or(|cur| !sln.projects.iter().any(|p| &p.name == cur))
+                    {
+                        wb.selected_run_target = sln
+                            .projects
+                            .iter()
+                            .find(|p| p.loaded)
+                            .or_else(|| sln.projects.first())
+                            .map(|p| p.name.clone());
+                    }
+                    wb.solution = Some(sln.clone());
+                    wb.project_panel.update(cx, |panel, cx| {
+                        panel.set_solution(Some(sln), nodes, missing, initial_load, cx);
+                    });
+                } else {
+                    wb.solution = None;
+                    wb.selected_configuration = None;
+                    wb.selected_run_target = None;
+                    wb.project_panel.update(cx, |panel, cx| {
+                        panel.set_solution(None, Vec::new(), HashSet::new(), initial_load, cx);
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `.sln`/`.vcxproj`/`.filters` 변경 시 300ms 디바운스 후 솔루션을 다시 읽는다.
+    fn schedule_solution_reload(&mut self, cx: &mut Context<Self>) {
+        if self.solution_reload_pending {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        self.solution_reload_pending = true;
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                wb.solution_reload_pending = false;
+                wb.start_solution_and_branch_load(project, project_gen, false, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// `.git/HEAD` 등 브랜치 변경 시 백그라운드에서 현재 git 브랜치만 가볍게 다시 읽는다.
+    fn refresh_git_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let root = project.root().to_path_buf();
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let branch = cx
+                .background_executor()
+                .spawn(async move {
+                    catch_unwind(AssertUnwindSafe(|| solution::current_branch(&root)))
+                        .ok()
+                        .flatten()
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                if wb.git_branch != branch {
+                    wb.git_branch = branch;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_note_store(&mut self, project: Project, project_gen: u64, cx: &mut Context<Self>) {
@@ -1639,8 +1855,21 @@ impl Workbench {
         }
         let mut tree_events = Vec::new();
         let mut needs_rescan = false;
+        let mut needs_solution_reload = false;
+        let mut needs_branch_refresh = false;
 
         for event in events {
+            let event_path = match &event {
+                FileEvent::Changed(p) | FileEvent::Created(p) | FileEvent::Removed(p) => {
+                    p.as_path()
+                }
+            };
+            if is_solution_related_path(event_path) {
+                needs_solution_reload = true;
+            }
+            if is_git_head_path(event_path) {
+                needs_branch_refresh = true;
+            }
             match &event {
                 FileEvent::Changed(p) => {
                     let abs = project_tree::resolve_path(root, p);
@@ -1712,6 +1941,12 @@ impl Workbench {
         }
         if needs_rescan {
             self.schedule_file_rescan(cx);
+        }
+        if needs_solution_reload {
+            self.schedule_solution_reload(cx);
+        }
+        if needs_branch_refresh {
+            self.refresh_git_branch(cx);
         }
         self.schedule_review_refresh(cx);
         self.schedule_note_relocate(cx);
@@ -1971,26 +2206,25 @@ impl Workbench {
                 .is_some_and(|m| m.read(cx).mode() == QuickOpenMode::FileStructure)
     }
 
-    /// 활성 탭이나 커서가 바뀔 때 구조 도구 창을 맞춘다.
-    /// 구조 창이 닫혀 있거나 커서만 움직였을 때는 버퍼 본문을 복사하거나 파싱하지 않는다.
+    /// 활성 탭이나 커서가 바뀔 때 구조 도구 창·함수 구분선·상태바 위치 경로(`클래스 › 함수`)를 맞춘다.
+    /// 같은 파일 안에서 커서만 움직였을 때는 버퍼 본문을 복사하거나 파싱하지 않고 캐시로 즉시 갱신한다.
     fn sync_structure_for_active_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(meta) = self.editor.read(cx).active_file_meta(cx) {
-            if !self.is_structure_visible(cx) {
-                if self.outline_last_file.as_ref() != Some(&meta.abs_path) {
-                    self.outline_dirty = true;
+            if !symbols::is_cpp_file(&meta.abs_path) {
+                self.outline_last_file = Some(meta.abs_path);
+                self.active_outline = None;
+                self.outline_dirty = false;
+                if self.is_structure_visible(cx) {
+                    self.structure_panel
+                        .update(cx, |p, cx| p.set_unsupported_file(meta.file_name, cx));
                 }
                 return;
             }
-            if !symbols::is_cpp_file(&meta.abs_path) {
-                self.outline_last_file = Some(meta.abs_path);
-                self.outline_dirty = false;
-                self.structure_panel
-                    .update(cx, |p, cx| p.set_unsupported_file(meta.file_name, cx));
-                return;
-            }
             if self.outline_last_file.as_ref() == Some(&meta.abs_path) && !self.outline_dirty {
-                self.structure_panel
-                    .update(cx, |p, cx| p.set_cursor_line(meta.line, cx));
+                if self.is_structure_visible(cx) {
+                    self.structure_panel
+                        .update(cx, |p, cx| p.set_cursor_line(meta.line, cx));
+                }
                 return;
             }
             self.outline_last_file = Some(meta.abs_path);
@@ -2002,11 +2236,13 @@ impl Workbench {
             if !self.is_structure_visible(cx) {
                 if self.outline_last_file.as_ref() != Some(&abs_path) {
                     self.outline_dirty = true;
+                    self.active_outline = None;
                 }
                 return;
             }
             if !symbols::is_cpp_file(&abs_path) {
                 self.outline_last_file = Some(abs_path);
+                self.active_outline = None;
                 self.outline_dirty = false;
                 self.structure_panel
                     .update(cx, |p, cx| p.set_unsupported_file(file_name, cx));
@@ -2020,6 +2256,7 @@ impl Workbench {
             self.refresh_structure_outline(cx);
         } else {
             self.outline_last_file = None;
+            self.active_outline = None;
             self.outline_dirty = false;
             if self.is_structure_visible(cx) {
                 self.structure_panel.update(cx, |p, cx| p.set_no_file(cx));
@@ -2027,12 +2264,17 @@ impl Workbench {
         }
     }
 
-    /// 편집 중 `outline` 호출을 250ms 디바운스한다. 구조 창이 보일 때만 실행한다.
+    /// 편집 중 `outline` 호출을 250ms 디바운스한다. 함수 구분선과 상태바 위치 경로에도 쓰므로 C++ 파일이면 실행한다.
     fn schedule_outline_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.outline_refresh_pending
-            || self.symbol_index.is_none()
-            || !self.is_structure_visible(cx)
-        {
+        if self.outline_refresh_pending || self.symbol_index.is_none() {
+            return;
+        }
+        let is_cpp_active = self
+            .editor
+            .read(cx)
+            .active_file_meta(cx)
+            .is_some_and(|m| symbols::is_cpp_file(&m.abs_path));
+        if !is_cpp_active && !self.is_structure_visible(cx) {
             return;
         }
         self.outline_refresh_pending = true;
@@ -2046,10 +2288,8 @@ impl Workbench {
                     return;
                 }
                 wb.outline_refresh_pending = false;
-                if wb.is_structure_visible(cx) {
-                    wb.outline_dirty = false;
-                    wb.refresh_structure_outline(cx);
-                }
+                wb.outline_dirty = false;
+                wb.refresh_structure_outline(cx);
             });
         })
         .detach();
@@ -2065,8 +2305,11 @@ impl Workbench {
 
         if let Some(ctx) = self.editor.read(cx).active_file_context(cx) {
             if !symbols::is_cpp_file(&ctx.abs_path) {
-                self.structure_panel
-                    .update(cx, |p, cx| p.set_unsupported_file(ctx.file_name, cx));
+                self.active_outline = None;
+                if self.is_structure_visible(cx) {
+                    self.structure_panel
+                        .update(cx, |p, cx| p.set_unsupported_file(ctx.file_name, cx));
+                }
                 return;
             }
             let file_name = ctx.file_name.clone();
@@ -2075,9 +2318,11 @@ impl Workbench {
             let text = ctx.text;
             let cursor_line = ctx.line;
 
-            self.structure_panel.update(cx, |p, cx| {
-                p.set_loading(file_name.clone(), abs_path.clone(), cursor_line, cx);
-            });
+            if self.is_structure_visible(cx) {
+                self.structure_panel.update(cx, |p, cx| {
+                    p.set_loading(file_name.clone(), abs_path.clone(), cursor_line, cx);
+                });
+            }
 
             cx.spawn(async move |this, cx| {
                 let items = cx
@@ -2089,6 +2334,12 @@ impl Workbench {
                     {
                         return;
                     }
+                    let separator_rows = editor::compute_function_separator_rows(&items);
+                    wb.editor.update(cx, |ed, cx| {
+                        ed.set_function_separator_rows(&abs_path, separator_rows, cx);
+                    });
+                    wb.active_outline = Some((abs_path.clone(), items.clone()));
+
                     let latest_line = wb
                         .editor
                         .read(cx)
@@ -2105,6 +2356,7 @@ impl Workbench {
                     wb.structure_panel.update(cx, |p, cx| {
                         p.set_outline(file_name, abs_path, items, latest_line, cx);
                     });
+                    cx.notify();
                 });
             })
             .detach();
@@ -2952,6 +3204,10 @@ impl Workbench {
     }
 
     fn on_focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.toolbar_dropdown.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.symbol_popup.is_some() {
             self.close_symbol_popup(window, cx);
             return;
@@ -3137,6 +3393,7 @@ impl Workbench {
             }
             None => ("–".into(), "열린 프로젝트 없음".into()),
         };
+        let git_branch = self.git_branch.clone();
         let changes_read = self.changes_panel.read(cx);
         let change_count = changes_read.change_count();
         let initializing_baseline = changes_read.is_initializing_baseline();
@@ -3145,285 +3402,568 @@ impl Workbench {
         let can_back = self.nav_history.can_go_back();
         let can_forward = self.nav_history.can_go_forward();
 
-        // 라이브러리 기본은 위아래 그라데이션이라, Rider처럼 단색으로 덮는다.
-        TitleBar::new().bg(rgb(PANEL_BG)).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .size_full()
-                .pr_2()
-                .text_size(px(FONT))
-                // 왼쪽: 프로젝트 위젯 + 뒤로/앞으로 + 검토 후 변경 요약 (Windows TitleBar 드래그 충돌 방지)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("toolbar-project")
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(HOVER_BG)))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(keymap::tooltip_with_shortcut(
-                                        "프로젝트 열기",
-                                        ShortcutId::OpenProject,
-                                    ))
-                                    .build(window, cx)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.on_open_project(&OpenProject, window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .size_5()
-                                        .rounded(px(4.))
-                                        .bg(rgb(if self.project.is_some() {
-                                            ACCENT
-                                        } else {
-                                            SELECTED_BG
-                                        }))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(FONT_SMALL))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .child(badge_char),
-                                )
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(project_label))
-                                .child(
-                                    Icon::new(IconName::ChevronDown)
-                                        .size_3()
-                                        .text_color(rgb(MUTED)),
-                                ),
-                        )
-                        .when(self.project.is_some(), |d| {
-                            d.child(
+        let has_configs = self
+            .solution
+            .as_ref()
+            .is_some_and(|s| !s.configurations.is_empty());
+        let config_label = self
+            .selected_configuration
+            .as_deref()
+            .map(format_build_config)
+            .unwrap_or_else(|| "빌드 구성 없음".to_string());
+        let has_targets = self
+            .solution
+            .as_ref()
+            .is_some_and(|s| !s.projects.is_empty());
+        let target_label = self.selected_run_target.clone();
+        let config_open = self.toolbar_dropdown == Some(ToolbarDropdown::BuildConfig);
+        let target_open = self.toolbar_dropdown == Some(ToolbarDropdown::RunTarget);
+
+        // Islands Dark 제목 줄: 바깥 바탕 `#26282C`, 높이 34px, 아래 경계선 없음.
+        TitleBar::new()
+            .h(px(TITLE_BAR_H))
+            .bg(rgb(CANVAS_BG))
+            .border_b_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .size_full()
+                    .pr_2()
+                    .text_size(px(FONT))
+                    // 왼쪽: 프로젝트 칩 + git 브랜치 + 뒤로/앞으로 + 검토 후 변경 요약 (Windows TitleBar 드래그 충돌 방지)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .id("toolbar-nav-back")
-                                            .size(px(24.))
-                                            .rounded(px(5.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(rgb(if can_back { MUTED } else { SUBTLE }))
-                                            .when(can_back, |b| {
-                                                b.cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT))
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, window, cx| {
-                                                            window.prevent_default();
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.on_navigate_back(
-                                                            &NavigateBack,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }))
-                                            })
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new(keymap::tooltip_with_shortcut(
-                                                    "뒤로",
-                                                    ShortcutId::NavigateBack,
-                                                ))
-                                                .build(window, cx)
-                                            })
-                                            .child(Icon::new(IconName::ArrowLeft).size_3p5()),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("toolbar-nav-forward")
-                                            .size(px(24.))
-                                            .rounded(px(5.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(rgb(if can_forward {
-                                                MUTED
-                                            } else {
-                                                SUBTLE
-                                            }))
-                                            .when(can_forward, |b| {
-                                                b.cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT))
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, window, cx| {
-                                                            window.prevent_default();
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.on_navigate_forward(
-                                                            &NavigateForward,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }))
-                                            })
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new(keymap::tooltip_with_shortcut(
-                                                    "앞으로",
-                                                    ShortcutId::NavigateForward,
-                                                ))
-                                                .build(window, cx)
-                                            })
-                                            .child(Icon::new(IconName::ArrowRight).size_3p5()),
-                                    ),
-                            )
-                        })
-                        .when(self.project.is_some(), |d| {
-                            let (icon, icon_color, label) = if initializing_baseline {
-                                (
-                                    IconName::LoaderCircle,
-                                    INFO,
-                                    "처음 기준점을 찍는 중…".to_string(),
-                                )
-                            } else if review_loading {
-                                (IconName::LoaderCircle, MUTED, "변경 확인 중…".to_string())
-                            } else {
-                                (
-                                    IconName::FileDiff,
-                                    if change_count > 0 { INFO } else { MUTED },
-                                    format!("검토 후 변경 {change_count}개"),
-                                )
-                            };
-                            d.child(
-                                div()
-                                    .id("toolbar-changes")
+                                    .id("toolbar-project")
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
                                     .px_2()
-                                    .py_1()
-                                    .rounded(px(6.))
+                                    .py_0p5()
+                                    .rounded(px(CONTROL_RADIUS))
                                     .cursor_pointer()
-                                    .text_size(px(FONT_SMALL))
-                                    .when(change_count > 0 || initializing_baseline, |b| {
-                                        b.bg(rgb(TOGGLE_ACTIVE_BG))
-                                            .text_color(rgb(TEXT))
-                                            .hover(|s| s.bg(rgb(SELECTED_BG)))
-                                    })
-                                    .when(change_count == 0 && !initializing_baseline, |b| {
-                                        b.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER_BG)))
-                                    })
+                                    .hover(|s| s.bg(hover_overlay()))
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("변경 도구 창 열기").build(window, cx)
+                                        Tooltip::new(keymap::tooltip_with_shortcut(
+                                            "프로젝트 열기",
+                                            ShortcutId::OpenProject,
+                                        ))
+                                        .build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                         window.prevent_default();
                                         cx.stop_propagation();
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.left = Some(LeftTool::Changes);
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toolbar_dropdown = None;
+                                        this.on_open_project(&OpenProject, window, cx);
                                     }))
-                                    .child(Icon::new(icon).size_3p5().text_color(rgb(icon_color)))
-                                    .child(label),
+                                    .child(
+                                        div()
+                                            .size_5()
+                                            .rounded(px(5.))
+                                            .bg(rgb(if self.project.is_some() {
+                                                ACCENT
+                                            } else {
+                                                SELECTED_INACTIVE_BG
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(FONT_SMALL))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .child(badge_char),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child(project_label),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size_3()
+                                            .text_color(rgb(MUTED)),
+                                    ),
                             )
-                        })
-                        .when(issue_count > 0, |d| {
-                            d.child(
+                            .when_some(git_branch, |d, branch| {
+                                d.child(
+                                    div()
+                                        .id("toolbar-git-branch")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(TEXT))
+                                        .hover(|s| s.bg(hover_overlay()))
+                                        .tooltip({
+                                            let b = branch.clone();
+                                            move |window, cx| {
+                                                Tooltip::new(format!("현재 git 브랜치: {b}"))
+                                                    .build(window, cx)
+                                            }
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            Icon::new(IconName::GitBranch)
+                                                .size_3p5()
+                                                .text_color(rgb(MUTED)),
+                                        )
+                                        .child(branch),
+                                )
+                            })
+                            .when(self.project.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .id("toolbar-nav-back")
+                                                .size(px(24.))
+                                                .rounded(px(6.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(rgb(if can_back {
+                                                    MUTED
+                                                } else {
+                                                    SUBTLE
+                                                }))
+                                                .when(can_back, |b| {
+                                                    b.cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(hover_overlay())
+                                                                .text_color(rgb(TEXT))
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, window, cx| {
+                                                                window.prevent_default();
+                                                                cx.stop_propagation();
+                                                            },
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.on_navigate_back(
+                                                                    &NavigateBack,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new(keymap::tooltip_with_shortcut(
+                                                        "뒤로",
+                                                        ShortcutId::NavigateBack,
+                                                    ))
+                                                    .build(window, cx)
+                                                })
+                                                .child(Icon::new(IconName::ArrowLeft).size_3p5()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("toolbar-nav-forward")
+                                                .size(px(24.))
+                                                .rounded(px(6.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(rgb(if can_forward {
+                                                    MUTED
+                                                } else {
+                                                    SUBTLE
+                                                }))
+                                                .when(can_forward, |b| {
+                                                    b.cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(hover_overlay())
+                                                                .text_color(rgb(TEXT))
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, window, cx| {
+                                                                window.prevent_default();
+                                                                cx.stop_propagation();
+                                                            },
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.on_navigate_forward(
+                                                                    &NavigateForward,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new(keymap::tooltip_with_shortcut(
+                                                        "앞으로",
+                                                        ShortcutId::NavigateForward,
+                                                    ))
+                                                    .build(window, cx)
+                                                })
+                                                .child(Icon::new(IconName::ArrowRight).size_3p5()),
+                                        ),
+                                )
+                            })
+                            .when(self.project.is_some(), |d| {
+                                let (icon, icon_color, label) = if initializing_baseline {
+                                    (
+                                        IconName::LoaderCircle,
+                                        INFO,
+                                        "처음 기준점을 찍는 중…".to_string(),
+                                    )
+                                } else if review_loading {
+                                    (IconName::LoaderCircle, MUTED, "변경 확인 중…".to_string())
+                                } else {
+                                    (
+                                        IconName::FileDiff,
+                                        if change_count > 0 { INFO } else { MUTED },
+                                        format!("검토 후 변경 {change_count}개"),
+                                    )
+                                };
+                                d.child(
+                                    div()
+                                        .id("toolbar-changes")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .cursor_pointer()
+                                        .text_size(px(FONT_SMALL))
+                                        .when(change_count > 0 || initializing_baseline, |b| {
+                                            b.bg(rgb(TOGGLE_ACTIVE_BG))
+                                                .text_color(rgb(TEXT))
+                                                .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                        })
+                                        .when(change_count == 0 && !initializing_baseline, |b| {
+                                            b.text_color(rgb(MUTED))
+                                                .hover(|s| s.bg(hover_overlay()))
+                                        })
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("변경 도구 창 열기").build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.left = Some(LeftTool::Changes);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(icon).size_3p5().text_color(rgb(icon_color)),
+                                        )
+                                        .child(label),
+                                )
+                            })
+                            .when(issue_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id("toolbar-build-issues")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .bg(rgb(WARNING_BG))
+                                        .hover(|s| s.bg(rgb(WARNING_BG_HOVER)))
+                                        .cursor_pointer()
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(WARNING))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(
+                                                "문제 도구 창에서 빌드 파일 누락 경고 보기",
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.bottom = Some(BottomTool::Problems);
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::TriangleAlert).size_3p5())
+                                        .child(format!("빌드 파일 경고 {issue_count}개")),
+                                )
+                            }),
+                    )
+                    // 오른쪽: 빌드 구성 고르기 + 실행 대상 고르기 + 빌드·실행(5단계 비활성) + 검색.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            // 빌드 구성 선택기 (예: Release | x64)
+                            .child(
                                 div()
-                                    .id("toolbar-build-issues")
+                                    .id("toolbar-build-config")
+                                    .h(px(24.))
+                                    .px_2()
+                                    .rounded(px(CONTROL_RADIUS))
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .bg(rgb(WARNING_BG))
-                                    .hover(|s| s.bg(rgb(WARNING_BG_HOVER)))
-                                    .cursor_pointer()
                                     .text_size(px(FONT_SMALL))
-                                    .text_color(rgb(WARNING))
+                                    .when(has_configs, |d| {
+                                        d.cursor_pointer()
+                                            .text_color(rgb(TEXT))
+                                            .when(config_open, |b| b.bg(rgb(SELECTED_INACTIVE_BG)))
+                                            .when(!config_open, |b| {
+                                                b.hover(|s| s.bg(hover_overlay()))
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toolbar_dropdown = toggle(
+                                                    this.toolbar_dropdown,
+                                                    ToolbarDropdown::BuildConfig,
+                                                );
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .when(!has_configs, |d| d.text_color(rgb(SUBTLE)))
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("문제 도구 창에서 빌드 파일 누락 경고 보기")
+                                        Tooltip::new("빌드 구성 선택 (실제 빌드는 5단계 예정)")
                                             .build(window, cx)
+                                    })
+                                    .child(config_label)
+                                    .child(
+                                        Icon::new(IconName::ChevronDown).size_3().text_color(rgb(
+                                            if has_configs { MUTED } else { SUBTLE },
+                                        )),
+                                    ),
+                            )
+                            // 실행 대상 프로젝트 선택기
+                            .when_some(target_label.filter(|_| has_targets), |d, target| {
+                                d.child(
+                                    div()
+                                        .id("toolbar-run-target")
+                                        .h(px(24.))
+                                        .px_2()
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(TEXT))
+                                        .when(target_open, |b| b.bg(rgb(SELECTED_INACTIVE_BG)))
+                                        .when(!target_open, |b| b.hover(|s| s.bg(hover_overlay())))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(
+                                                "실행 대상 프로젝트 선택 (실행은 5단계 예정)",
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toolbar_dropdown = toggle(
+                                                this.toolbar_dropdown,
+                                                ToolbarDropdown::RunTarget,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Boxes)
+                                                .size_3p5()
+                                                .text_color(rgb(ICON_PROJECT)),
+                                        )
+                                        .child(target)
+                                        .child(
+                                            Icon::new(IconName::ChevronDown)
+                                                .size_3()
+                                                .text_color(rgb(MUTED)),
+                                        ),
+                                )
+                            })
+                            // 빌드 / 실행 버튼 (5단계 예정 — 비활성)
+                            .child(disabled_toolbar_icon(
+                                "toolbar-build-disabled",
+                                IconName::Hammer,
+                                "빌드 (5단계 예정)",
+                            ))
+                            .child(disabled_toolbar_icon(
+                                "toolbar-run-disabled",
+                                IconName::Play,
+                                "실행 (5단계 예정)",
+                            ))
+                            .child(
+                                div()
+                                    .id("toolbar-search")
+                                    .size(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(CONTROL_RADIUS))
+                                    .cursor_pointer()
+                                    .text_color(rgb(MUTED))
+                                    .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new(keymap::tooltip_with_shortcut(
+                                            "어디서나 검색",
+                                            ShortcutId::SearchEverywhere,
+                                        ))
+                                        .build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                         window.prevent_default();
                                         cx.stop_propagation();
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.bottom = Some(BottomTool::Problems);
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toolbar_dropdown = None;
+                                        this.on_search_everywhere(&SearchEverywhere, window, cx);
                                     }))
-                                    .child(Icon::new(IconName::TriangleAlert).size_3p5())
-                                    .child(format!("빌드 파일 경고 {issue_count}개")),
-                            )
-                        }),
+                                    .child(Icon::new(IconName::Search).size_4()),
+                            ),
+                    ),
+            )
+    }
+
+    /// 제목 줄의 빌드 구성·실행 대상 드롭다운 오버레이.
+    fn toolbar_dropdown_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let kind = self.toolbar_dropdown?;
+        let sln = self.solution.as_ref()?;
+        let (title, right_offset, rows): (&'static str, Pixels, Vec<(String, String, bool)>) =
+            match kind {
+                ToolbarDropdown::BuildConfig => {
+                    let cur = self.selected_configuration.as_deref();
+                    let list = sln
+                        .configurations
+                        .iter()
+                        .map(|c| (c.clone(), format_build_config(c), cur == Some(c.as_str())))
+                        .collect();
+                    ("빌드 구성", px(170.), list)
+                }
+                ToolbarDropdown::RunTarget => {
+                    let cur = self.selected_run_target.as_deref();
+                    let list = sln
+                        .projects
+                        .iter()
+                        .map(|p| {
+                            let label = if p.loaded {
+                                p.name.clone()
+                            } else {
+                                format!("{} (읽지 못함)", p.name)
+                            };
+                            (p.name.clone(), label, cur == Some(p.name.as_str()))
+                        })
+                        .collect();
+                    ("실행 대상", px(96.), list)
+                }
+            };
+        if rows.is_empty() {
+            return None;
+        }
+
+        Some(
+            div()
+                .id("toolbar-dropdown-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.toolbar_dropdown = None;
+                        cx.notify();
+                    }),
                 )
-                // 오른쪽: 빌드 대상 + 빌드 버튼(5단계), 검색(1단계).
                 .child(
                     div()
+                        .id("toolbar-dropdown-menu")
+                        .absolute()
+                        .top(px(TITLE_BAR_H + 2.))
+                        .right(right_offset)
+                        .min_w(px(190.))
+                        .max_w(px(280.))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .p_1p5()
+                        .rounded(px(CONTROL_RADIUS))
+                        .bg(rgb(SURFACE_BG))
+                        .border_1()
+                        .border_color(rgb(SEAM))
                         .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_color(rgb(SUBTLE))
+                        .flex_col()
+                        .gap_0p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
                                 .px_2()
-                                .child("빌드 대상 없음")
-                                .child(Icon::new(IconName::ChevronDown).size_3()),
-                        )
-                        .child(toolbar_icon(IconName::Hammer))
-                        .child(
-                            div()
-                                .id("toolbar-search")
-                                .size(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
+                                .py_1()
+                                .text_size(px(11.))
                                 .text_color(rgb(MUTED))
-                                .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT)))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new(keymap::tooltip_with_shortcut(
-                                        "어디서나 검색",
-                                        ShortcutId::SearchEverywhere,
-                                    ))
-                                    .build(window, cx)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.on_search_everywhere(&SearchEverywhere, window, cx);
-                                }))
-                                .child(Icon::new(IconName::Search).size_4()),
-                        ),
-                ),
+                                .child(title),
+                        )
+                        .children(rows.into_iter().enumerate().map(
+                            |(ix, (value, label, active))| {
+                                div()
+                                    .id(("toolbar-dropdown-item", ix))
+                                    .h(px(26.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_SMALL))
+                                    .when(active, |d| {
+                                        d.bg(rgb(SELECTED_BG)).text_color(rgb(0xffffff))
+                                    })
+                                    .when(!active, |d| {
+                                        d.text_color(rgb(TEXT)).hover(|s| s.bg(hover_overlay()))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match kind {
+                                            ToolbarDropdown::BuildConfig => {
+                                                this.selected_configuration = Some(value.clone());
+                                            }
+                                            ToolbarDropdown::RunTarget => {
+                                                this.selected_run_target = Some(value.clone());
+                                            }
+                                        }
+                                        this.toolbar_dropdown = None;
+                                        cx.notify();
+                                    }))
+                                    .child(if active {
+                                        Icon::new(IconName::Check).size_3p5().into_any_element()
+                                    } else {
+                                        div().w(px(14.)).flex_shrink_0().into_any_element()
+                                    })
+                                    .child(div().min_w_0().truncate().child(label))
+                            },
+                        )),
+                )
+                .into_any_element(),
         )
     }
 
@@ -3503,7 +4043,6 @@ impl Workbench {
             ),
         ];
         stripe()
-            .border_r_1()
             .children(top.map(|(tool, icon, id, label, badge)| {
                 stripe_button(id, icon, label, self.left == Some(tool), badge).on_click(
                     cx.listener(move |this, _, _, cx| {
@@ -3555,16 +4094,14 @@ impl Workbench {
                 changed_notes > 0,
             ),
         ];
-        stripe()
-            .border_l_1()
-            .children(tools.map(|(tool, icon, id, label, badge)| {
-                stripe_button(id, icon, label, self.right == Some(tool), badge).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.right = toggle(this.right, tool);
-                        cx.notify();
-                    }),
-                )
-            }))
+        stripe().children(tools.map(|(tool, icon, id, label, badge)| {
+            stripe_button(id, icon, label, self.right == Some(tool), badge).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.right = toggle(this.right, tool);
+                    cx.notify();
+                },
+            ))
+        }))
     }
 
     fn left_panel(&self) -> AnyElement {
@@ -3671,9 +4208,72 @@ impl Workbench {
         )
     }
 
-    fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn on_breadcrumb_click(
+        &mut self,
+        target: BreadcrumbTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            BreadcrumbTarget::SolutionRoot => {
+                self.left = Some(LeftTool::Project);
+                self.project_panel.update(cx, |panel, cx| {
+                    panel.locate_solution_container(None, None, cx);
+                });
+                cx.notify();
+            }
+            BreadcrumbTarget::SolutionProject { project_name } => {
+                self.left = Some(LeftTool::Project);
+                self.project_panel.update(cx, |panel, cx| {
+                    panel.locate_solution_container(Some(&project_name), None, cx);
+                });
+                cx.notify();
+            }
+            BreadcrumbTarget::SolutionFilter {
+                project_name,
+                filter_prefix,
+            } => {
+                self.left = Some(LeftTool::Project);
+                self.project_panel.update(cx, |panel, cx| {
+                    panel.locate_solution_container(Some(&project_name), Some(&filter_prefix), cx);
+                });
+                cx.notify();
+            }
+            BreadcrumbTarget::ProjectRoot => {
+                if let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) {
+                    self.left = Some(LeftTool::Project);
+                    self.project_panel.update(cx, |panel, cx| {
+                        panel.locate_directory(&root, cx);
+                    });
+                    cx.notify();
+                }
+            }
+            BreadcrumbTarget::Directory(abs_dir) => {
+                self.left = Some(LeftTool::Project);
+                self.project_panel.update(cx, |panel, cx| {
+                    panel.locate_directory(&abs_dir, cx);
+                });
+                cx.notify();
+            }
+            BreadcrumbTarget::File(abs_file) => {
+                self.left = Some(LeftTool::Project);
+                self.project_panel.update(cx, |panel, cx| {
+                    panel.locate_file(&abs_file, cx);
+                });
+                cx.notify();
+            }
+            BreadcrumbTarget::Symbol { path, line, col } => {
+                self.navigate_to_location(path, line, col, true, window, cx);
+            }
+        }
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (herdr_color, herdr_text) = self.agents.read(cx).status_summary();
         let tab_status = self.editor.read(cx).active_status(cx);
+        let active_meta = self.editor.read(cx).active_file_meta(cx);
+        let active_abs_path = self.editor.read(cx).active_path().map(Path::to_path_buf);
+        let active_rel_path = self.editor.read(cx).active_relative_path();
         let symbol_progress = self.symbol_indexing.map(|(done, total)| {
             if total > 0 {
                 format!("심볼 색인 중 {done}/{total}")
@@ -3681,31 +4281,98 @@ impl Workbench {
                 "심볼 색인 중…".to_string()
             }
         });
-        let left_text = match (&self.status_notice, &tab_status) {
-            (Some(notice), _) => notice.clone(),
-            (None, Some(ActiveTabStatus::File(st))) => st.relative_path.clone(),
-            (None, Some(ActiveTabStatus::Diff(st))) => format!("비교 · {}", st.relative_path),
-            (None, None) => self
-                .project
+
+        let outline_slice = active_meta.as_ref().and_then(|meta| {
+            self.active_outline
                 .as_ref()
-                .map(|p| p.root().display().to_string())
-                .unwrap_or_else(|| "IDE (가칭)".into()),
-        };
+                .filter(|(p, _)| p == &meta.abs_path)
+                .map(|(_, items)| (items.as_slice(), meta.line))
+        });
+
+        let breadcrumbs = build_status_breadcrumbs(
+            self.project.as_ref(),
+            self.solution.as_ref(),
+            active_abs_path.as_deref(),
+            active_rel_path.as_deref(),
+            outline_slice,
+        );
+        let has_breadcrumbs = !breadcrumbs.is_empty();
+        let notice = self.status_notice.clone();
 
         div()
             .flex_shrink_0()
-            .h(px(24.))
+            .h(px(STATUS_BAR_H))
             .px_3()
             .flex()
             .items_center()
             .gap_3()
-            .bg(rgb(PANEL_BG))
-            .border_t_1()
-            .border_color(rgb(SEAM))
+            .bg(rgb(CANVAS_BG))
             .text_size(px(FONT_SMALL))
             .text_color(rgb(MUTED))
-            .child(div().min_w_0().truncate().child(left_text))
-            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(has_breadcrumbs, |d| {
+                        let count = breadcrumbs.len();
+                        d.children(breadcrumbs.into_iter().enumerate().flat_map(|(ix, item)| {
+                            let target = item.target;
+                            let is_last = ix + 1 == count;
+                            let mut parts: Vec<AnyElement> = Vec::with_capacity(2);
+                            if ix > 0 {
+                                parts.push(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(SUBTLE))
+                                        .child("›")
+                                        .into_any_element(),
+                                );
+                            }
+                            parts.push(
+                                div()
+                                    .id(("status-crumb", ix))
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .when(is_last, |s| s.text_color(rgb(TEXT)))
+                                    .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.on_breadcrumb_click(target.clone(), window, cx);
+                                    }))
+                                    .child(item.label)
+                                    .into_any_element(),
+                            );
+                            parts
+                        }))
+                    })
+                    .when(!has_breadcrumbs && notice.is_none(), |d| {
+                        d.child(
+                            div().min_w_0().truncate().child(
+                                self.project
+                                    .as_ref()
+                                    .map(|p| p.root().display().to_string())
+                                    .unwrap_or_else(|| "IDE (가칭)".into()),
+                            ),
+                        )
+                    })
+                    .when_some(notice, |d, msg| {
+                        d.child(
+                            div()
+                                .ml_2()
+                                .px_2()
+                                .rounded(px(4.))
+                                .bg(rgb(SURFACE_BG))
+                                .text_color(rgb(TEXT))
+                                .truncate()
+                                .child(msg),
+                        )
+                    }),
+            )
             .when_some(symbol_progress, |d, text| {
                 d.child(
                     div()
@@ -3777,31 +4444,57 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let left_visible = self.left.is_some();
+        let right_visible = self.right.is_some();
+        let bottom_visible = self.bottom.is_some();
+        let half_gap = px(ISLAND_GAP / 2.0);
+        let handle_renderer = island_resize_handle();
+
+        // Islands Dark: 각 패널을 둥근 섬(ISLAND_RADIUS)으로 감싸고, 맞닿는 섬 사이에 3px `#26282C` 틈을 둔다.
         let center_split = v_resizable("workbench-v-split")
             .with_state(&self.v_split)
+            .with_handle_appearance(handle_renderer.clone())
             .child(
-                resizable_panel()
-                    .size_range(px(160.)..Pixels::MAX)
-                    .child(self.editor.clone()),
+                resizable_panel().size_range(px(160.)..Pixels::MAX).child(
+                    div()
+                        .size_full()
+                        .when(left_visible, |d| d.pl(half_gap))
+                        .when(right_visible, |d| d.pr(half_gap))
+                        .when(bottom_visible, |d| d.pb(half_gap))
+                        .child(island_panel(EDITOR_BG, self.editor.clone())),
+                ),
             )
             .child(
                 resizable_panel()
-                    .visible(self.bottom.is_some())
+                    .visible(bottom_visible)
                     .fixed()
                     .size(px(200.))
                     .size_range(px(120.)..px(480.))
-                    .child(self.bottom_panel()),
+                    .child(
+                        div()
+                            .size_full()
+                            .when(left_visible, |d| d.pl(half_gap))
+                            .when(right_visible, |d| d.pr(half_gap))
+                            .pt(half_gap)
+                            .child(island_panel(ISLAND_BG, self.bottom_panel())),
+                    ),
             );
 
         let main_split = h_resizable("workbench-h-split")
             .with_state(&self.h_split)
+            .with_handle_appearance(handle_renderer)
             .child(
                 resizable_panel()
-                    .visible(self.left.is_some())
+                    .visible(left_visible)
                     .fixed()
                     .size(px(260.))
                     .size_range(px(180.)..px(520.))
-                    .child(self.left_panel()),
+                    .child(
+                        div()
+                            .size_full()
+                            .pr(half_gap)
+                            .child(island_panel(ISLAND_BG, self.left_panel())),
+                    ),
             )
             .child(
                 resizable_panel()
@@ -3810,14 +4503,20 @@ impl Render for Workbench {
             )
             .child(
                 resizable_panel()
-                    .visible(self.right.is_some())
+                    .visible(right_visible)
                     .fixed()
                     .size(px(340.))
                     .size_range(px(220.)..px(560.))
-                    .child(self.right_panel()),
+                    .child(
+                        div()
+                            .size_full()
+                            .pl(half_gap)
+                            .child(island_panel(ISLAND_BG, self.right_panel())),
+                    ),
             );
 
         let macro_banner = self.macro_warnings_banner(cx);
+        let toolbar_dropdown = self.toolbar_dropdown_overlay(cx);
 
         div()
             .id("workbench-root")
@@ -3863,7 +4562,7 @@ impl Render for Workbench {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(EDITOR_BG))
+            .bg(rgb(CANVAS_BG))
             .text_color(rgb(TEXT))
             .text_size(px(FONT))
             .child(self.toolbar(cx))
@@ -3872,13 +4571,14 @@ impl Render for Workbench {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .py(half_gap)
                     .flex()
-                    // 툴바 아래 경계선은 TitleBar가 그린다 (title_bar_border).
                     .child(self.left_stripe(cx))
                     .child(div().flex_1().min_w_0().h_full().child(main_split))
                     .child(self.right_stripe(cx)),
             )
             .child(self.status_bar(cx))
+            .when_some(toolbar_dropdown, |d, menu| d.child(menu))
             .when_some(self.quick_open.clone(), |d, modal| d.child(modal))
             .when_some(self.symbol_popup.clone(), |d, popup| d.child(popup))
     }
@@ -3936,21 +4636,20 @@ fn toggle<T: PartialEq>(current: Option<T>, clicked: T) -> Option<T> {
     }
 }
 
-/// 도구 창 아이콘 막대 (Rider의 왼쪽·오른쪽 세로 막대).
+/// 도구 창 아이콘 막대 (Rider Islands Dark 왼쪽·오른쪽 세로 막대, 폭 35px, 바탕 `#26282C`).
 fn stripe() -> Div {
     div()
         .flex_shrink_0()
-        .w(px(40.))
-        .py_2()
+        .w(px(STRIPE_W))
+        .py_1p5()
         .flex()
         .flex_col()
         .items_center()
         .gap_1()
-        .bg(rgb(PANEL_BG))
-        .border_color(rgb(SEAM))
+        .bg(rgb(CANVAS_BG))
 }
 
-/// 막대 버튼. 마우스를 올리면 이름이 뜨고, `badge`면 오른쪽 위에 주황 점을 띄운다.
+/// 막대 버튼. 선택된 버튼은 파란 바탕 `#3871E1`에 흰 아이콘(`#FFFFFF`), `badge`면 주황 점 표시.
 fn stripe_button(
     id: &'static str,
     icon: IconName,
@@ -3961,38 +4660,267 @@ fn stripe_button(
     div()
         .id(id)
         .relative()
-        .size(px(30.))
+        .size(px(27.))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(6.))
         .cursor_pointer()
-        .text_color(rgb(if active { TEXT } else { MUTED }))
-        .when(active, |d| d.bg(rgb(SELECTED_BG)))
-        .when(!active, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
+        .when(active, |d| {
+            d.bg(rgb(STRIPE_ACTIVE_BG)).text_color(rgb(0xffffff))
+        })
+        .when(!active, |d| {
+            d.text_color(rgb(MUTED))
+                .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
+        })
         .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .child(Icon::new(icon).size_4())
         .when(badge, |d| {
             d.child(
                 div()
                     .absolute()
-                    .top(px(4.))
-                    .right(px(4.))
-                    .size(px(7.))
+                    .top(px(3.))
+                    .right(px(3.))
+                    .size(px(6.))
                     .rounded_full()
                     .bg(rgb(WARNING)),
             )
         })
 }
 
-fn toolbar_icon(icon: IconName) -> Div {
+/// 5단계 빌드·실행 전 비활성 상태로 자리만 표시하는 제목 줄 아이콘 버튼.
+fn disabled_toolbar_icon(id: &'static str, icon: IconName, tip: &'static str) -> Stateful<Div> {
     div()
-        .size(px(28.))
+        .id(id)
+        .size(px(26.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
-        .child(Icon::new(icon).size_4())
+        .rounded(px(CONTROL_RADIUS))
+        .text_color(rgb(SUBTLE))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .child(Icon::new(icon).size_3p5())
+}
+
+/// Islands Dark 둥근 섬 컨테이너 (둥글기 16px, 넘치는 내용 클리핑).
+fn island_panel(bg_hex: u32, child: impl IntoElement) -> Div {
+    div()
+        .size_full()
+        .rounded(px(ISLAND_RADIUS))
+        .overflow_hidden()
+        .bg(rgb(bg_hex))
+        .child(child)
+}
+
+/// 섬과 섬 사이 크기 조절 핸들: 평소에는 투명(바탕 `#26282C` 3px 틈 유지), 마우스를 올리거나 끌 때만 파란 선 표시.
+fn island_resize_handle() -> ResizeHandleRenderer {
+    Rc::new(|ctx: &ResizeHandleContext, _window, _cx| {
+        if ctx.state() == ResizeHandleState::Idle {
+            return Some(div().into_any_element());
+        }
+        let bar = match ctx.axis() {
+            Axis::Horizontal => div()
+                .w(px(2.))
+                .h_full()
+                .rounded_full()
+                .bg(rgb(STRIPE_ACTIVE_BG)),
+            Axis::Vertical => div()
+                .h(px(2.))
+                .w_full()
+                .rounded_full()
+                .bg(rgb(STRIPE_ACTIVE_BG)),
+        };
+        Some(bar.into_any_element())
+    })
+}
+
+/// `"Release|x64"` 같은 빌드 구성 문자열을 Rider 제목 줄 표시(`"Release | x64"`)로 다듬는다.
+fn format_build_config(raw: &str) -> String {
+    if let Some((cfg, plat)) = raw.split_once('|') {
+        format!("{} | {}", cfg.trim(), plat.trim())
+    } else {
+        raw.to_string()
+    }
+}
+
+/// 파일 감시 이벤트가 솔루션 구조(`.sln`, `.vcxproj`, `.filters`)에 영향을 주는지 판정한다.
+fn is_solution_related_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".sln") || lower.ends_with(".vcxproj") || lower.ends_with(".vcxproj.filters")
+}
+
+/// 파일 감시 이벤트가 git 브랜치 변경(`.git/HEAD` 등)에 해당하는지 판정한다.
+fn is_git_head_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    norm.ends_with("/.git/HEAD") || norm == ".git/HEAD"
+}
+
+/// 상태바 왼쪽 위치 경로 조각들을 구성한다.
+/// - 솔루션이 있고 파일이 솔루션에 속하면: `솔루션 › 프로젝트 › 필터… › 파일 › 클래스 › 함수`
+/// - 그 외에는: `프로젝트 › 폴더… › 파일 › 클래스 › 함수`
+fn build_status_breadcrumbs(
+    project: Option<&Project>,
+    solution: Option<&Solution>,
+    active_abs_path: Option<&Path>,
+    active_rel_path: Option<&Path>,
+    active_outline: Option<(&[OutlineItem], u32)>,
+) -> Vec<BreadcrumbItem> {
+    let mut items = Vec::new();
+    let Some(project) = project else {
+        return items;
+    };
+    let Some(abs_path) = active_abs_path else {
+        // 열린 탭이 없으면 솔루션 또는 프로젝트 이름만 표시한다.
+        if let Some(sln) = solution {
+            items.push(BreadcrumbItem {
+                label: sln.name.clone(),
+                target: BreadcrumbTarget::SolutionRoot,
+            });
+        } else {
+            items.push(BreadcrumbItem {
+                label: project.name(),
+                target: BreadcrumbTarget::ProjectRoot,
+            });
+        }
+        return items;
+    };
+
+    let rel_path = active_rel_path.map(Path::to_path_buf).or_else(|| {
+        abs_path
+            .strip_prefix(project.root())
+            .ok()
+            .map(Path::to_path_buf)
+    });
+
+    let located_in_solution = solution.and_then(|sln| {
+        let rel = rel_path.as_deref()?;
+        catch_unwind(AssertUnwindSafe(|| sln.locate(rel)))
+            .ok()
+            .flatten()
+            .map(|(proj, filter)| (sln, proj.name.clone(), filter.map(str::to_string)))
+    });
+
+    if let Some((sln, proj_name, filter)) = located_in_solution {
+        items.push(BreadcrumbItem {
+            label: sln.name.clone(),
+            target: BreadcrumbTarget::SolutionRoot,
+        });
+        items.push(BreadcrumbItem {
+            label: proj_name.clone(),
+            target: BreadcrumbTarget::SolutionProject {
+                project_name: proj_name.clone(),
+            },
+        });
+        if let Some(filter_str) = filter {
+            let mut prefix = String::new();
+            for part in filter_str.split(['\\', '/']).filter(|s| !s.is_empty()) {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                items.push(BreadcrumbItem {
+                    label: part.to_string(),
+                    target: BreadcrumbTarget::SolutionFilter {
+                        project_name: proj_name.clone(),
+                        filter_prefix: prefix.clone(),
+                    },
+                });
+            }
+        }
+    } else {
+        items.push(BreadcrumbItem {
+            label: project.name(),
+            target: BreadcrumbTarget::ProjectRoot,
+        });
+        if let Some(rel) = &rel_path
+            && let Some(parent) = rel.parent()
+        {
+            let mut cur_abs = project.root().to_path_buf();
+            for comp in parent.components() {
+                let seg = comp.as_os_str().to_string_lossy();
+                if seg.is_empty() || seg == "." {
+                    continue;
+                }
+                cur_abs.push(comp);
+                items.push(BreadcrumbItem {
+                    label: seg.into_owned(),
+                    target: BreadcrumbTarget::Directory(cur_abs.clone()),
+                });
+            }
+        }
+    }
+
+    let file_name = abs_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| abs_path.display().to_string());
+    items.push(BreadcrumbItem {
+        label: file_name,
+        target: BreadcrumbTarget::File(abs_path.to_path_buf()),
+    });
+
+    // 활성 C++ 파일의 `outline`에서 현재 커서를 감싸는 클래스·함수를 이어 붙인다.
+    if let Some((outline, cursor_line)) = active_outline {
+        for (label, line, col) in find_enclosing_breadcrumbs(outline, cursor_line) {
+            items.push(BreadcrumbItem {
+                label,
+                target: BreadcrumbTarget::Symbol {
+                    path: abs_path.to_path_buf(),
+                    line,
+                    col,
+                },
+            });
+        }
+    }
+
+    items
+}
+
+/// `outline`에서 `cursor_line`(1-based)을 감싸는 `(이름, 줄, 열)` 계층(클래스 › 함수)을 찾는다.
+fn find_enclosing_breadcrumbs(
+    outline: &[OutlineItem],
+    cursor_line: u32,
+) -> Vec<(String, u32, u32)> {
+    let enclosing_container = outline
+        .iter()
+        .map(|item| &item.symbol)
+        .filter(|s| {
+            matches!(
+                s.kind,
+                SymbolKind::Class | SymbolKind::Struct | SymbolKind::Union | SymbolKind::Enum
+            ) && s.line <= cursor_line
+                && cursor_line <= s.end_line.max(s.line)
+        })
+        .min_by_key(|s| (s.end_line.saturating_sub(s.line), std::cmp::Reverse(s.line)));
+
+    let enclosing_func = outline
+        .iter()
+        .map(|item| &item.symbol)
+        .filter(|s| {
+            matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                && s.line <= cursor_line
+                && cursor_line <= s.end_line.max(s.line)
+        })
+        .min_by_key(|s| (s.end_line.saturating_sub(s.line), std::cmp::Reverse(s.line)));
+
+    let mut out = Vec::new();
+    if let Some(cls) = enclosing_container {
+        out.push((cls.name.clone(), cls.line, cls.col));
+    } else if let Some(func) = enclosing_func
+        && let Some(scope) = &func.scope
+        && !scope.is_empty()
+    {
+        // `.cpp`의 클래스 밖 메서드 정의(`PacketHandler::OnLogin`)도 클래스 › 함수로 보여 준다.
+        out.push((scope.clone(), func.line, func.col));
+    }
+    if let Some(func) = enclosing_func {
+        out.push((func.name.clone(), func.line, func.col));
+    }
+    out
 }
 
 /// Rider 도구 창: 위에 제목 줄, 아래 스크롤 가능한 내용.
@@ -4001,12 +4929,14 @@ pub(crate) fn tool_window(title: &'static str, badge: Option<String>, body: Div)
         .size_full()
         .flex()
         .flex_col()
-        .bg(rgb(PANEL_BG))
+        .bg(rgb(ISLAND_BG))
         .child(
             div()
                 .flex_shrink_0()
-                .h(px(36.))
+                .h(px(34.))
                 .px_3()
+                .border_b_1()
+                .border_color(rgb(SEAM))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -4047,6 +4977,7 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             keymap::init(cx);
+            theme::load_embedded_fonts(cx);
             theme::apply(cx);
             syntax::register_cpp();
 
@@ -4077,12 +5008,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use gpui_kit::AssetSource;
     use gpui_kit::assets::IconName;
+    use ide_core::symbols::{OutlineItem, Symbol, SymbolKind};
 
-    use super::{AppAssets, NavLocation, is_macro_rules_path, should_apply_cursor_request};
+    use super::{
+        AppAssets, NavLocation, find_enclosing_breadcrumbs, format_build_config, is_git_head_path,
+        is_macro_rules_path, is_solution_related_path, should_apply_cursor_request,
+    };
 
     /// 화면에서 쓰는 모든 Lucide 아이콘 SVG가 `AppAssets`에 등록되어 있는지 확인한다.
     #[test]
@@ -4132,6 +5067,7 @@ mod tests {
             IconName::PanelBottomOpen,
             IconName::Pencil,
             IconName::PhoneIncoming,
+            IconName::Play,
             IconName::RefreshCw,
             IconName::Rows2,
             IconName::Save,
@@ -4156,6 +5092,86 @@ mod tests {
                 .unwrap_or_else(|e| panic!("아이콘 로드 오류 ({path}): {e}"));
             assert!(loaded.is_some(), "아이콘 SVG 누락: {path}");
         }
+    }
+
+    #[test]
+    fn formats_build_config_and_detects_solution_or_git_paths() {
+        assert_eq!(format_build_config("Release|x64"), "Release | x64");
+        assert_eq!(format_build_config("Debug | Win32"), "Debug | Win32");
+        assert_eq!(format_build_config("Custom"), "Custom");
+
+        assert!(is_solution_related_path(Path::new("GameServer.sln")));
+        assert!(is_solution_related_path(Path::new("src/Core.vcxproj")));
+        assert!(is_solution_related_path(Path::new(
+            "src/Core.vcxproj.filters"
+        )));
+        assert!(!is_solution_related_path(Path::new("src/Session.cpp")));
+
+        assert!(is_git_head_path(Path::new("/proj/.git/HEAD")));
+        assert!(is_git_head_path(Path::new(".git/HEAD")));
+        assert!(!is_git_head_path(Path::new("src/HEAD.h")));
+    }
+
+    #[test]
+    fn resolves_enclosing_class_and_function_for_status_breadcrumbs() {
+        let header_syms = vec![
+            OutlineItem {
+                symbol: Symbol {
+                    name: "Session".into(),
+                    scope: None,
+                    kind: SymbolKind::Class,
+                    path: PathBuf::from("net/Session.h"),
+                    line: 5,
+                    col: 6,
+                    end_line: 30,
+                    is_definition: true,
+                    from_macro: false,
+                },
+                depth: 0,
+            },
+            OutlineItem {
+                symbol: Symbol {
+                    name: "Send".into(),
+                    scope: Some("Session".into()),
+                    kind: SymbolKind::Method,
+                    path: PathBuf::from("net/Session.h"),
+                    line: 12,
+                    col: 10,
+                    end_line: 20,
+                    is_definition: true,
+                    from_macro: false,
+                },
+                depth: 1,
+            },
+        ];
+        assert_eq!(
+            find_enclosing_breadcrumbs(&header_syms, 15),
+            vec![("Session".into(), 5, 6), ("Send".into(), 12, 10)]
+        );
+        assert_eq!(
+            find_enclosing_breadcrumbs(&header_syms, 25),
+            vec![("Session".into(), 5, 6)]
+        );
+
+        // `.cpp`의 클래스 밖 메서드 정의는 scope + 함수 이름으로 표시
+        let cpp_syms = vec![OutlineItem {
+            symbol: Symbol {
+                name: "OnLogin".into(),
+                scope: Some("PacketHandler".into()),
+                kind: SymbolKind::Method,
+                path: PathBuf::from("game/PacketHandler.cpp"),
+                line: 10,
+                col: 5,
+                end_line: 40,
+                is_definition: true,
+                from_macro: false,
+            },
+            depth: 0,
+        }];
+        assert_eq!(
+            find_enclosing_breadcrumbs(&cpp_syms, 22),
+            vec![("PacketHandler".into(), 10, 5), ("OnLogin".into(), 10, 5)]
+        );
     }
 
     #[test]
