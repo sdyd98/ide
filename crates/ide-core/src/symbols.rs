@@ -782,6 +782,11 @@ impl SymbolIndex {
 
     /// 참조 찾기. 파일을 읽으므로 느릴 수 있다. Local은 그 함수 안에서만 찾는다.
     pub fn usages_of(&self, target: &Symbol) -> Usages {
+        self.usages_filtered(target, |_| true)
+    }
+
+    /// 참조 찾기를 `keep`이 true인 파일에서만 한다.
+    fn usages_filtered(&self, target: &Symbol, keep: impl Fn(&Path) -> bool) -> Usages {
         let (root, rules, paths, relations) = {
             let st = self.read();
             let mut paths: Vec<PathBuf> = if target.kind == SymbolKind::Local {
@@ -789,7 +794,7 @@ impl SymbolIndex {
             } else {
                 st.files
                     .iter()
-                    .filter(|(_, e)| e.words.contains(target.name.as_str()))
+                    .filter(|(p, e)| e.words.contains(target.name.as_str()) && keep(p))
                     .map(|(p, _)| p.clone())
                     .collect()
             };
@@ -3347,6 +3352,58 @@ mod tests {
                     .map(|i| (i.path.clone(), i.line, i.col)),
             );
         }
+        let lib = std::env::var("IDE_PERF_LIB").unwrap_or_else(|_| "ThirdParty".into());
+        let mut project_times = Vec::new();
+        let mut project_counts = Vec::new();
+        for target in targets
+            .iter()
+            .step_by(step)
+            .take(60)
+            .filter(|t| !t.path.starts_with(&lib))
+        {
+            let t = std::time::Instant::now();
+            let u = index.usages_filtered(target, |p| !p.starts_with(&lib));
+            project_times.push(t.elapsed());
+            project_counts.push(u.items.len());
+        }
+        project_counts.sort();
+        println!(
+            "라이브러리({lib}) 뺀 참조 찾기: 프로젝트 쪽 대상 {}개, 결과 건수 중간 {} 최대 {}",
+            project_times.len(),
+            project_counts
+                .get(project_counts.len() / 2)
+                .copied()
+                .unwrap_or(0),
+            project_counts.last().copied().unwrap_or(0)
+        );
+        stats("라이브러리 뺀 참조 찾기", project_times);
+        let project_fns: Vec<&Symbol> = targets
+            .iter()
+            .filter(|t| !t.path.starts_with(&lib))
+            .collect();
+        let mut all_scope_times = Vec::new();
+        for target in project_fns
+            .iter()
+            .step_by((project_fns.len() / 60).max(1))
+            .take(60)
+        {
+            let t = std::time::Instant::now();
+            let _ = index.usages_of(target);
+            all_scope_times.push(t.elapsed());
+        }
+        stats("프로젝트 함수를 전체에서 참조 찾기", all_scope_times);
+        let mut proj_only_times = Vec::new();
+        for target in project_fns
+            .iter()
+            .step_by((project_fns.len() / 60).max(1))
+            .take(60)
+        {
+            let t = std::time::Instant::now();
+            let _ = index.usages_filtered(target, |p| !p.starts_with(&lib));
+            proj_only_times.push(t.elapsed());
+        }
+        stats("프로젝트 함수를 프로젝트에서만 참조 찾기", proj_only_times);
+
         usage_counts.sort();
         println!(
             "참조 찾기 대상: 함수 {}개 중 {}개, 결과 건수 중간 {} 최대 {}",
