@@ -4,6 +4,45 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 1단계 화면 (`stage1-ui` 브랜치)
+
+### 한 일
+- **구조 정비 (`4fe7fa8`)**:
+  - `crates/ide-app/src/keymap.rs`: Rider Visual Studio 키맵(macOS는 Ctrl→⌘, Alt→⌥) 단일 출처 표, GPUI 액션·바인딩 등록, 단독 `Shift` 두 번 감지기(`DoubleShiftTracker`, IME 조합·Windows 키 반복 방어 포함).
+  - `crates/ide-app/src/agents.rs`: `Entity<AgentsPanel>` 독립 엔티티 분리. 폴링 `Task`를 자체 소유하고, 상태바 요약이나 확인 필요 배지가 바뀔 때만 `AgentsSummaryChanged` 이벤트로 `Workbench`에 알림.
+  - `crates/ide-app/src/main.rs`: `gpui-component`의 `h_resizable`/`v_resizable`(`.fixed()` 사이드바·하단 패널)로 도구 창 크기 조절, 툴바 클릭 요소의 Windows `TitleBar` 드래그 충돌 방지(`on_mouse_down` `prevent_default`), `FocusHandle`·`key_context` 연결.
+- **1단계 화면 전체 구현 (`ide-core` 약속 연결)**:
+  - `crates/ide-app/src/project_tree.rs`: `Entity<ProjectPanel>` — `list_dir` 지연 로딩 트리, 현재 파일 위치 찾기(`⌥⇧L` / `Alt+Shift+L`), 새로고침, 감시 이벤트(`Created`/`Removed`) 반영.
+  - `crates/ide-app/src/editor.rs`: `Entity<EditorWorkspace>` — 멀티 탭, Visual Assist C++ 강조(`.h`/`.inl`/`.ipp` 포함), `text::{load, save}` 백그라운드 처리, `is_lossy` 읽기 전용 보호 + 알림 배너, 1MB 이상 큰 파일 강조·접기 끄기 + "강조 켜기" 토글 + 열기 시간 계측, 외부 변경 시 포커스 미탈취 조용한 자동 리로드(커서·스크롤 유지) / 편집 중 알림 배너, 탭 닫을 때 `EditorState` 즉시 해제.
+  - `crates/ide-app/src/quick_open.rs`: `Entity<QuickOpenModal>` — 어디서나 검색(`⇧ 두 번`), 파일로 이동(`⇧⌘T`/`Ctrl+Shift+T`), 최근 파일(`⌘,`/`Ctrl+,`), `FileMatch.indices` 일치 글자 강조, `capture_key_down`으로 입력창 포커스 중 `↑`/`↓`/`Esc` 처리(IME 조합 중 제외).
+  - `crates/ide-app/src/watch_bridge.rs`: 추가 크레이트 없는 `Waker` 기반 `ProjectWatcher` → GPUI 비동기 채널.
+  - `crates/ide-app/src/main.rs`: 네이티브 폴더 선택(`prompt_for_paths`) + CLI 인자(`ide <폴더>`) 지원, 백그라운드 `scan_files` 색인 및 `ProjectWatcher` 루프, 상태바(상대 경로 · `줄:열` · 줄바꿈 · 인코딩 · herdr).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 17개 전체 통과 (`keymap` 6, `project_tree` 2, `editor` 2, `quick_open` 2, `watch_bridge` 1, `agents` 1, `theme` 1, `syntax` 2)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-core`, `crates/herdr-client`는 일절 수정하지 않음.
+
+### 확인 못 한 것
+- **실제 창 띄우기 (`cargo run -p ide-app`)**: 샌드박스에서 Metal GPU / WindowServer 접근이 제한되어 육안 확인은 못 함.
+- **`ide-core` 실구현(`stage1-engine`) 통합 동작**: 현재 브랜치의 `ide-core`는 `todo!()` 상태라, 폴더를 실제로 열기 전(빈 상태·도구 창 리사이즈·빠른 열기 모달 열기/닫기)까지만 실행 가능. `stage1-engine`과 합친 뒤 `samples/game-server`로 전체 시나리오 확인 필요.
+- **Windows 실기 확인**.
+
+### 엔진(`ide-core`, `stage1-engine`) 쪽 요청 및 약속 확인 사항
+1. **`DirEntry.path`와 `FileEvent` 경로 기준 통일**: `docs/stage1-contract.md`에 `FileMatch.path`는 상대 경로로 명시돼 있지만, `DirEntry.path`와 `FileEvent::{Changed, Created, Removed}(PathBuf)`의 절대/상대 여부는 적혀 있지 않습니다. 화면 쪽은 `resolve_path`로 둘 다 수용하게 방어해 두었으나, **`Project::root()`와 같은 기준의 절대 경로(정규화 일치)**로 통일해 주시면 열린 탭 비교(`==`)와 감시 매칭이 가장 안전합니다.
+2. **경로 정규화 일치 (macOS `/var`↔`/private/var`, Windows `\\?\`)**: `Project::open`이 `canonicalize`를 한다면 `ProjectWatcher`가 넘기는 경로도 같은 형식으로 맞춰 주셔야 자동 리로드 경로 매칭이 안 어긋납니다.
+3. **오류 타입 `Display` (선택)**: `EncodeError`, `SaveError`, `WatchError`에 `Display` / `Error` 구현이 있으면 깔끔합니다(현재 화면은 `match`로 직접 한국어 문구를 만들어 두고 있어 급하지는 않습니다).
+4. **바이너리 파일 방어 (선택)**: 트리에서 `.pdb`/`.exe`/`.png` 같은 바이너리 파일을 눌렀을 때 현재 화면은 `decoded.text.contains('\0')`로 막고 있습니다. 대용량 바이너리를 통째로 CP949 디코딩하기 전에 `ide-core`에서 막을지 통합 때 함께 보면 좋겠습니다.
+
+### 다음 할 일
+1. 사용자 또는 Claude: `stage1-ui`에서 `cargo run -p ide-app`으로 도구 창 크기 조절, 툴바 버튼, `⇧ 두 번`/`⇧⌘T`/`⌘,` 팝업 육안 확인.
+2. `stage1-engine` 완료 후 두 브랜치 상호 검토 및 통합 테스트(`samples/game-server` 열기, CP949/UTF-8 BOM/큰 파일, 자동 리로드, 빠른 파일 열기).
+
+---
+
 ## 2026-12-01 · Claude · 스파이크 검토 반영 (`docs/review-spike-antigravity.md`)
 
 | # | 지적 | 처리 |
