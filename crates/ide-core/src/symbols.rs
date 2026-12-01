@@ -3153,6 +3153,127 @@ mod tests {
         );
     }
 
+    /// 실제 프로젝트 속도: `IDE_PERF_ROOT=<폴더> cargo test -p ide-core --release real_project_perf -- --ignored --nocapture`
+    /// 프로젝트에는 아무것도 쓰지 않는다. 심볼 이름은 출력하지 않고 시간과 건수만 낸다.
+    #[test]
+    #[ignore]
+    fn real_project_perf_from_env() {
+        let Ok(root) = std::env::var("IDE_PERF_ROOT") else {
+            println!("IDE_PERF_ROOT 없음");
+            return;
+        };
+        fn stats(label: &str, mut v: Vec<std::time::Duration>) {
+            if v.is_empty() {
+                println!("{label}: 없음");
+                return;
+            }
+            v.sort();
+            let n = v.len();
+            println!(
+                "{label}: {n}회, 중간 {:?}, 90% {:?}, 최대 {:?}",
+                v[n / 2],
+                v[(n * 9 / 10).min(n - 1)],
+                v[n - 1]
+            );
+        }
+        let project = Project::open(&root).unwrap();
+        let (rules, _) = MacroRules::load(&project).unwrap();
+        for round in 1..=2 {
+            let index = SymbolIndex::new(&project, rules.clone());
+            let t = std::time::Instant::now();
+            index.build(|_, _| {});
+            println!(
+                "전체 색인 {round}회차: {:?} (파일 {}, 심볼 {})",
+                t.elapsed(),
+                index.file_count(),
+                index.symbol_count()
+            );
+        }
+        let index = SymbolIndex::new(&project, rules);
+        index.build(|_, _| {});
+
+        // 검색 (어디서나 검색·심볼로 이동에서 한 글자씩 칠 때)
+        let all = index.search("", SymbolFilter::All, 100_000);
+        let mut search_times = Vec::new();
+        let mut queries: Vec<String> = ["", "a", "Ma", "Ser", "Get", "Upd"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for m in all.iter().step_by((all.len() / 20).max(1)).take(20) {
+            let name = &m.symbol.name;
+            queries.push(name.chars().take(3).collect());
+            queries.push(name.clone());
+        }
+        for q in &queries {
+            let t = std::time::Instant::now();
+            let _ = index.search(q, SymbolFilter::All, 50);
+            search_times.push(t.elapsed());
+        }
+        stats("심볼 검색", search_times);
+
+        // 참조 찾기: 함수·메서드 정의를 고르게 골라서
+        let mut seen = std::collections::HashSet::new();
+        let targets: Vec<Symbol> = all
+            .iter()
+            .map(|m| &m.symbol)
+            .filter(|s| {
+                s.is_definition && matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+            })
+            .filter(|s| seen.insert(s.qualified_name()))
+            .cloned()
+            .collect();
+        let step = (targets.len() / 60).max(1);
+        let mut usage_times = Vec::new();
+        let mut usage_counts = Vec::new();
+        let mut call_sites = Vec::new();
+        for target in targets.iter().step_by(step).take(60) {
+            let t = std::time::Instant::now();
+            let u = index.usages_of(target);
+            usage_times.push(t.elapsed());
+            usage_counts.push(u.items.len());
+            call_sites.extend(
+                u.items
+                    .iter()
+                    .filter(|i| i.kind == UsageKind::Call)
+                    .take(3)
+                    .map(|i| (i.path.clone(), i.line, i.col)),
+            );
+        }
+        usage_counts.sort();
+        println!(
+            "참조 찾기 대상: 함수 {}개 중 {}개, 결과 건수 중간 {} 최대 {}",
+            targets.len(),
+            usage_times.len(),
+            usage_counts
+                .get(usage_counts.len() / 2)
+                .copied()
+                .unwrap_or(0),
+            usage_counts.last().copied().unwrap_or(0)
+        );
+        stats("참조 찾기", usage_times);
+
+        // 정의로 이동: 실제 호출 위치에서 F12
+        let mut texts: std::collections::HashMap<PathBuf, String> = Default::default();
+        let mut lookup_times = Vec::new();
+        let mut found = 0;
+        for (path, line, col) in call_sites.iter().take(120) {
+            let text = texts
+                .entry(path.clone())
+                .or_insert_with(|| text::load(&project.root().join(path)).unwrap().text);
+            let t = std::time::Instant::now();
+            let l = index.lookup(path, text, *line, *col);
+            lookup_times.push(t.elapsed());
+            if l.is_some_and(|l| !l.targets.is_empty()) {
+                found += 1;
+            }
+        }
+        println!(
+            "정의로 이동: 호출 위치 {}곳 중 {found}곳에서 대상 찾음",
+            lookup_times.len()
+        );
+        stats("정의로 이동", lookup_times);
+    }
+
     #[test]
     fn index_is_send_and_sync() {
         fn check<T: Send + Sync + Clone>() {}
