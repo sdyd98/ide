@@ -3591,6 +3591,7 @@ mod tests {
 
         // 참조 찾기: clangd 참조(선언 빼고)를 정답으로 보고 우리 결과와 견준다.
         let (mut same, mut missed, mut extra, mut no_target, mut targets) = (0, 0, 0, 0, 0);
+        let mut unsure_total = 0;
         for m in answers["methods"].as_array().unwrap() {
             let path = rel(m["file"].as_str().unwrap());
             let line = m["line"].as_u64().unwrap() as u32 + 1;
@@ -3615,12 +3616,19 @@ mod tests {
                     )
                 })
                 .collect();
-            let ours: HashSet<(String, u32)> = index
-                .usages_in(&target, UsageScope::All)
+            // 화면 기본과 같게: 내 코드만, 확실한 것만 (확실하지 않은 것은 따로 센다).
+            let usages = index.usages_in(&target, UsageScope::Project);
+            unsure_total += usages.items.iter().filter(|u| !u.sure).count();
+            let ours: HashSet<(String, u32)> = usages
                 .items
                 .iter()
+                .filter(|u| u.sure)
                 .filter(|u| !matches!(u.kind, UsageKind::Definition | UsageKind::Declaration))
                 .map(|u| key(&u.path, u.line))
+                .collect();
+            let truth: HashSet<(String, u32)> = truth
+                .into_iter()
+                .filter(|(p, _)| !index.is_library(Path::new(p)))
                 .collect();
             same += ours.intersection(&truth).count();
             missed += truth.difference(&ours).count();
@@ -3653,7 +3661,7 @@ mod tests {
             }
         }
         println!(
-            "참조 찾기: 대상 {targets}개(못 잡은 대상 {no_target}), clangd와 같은 줄 {same}, 우리가 놓친 줄 {missed}, 우리만 낸 줄 {extra}"
+            "참조 찾기(내 코드, 확실한 것): 대상 {targets}개(못 잡은 대상 {no_target}), clangd와 같은 줄 {same}, 우리가 놓친 줄 {missed}, 우리만 낸 줄 {extra}, 확실하지 않음으로 따로 둔 줄 {unsure_total}"
         );
 
         // 지역 변수: 사용 위치에서 정의로 → clangd가 준 선언 줄과 같은가
