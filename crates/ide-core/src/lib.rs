@@ -13,12 +13,15 @@
 //!
 //! - [`symbols`]: 심볼 색인, 정의로 이동, 참조 찾기, 헤더↔소스 (4단계, `docs/stage4-contract.md`)
 //!
+//! - [`solution`]: 솔루션·프로젝트·필터 읽기, git 브랜치 (Rider 화면 맞추기, `docs/rider-ui-contract.md`)
+//!
 //! 이후 단계에서 들어갈 것: 빌드·오류 파싱(5).
 
 pub mod buildfiles;
 pub mod notes;
 pub mod project;
 pub mod review;
+pub mod solution;
 pub mod symbols;
 pub mod text;
 pub mod watch;

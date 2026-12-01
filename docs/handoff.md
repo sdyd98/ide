@@ -40,6 +40,16 @@
 
 ---
 
+## 2026-12-02 · Claude · 단축키 Rider 맞춤 확인, Rider 화면 맞추기 약속 (`main`)
+
+- 단축키 맞춤(`keys-rider`) 확인: 맥 한글 입력 상태에서 `⌥⌘L` 파일로 이동, `⌥⌘J` 어디서나 검색, `⌥1` 탐색기 창 켜고 끄기, `⌥⌘W`·`⌘W` 탭 닫기, 가운데 클릭 정의 이동(`session_.Send` → `Session::Send`) 정상. Windows(winbox)에서 `Ctrl+Alt+L`로 파일 열기 정상. 사용자 결정으로 `main`에 합침.
+- 찾은 문제: 마지막 탭을 닫으면 창을 한 번 누르기 전까지 단축키가 안 먹음. Windows에서 최대화하면 맨 위에 빈 띠. 둘 다 `docs/rider-ui-contract.md` 3장 E에 넣음.
+- Rider 화면 맞추기 시작 (사용자 결정: 편집기 느낌, 전체 틀, 프로젝트 창, 제목 줄). winbox Rider 설정·테마 파일과 같은 PC에서 나란히 찍은 화면으로 값을 뽑아 `docs/rider-ui-contract.md`에 적음. 차이 목록은 `docs/rider-ui-compare.md`.
+- `ide-core::solution` 뼈대(타입, 본문 `todo!()`)를 `main`에 넣음. 엔진은 Claude가 `rider-ui-engine`, 화면은 Antigravity가 `rider-ui`.
+- winbox 비교 방법: 비교용 실행 파일은 `%USERPROFILE%\ide-cmp\ide.exe`(사용자가 띄워 둔 `target\release\ide.exe`와 따로), 오른쪽 모니터에 띄워 찍음. 예약 작업 `idecmp`, `idecmpopen`은 비교가 끝나면 지운다.
+
+---
+
 ## 2026-12-02 · Claude · 4단계 실제 창 확인, main에 합침
 
 - 첫 검토(`docs/review-stage4-ui-claude.md`): 6장 완료 기준을 샘플 복사본 실제 창에서 한글 입력 상태로 확인. 한글 입력 상태에서 편집기의 ⌥ 단축키가 글자로 들어가는 문제(1번)를 찾음.

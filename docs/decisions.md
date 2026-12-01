@@ -41,3 +41,5 @@
 | 2026-12-01 | 4단계 단축키는 사용자 Rider 키 구성(winbox "라이더 커스텀 키맵", 부모 Visual Studio 2022)에서 실제로 적용되는 값을 따른다. macOS는 Ctrl→⌘, Alt→⌥ | 사용자 | "키 구성은 내 Rider 구성을 확인해". 헤더↔소스가 키맵 PDF에 없었음 |
 | 2026-12-01 | GPUI의 `gpui-pre-macos`를 한 줄 고친 사본(`vendor/gpui-pre-macos`, `[patch.crates-io]`)으로 바꿔 쓴다. 한글 입력 상태에서도 ⌥ 단축키가 글자보다 먼저 동작하게 | 사용자 | 원본은 IME가 켜져 있으면 ⌥ 조합을 입력기에 먼저 보내 `⌥O` 등이 글자로 들어감. Rider 키를 그대로 쓰려고. 자세한 건 `vendor/README.md` |
 | 2026-12-02 | 1단계 단축키도 사용자 Rider에 맞춘다: 파일로 이동 Ctrl+Alt+L, 탐색기 창 Alt+1, 어디서나 검색 Ctrl+Alt+J 추가, 탭 닫기 Ctrl+Alt+W(macOS ⌘W도 유지), 마우스 가운데 클릭 정의 이동 | 사용자 | "지금 Rider에 맞추기". 비교표는 `docs/rider-keymap-check.md` |
+| 2026-12-02 | 화면을 사용자 Rider(Islands Dark, Visual Assist Dark, JetBrains Mono 17·줄 간격 1.2)에 맞춘다: 편집기 느낌, 전체 틀, 프로젝트 창(솔루션 탭), 제목 줄 | 사용자 | 약속은 `docs/rider-ui-contract.md`, 비교는 `docs/rider-ui-compare.md` |
+| 2026-12-02 | 편집기 글꼴 JetBrains Mono(SIL OFL 1.1)를 앱에 넣는다 | Claude | 맥에는 Nerd Font 판만, Windows에는 Rider 안에만 있어 시스템 글꼴로 맞출 수 없음 |
