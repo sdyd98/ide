@@ -98,11 +98,31 @@ struct OpenTab {
     _subscriptions: Vec<Subscription>,
 }
 
+/// `@@` 변경 덩어리가 없는 패치의 사유.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HunklessDiffReason {
+    /// 공백 무시 / 줄바꿈 무시 설정으로 모든 차이가 숨겨짐.
+    WhitespaceOrEolOnly,
+    /// 내용 변경 없이 파일 이름만 바뀜.
+    RenamedOnly { from: String },
+    /// 빈 파일이 새로 추가됨.
+    EmptyAdded,
+    /// 빈 파일이 삭제됨.
+    EmptyDeleted,
+    /// 검토 완료 또는 원복으로 기준점과 차이가 없음.
+    NoChanges,
+}
+
 enum DiffContentState {
     Loading,
-    Ready { encoding: Encoding },
+    Ready {
+        encoding: Encoding,
+    },
+    Hunkless {
+        reason: HunklessDiffReason,
+        encoding: Option<Encoding>,
+    },
     Binary,
-    NoChanges,
     Error(String),
 }
 
@@ -260,7 +280,8 @@ impl EditorWorkspace {
             }
             WorkspaceTab::Diff(tab) => {
                 let encoding_label = match &tab.content {
-                    DiffContentState::Ready { encoding, .. } => Some(encoding.label()),
+                    DiffContentState::Ready { encoding } => Some(encoding.label()),
+                    DiffContentState::Hunkless { encoding, .. } => encoding.map(Encoding::label),
                     _ => None,
                 };
                 Some(ActiveTabStatus::Diff(ActiveDiffStatus {
@@ -461,22 +482,39 @@ impl EditorWorkspace {
             return;
         }
 
+        let diff_options = self.diff_options;
         match result {
             Ok(file_patch) => {
                 if file_patch.binary {
                     tab.diff_state
                         .update(cx, |s, cx| s.set_files(Vec::new(), cx));
                     tab.content = DiffContentState::Binary;
-                } else if file_patch.patch.trim().is_empty() {
+                } else if !patch_has_hunks(&file_patch.patch) {
                     tab.diff_state
                         .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                    tab.content = DiffContentState::NoChanges;
+                    let reason = classify_hunkless_patch(
+                        tab.change.status,
+                        tab.change.old_path.as_deref(),
+                        diff_options,
+                    );
+                    tab.content = DiffContentState::Hunkless {
+                        reason,
+                        encoding: Some(file_patch.encoding),
+                    };
                 } else {
                     match parse_diff_files(&file_patch.patch, &tab.relative_path) {
                         Ok(files) if files.is_empty() => {
                             tab.diff_state
                                 .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                            tab.content = DiffContentState::NoChanges;
+                            let reason = classify_hunkless_patch(
+                                tab.change.status,
+                                tab.change.old_path.as_deref(),
+                                diff_options,
+                            );
+                            tab.content = DiffContentState::Hunkless {
+                                reason,
+                                encoding: Some(file_patch.encoding),
+                            };
                         }
                         Ok(files) if files.iter().all(DiffFile::is_binary) => {
                             tab.diff_state
@@ -534,7 +572,10 @@ impl EditorWorkspace {
                 tab.change.binary = false;
                 tab.diff_state
                     .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-                tab.content = DiffContentState::NoChanges;
+                tab.content = DiffContentState::Hunkless {
+                    reason: HunklessDiffReason::NoChanges,
+                    encoding: None,
+                };
             }
         }
         self.emit_status_if_changed(cx);
@@ -553,7 +594,10 @@ impl EditorWorkspace {
             tab.notice = None;
             tab.diff_state
                 .update(cx, |s, cx| s.set_files(Vec::new(), cx));
-            tab.content = DiffContentState::NoChanges;
+            tab.content = DiffContentState::Hunkless {
+                reason: HunklessDiffReason::NoChanges,
+                encoding: None,
+            };
             changed = true;
         }
         if changed {
@@ -1108,7 +1152,8 @@ impl EditorWorkspace {
             tab.display_path.clone()
         };
         let encoding_label = match &tab.content {
-            DiffContentState::Ready { encoding, .. } => Some(encoding.label()),
+            DiffContentState::Ready { encoding } => Some(encoding.label()),
+            DiffContentState::Hunkless { encoding, .. } => encoding.map(Encoding::label),
             _ => None,
         };
         let is_split = self.diff_mode == DiffMode::Split;
@@ -1327,13 +1372,34 @@ impl EditorWorkspace {
                         .child("텍스트 비교를 지원하지 않는 파일이에요"),
                 )
                 .into_any_element(),
-            DiffContentState::NoChanges => {
-                let ignore_hint = if self.diff_options.ignore_whitespace
-                    || self.diff_options.ignore_line_endings
-                {
-                    "검토 완료되었거나, 공백·줄바꿈 무시 설정으로 숨겨진 차이만 있을 수 있어요"
-                } else {
-                    "검토 기준점과 내용이 같아요"
+            DiffContentState::Hunkless { reason, .. } => {
+                let (title, detail, show_disable_ignore) = match reason {
+                    HunklessDiffReason::WhitespaceOrEolOnly => (
+                        "공백 또는 줄바꿈만 바뀌었어요".to_string(),
+                        "위의 공백 무시·줄바꿈 무시 설정을 끄면 차이를 확인할 수 있어요"
+                            .to_string(),
+                        true,
+                    ),
+                    HunklessDiffReason::RenamedOnly { from } => (
+                        "내용 변경 없이 이름만 바뀌었어요".to_string(),
+                        format!("{from} → {}", tab.display_path),
+                        false,
+                    ),
+                    HunklessDiffReason::EmptyAdded => (
+                        "빈 파일이 새로 추가됐어요".to_string(),
+                        tab.display_path.clone(),
+                        false,
+                    ),
+                    HunklessDiffReason::EmptyDeleted => (
+                        "빈 파일이 삭제됐어요".to_string(),
+                        tab.display_path.clone(),
+                        false,
+                    ),
+                    HunklessDiffReason::NoChanges => (
+                        "표시할 변경 내용이 없어요".to_string(),
+                        "검토 기준점과 내용이 같아요".to_string(),
+                        false,
+                    ),
                 };
                 div()
                     .size_full()
@@ -1341,23 +1407,45 @@ impl EditorWorkspace {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         Icon::new(IconName::CircleCheck)
                             .size_6()
-                            .text_color(rgb(SUCCESS)),
+                            .text_color(rgb(if show_disable_ignore { INFO } else { SUCCESS })),
                     )
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT))
-                            .child("표시할 변경 내용이 없어요"),
-                    )
+                    .child(div().text_color(rgb(TEXT)).child(title))
                     .child(
                         div()
                             .text_size(px(FONT_SMALL))
                             .text_color(rgb(SUBTLE))
-                            .child(ignore_hint),
+                            .child(detail),
                     )
+                    .when(show_disable_ignore, |d| {
+                        d.child(
+                            div()
+                                .id("diff-show-all-ws")
+                                .mt_1()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(4.))
+                                .bg(rgb(HOVER_BG))
+                                .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                .cursor_pointer()
+                                .text_size(px(FONT_SMALL))
+                                .text_color(rgb(TEXT))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.diff_options = DiffOptions {
+                                        ignore_whitespace: false,
+                                        ignore_line_endings: false,
+                                    };
+                                    cx.emit(EditorWorkspaceEvent::DiffOptionsChanged(
+                                        this.diff_options,
+                                    ));
+                                    cx.notify();
+                                }))
+                                .child("무시 끄고 보기"),
+                        )
+                    })
                     .into_any_element()
             }
             DiffContentState::Error(err) => {
@@ -1714,6 +1802,33 @@ fn jump_to_line(
     });
 }
 
+/// unified diff 패치에 실제 변경 덩어리(`@@ ... @@`)가 있는지 확인한다.
+pub fn patch_has_hunks(patch: &str) -> bool {
+    patch.lines().any(|line| line.starts_with("@@ "))
+}
+
+/// `@@` 변경 덩어리가 없는 패치의 안내 사유를 분류한다.
+pub fn classify_hunkless_patch(
+    status: ChangeStatus,
+    old_path: Option<&Path>,
+    options: DiffOptions,
+) -> HunklessDiffReason {
+    match status {
+        ChangeStatus::Renamed => match old_path {
+            Some(old) => HunklessDiffReason::RenamedOnly {
+                from: normalize_rel_path(old),
+            },
+            None => HunklessDiffReason::NoChanges,
+        },
+        ChangeStatus::Modified if options.ignore_whitespace || options.ignore_line_endings => {
+            HunklessDiffReason::WhitespaceOrEolOnly
+        }
+        ChangeStatus::Added => HunklessDiffReason::EmptyAdded,
+        ChangeStatus::Deleted => HunklessDiffReason::EmptyDeleted,
+        ChangeStatus::Modified => HunklessDiffReason::NoChanges,
+    }
+}
+
 /// unified diff 패치를 `DiffFile` 목록으로 해석하고, C++ 계열 파일(`.h`/`.inl`/`.ipp` 포함)은
 /// Visual Assist `"cpp"` 강조 언어로 지정한다.
 pub fn parse_diff_files(patch: &str, fallback_path: &Path) -> Result<Vec<DiffFile>, String> {
@@ -1797,13 +1912,21 @@ fn relative_display(path: &Path, project_root: Option<&Path>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use gpui_kit::component::diff::{DiffLinePosition, DiffSide};
+    use ide_core::buildfiles::{self, IssueKind};
     use ide_core::project::Project;
+    use ide_core::review::{ChangeStatus, DiffOptions, ReviewRepo};
     use ide_core::text::{self, Encoding, LineEnding};
 
-    use super::{language_for_path, parse_diff_files, relative_display, resolve_editor_line};
+    use crate::changes_panel::{default_diff_options, issues_for_change};
+
+    use super::{
+        HunklessDiffReason, classify_hunkless_patch, language_for_path, parse_diff_files,
+        patch_has_hunks, relative_display, resolve_editor_line,
+    };
 
     #[test]
     fn detects_cpp_for_all_game_server_extensions() {
@@ -1912,5 +2035,207 @@ mod tests {
             language_for_path(&project.root().join("src/legacy/Config.h")),
             "cpp"
         );
+    }
+
+    #[test]
+    fn classifies_hunkless_patches_for_whitespace_rename_and_empty_files() {
+        assert!(!patch_has_hunks(""));
+        assert!(!patch_has_hunks(
+            "diff --git a/src/a.cpp b/src/a.cpp\nindex 111..222 100644\n"
+        ));
+        assert!(patch_has_hunks(
+            "--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ -1 +1 @@\n-a\n+b\n"
+        ));
+
+        let opt_default = default_diff_options();
+        assert_eq!(
+            classify_hunkless_patch(ChangeStatus::Modified, None, opt_default),
+            HunklessDiffReason::WhitespaceOrEolOnly
+        );
+        assert_eq!(
+            classify_hunkless_patch(
+                ChangeStatus::Modified,
+                None,
+                DiffOptions {
+                    ignore_whitespace: false,
+                    ignore_line_endings: false,
+                }
+            ),
+            HunklessDiffReason::NoChanges
+        );
+        assert_eq!(
+            classify_hunkless_patch(
+                ChangeStatus::Renamed,
+                Some(Path::new(r"src\Old.cpp")),
+                opt_default
+            ),
+            HunklessDiffReason::RenamedOnly {
+                from: "src/Old.cpp".into()
+            }
+        );
+        assert_eq!(
+            classify_hunkless_patch(ChangeStatus::Added, None, opt_default),
+            HunklessDiffReason::EmptyAdded
+        );
+        assert_eq!(
+            classify_hunkless_patch(ChangeStatus::Deleted, None, opt_default),
+            HunklessDiffReason::EmptyDeleted
+        );
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn copy_sample_tree(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == ".ide" || name == "generated" {
+                continue;
+            }
+            let from = entry.path();
+            let to = dst.join(&name);
+            if entry.file_type().unwrap().is_dir() {
+                copy_sample_tree(&from, &to);
+            } else {
+                std::fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
+    /// 2단계 엔진(`ReviewRepo`, `buildfiles::check`)과 화면(`parse_diff_files`, `issues_for_change`,
+    /// `resolve_editor_line`, 공백 무시, 검토 완료)을 `samples/game-server` 임시 복사본으로 통합 확인한다.
+    #[test]
+    fn stage2_end_to_end_review_diff_and_buildfiles_on_temp_sample() {
+        let sample_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("samples")
+            .join("game-server");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("ide-stage2-ui-test-{}-{nonce}", std::process::id()));
+        let _guard = TempDirGuard(tmp.clone());
+        copy_sample_tree(&sample_root, &tmp);
+
+        let project = Project::open(&tmp).expect("임시 샘플 프로젝트 열기 실패");
+        let repo = ReviewRepo::open(&project).expect("ReviewRepo 초기화 실패");
+
+        // 처음 기준점 직후에는 바뀐 파일과 빌드 경고가 없어야 한다.
+        let initial = repo.changes().unwrap();
+        assert!(initial.files.is_empty());
+        assert!(buildfiles::check(&project, &initial).is_empty());
+
+        // 1) CP949 파일 수정 (한글 주석 추가)
+        let cp949_path = project.root().join("src/legacy/OldItem.cpp");
+        let mut decoded = text::load(&cp949_path).unwrap();
+        decoded.text.push_str("// 2단계 검토 테스트 한글\n");
+        text::save(&cp949_path, &decoded.text, &decoded.format).unwrap();
+
+        // 2) 공백만 바꾼 파일
+        let ws_path = project.root().join("src/net/PacketHandler.h");
+        let ws_orig = text::load(&ws_path).unwrap();
+        let ws_modified = ws_orig.text.replace("class ", "class   ");
+        text::save(&ws_path, &ws_modified, &ws_orig.format).unwrap();
+
+        // 3) 빌드 파일에 등록하지 않은 새 C++ 파일 추가
+        let new_cpp = project.root().join("src/game/QuestSystem.cpp");
+        std::fs::write(&new_cpp, "void UpdateQuest() {}\n").unwrap();
+
+        let changes = repo.changes().unwrap();
+        assert_eq!(changes.files.len(), 3);
+
+        // 빌드 파일 짝 검사 경고 확인 및 변경 항목 매칭 확인
+        let issues = buildfiles::check(&project, &changes);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.kind == IssueKind::Missing
+                    && i.build_file.ends_with("GameServer.vcxproj")),
+            "vcxproj 누락 경고 없음: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.kind == IssueKind::Missing && i.build_file.ends_with("CMakeLists.txt")),
+            "CMakeLists.txt 누락 경고 없음: {issues:?}"
+        );
+        let added_change = changes
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("QuestSystem.cpp"))
+            .unwrap();
+        assert_eq!(added_change.status, ChangeStatus::Added);
+        assert!(!issues_for_change(added_change, &issues).is_empty());
+
+        // CP949 패치 → DiffFile 파싱 → Visual Assist C++ 언어 지정 & 한글 보존 확인
+        let cp949_change = changes
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("OldItem.cpp"))
+            .unwrap();
+        let cp949_patch = repo
+            .file_patch(&changes, &cp949_change.path, default_diff_options())
+            .unwrap();
+        assert_eq!(cp949_patch.encoding, Encoding::Cp949);
+        assert!(!cp949_patch.binary);
+        assert!(patch_has_hunks(&cp949_patch.patch));
+        assert!(cp949_patch.patch.contains("2단계 검토 테스트 한글"));
+        let parsed = parse_diff_files(&cp949_patch.patch, &cp949_change.path).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].language().as_ref(), "cpp");
+
+        // 공백만 바꾼 파일: ignore_whitespace=true면 @@ 없음 → WhitespaceOrEolOnly 안내
+        let ws_change = changes
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("PacketHandler.h"))
+            .unwrap();
+        let opt_ignore_ws = DiffOptions {
+            ignore_whitespace: true,
+            ignore_line_endings: true,
+        };
+        let ws_patch_hidden = repo
+            .file_patch(&changes, &ws_change.path, opt_ignore_ws)
+            .unwrap();
+        assert!(!patch_has_hunks(&ws_patch_hidden.patch));
+        assert_eq!(
+            classify_hunkless_patch(
+                ws_change.status,
+                ws_change.old_path.as_deref(),
+                opt_ignore_ws
+            ),
+            HunklessDiffReason::WhitespaceOrEolOnly
+        );
+
+        // ignore_whitespace=false로 끄면 @@ 패치가 나타나고 `.h`도 `"cpp"` 강조
+        let ws_patch_shown = repo
+            .file_patch(
+                &changes,
+                &ws_change.path,
+                DiffOptions {
+                    ignore_whitespace: false,
+                    ignore_line_endings: true,
+                },
+            )
+            .unwrap();
+        assert!(patch_has_hunks(&ws_patch_shown.patch));
+        let ws_parsed = parse_diff_files(&ws_patch_shown.patch, &ws_change.path).unwrap();
+        assert_eq!(ws_parsed[0].language().as_ref(), "cpp");
+
+        // 검토 완료 → 목록과 경고 모두 비워짐
+        repo.mark_reviewed().unwrap();
+        let after = repo.changes().unwrap();
+        assert!(after.files.is_empty());
+        assert!(buildfiles::check(&project, &after).is_empty());
     }
 }

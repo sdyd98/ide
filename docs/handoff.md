@@ -4,6 +4,33 @@
 
 ---
 
+## 2026-12-01 · Antigravity · 2단계 엔진 병합 및 화면 통합 (`stage2-ui` 브랜치)
+
+### 한 일
+- `stage2-engine`(`059653a`)을 `stage2-ui`에 병합(`ca1d36d`, `docs/handoff.md` 양쪽 기록 유지).
+- 엔진 쪽 안내 사항 반영 (`crates/ide-app`만 수정):
+  - **처음 기준점 생성 진행 표시 (`main.rs`, `changes_panel.rs`)**: 백그라운드에서 `.ide/shadow.git/refs/ide/baseline` 존재 여부를 먼저 확인해 처음 여는 프로젝트면 툴바(`처음 기준점을 찍는 중…`)·왼쪽 막대 툴팁·변경 도구 창에 진행 안내를 표시. 두 번째 열기부터는 기존 `변경 확인 중…` → 바로 결과 표시.
+  - **`@@` 없는 패치 안내 (`editor.rs`)**: `patch_has_hunks` + `classify_hunkless_patch` 추가. 공백·줄바꿈 무시로 인해 `@@` 없이 헤더만 온 패치는 `"공백 또는 줄바꿈만 바뀌었어요"`와 한 번에 끌 수 있는 `"무시 끄고 보기"` 버튼 표시. 내용 변경 없는 이름 바뀜(`RenamedOnly`), 빈 파일 추가/삭제(`EmptyAdded`/`EmptyDeleted`), 변경 없음(`NoChanges`)도 각각 한국어로 구분 표시.
+  - **2단계 엔진-화면 통합 테스트 (`editor.rs`)**: `samples/game-server`를 임시 폴더에 복사해(원본 샘플 폴더에 `.ide/` 미생성) 실제 `ReviewRepo::open` → CP949 파일(`OldItem.cpp`) 한글 수정 패치 + `DiffFile` 파싱 + `"cpp"` 언어 지정 → 공백만 바꾼 `.h` 파일의 `ignore_whitespace` 켜기/끄기 전환 → 빌드 파일 미등록 신규 `.cpp`의 `.vcxproj`/`CMakeLists.txt` 누락 경고 및 `issues_for_change` 매칭 → `mark_reviewed()` 초기화까지 전 과정을 검증(`stage2_end_to_end_review_diff_and_buildfiles_on_temp_sample`).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-core` 39개 전체 통과
+- `cargo test -p ide-app` 28개 전체 통과
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client -p ide-core --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `samples/game-server`에 `.ide/` 미생성, `crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행 (`cargo run -p ide-app`): 샌드박스 Metal 제한으로 직접 창 띄우기 불가.
+- Windows 실기 확인.
+
+### 다음 할 일
+- Claude: `stage2-ui`에서 실제 창을 띄워 (샘플 복사본 권장) 처음 기준점 진행 표시, 변경 목록, 비교 탭(좌우/한 줄, Visual Assist C++ 색, CP949 한글 비교), 줄 클릭 → 편집기 이동, 공백/줄바꿈 무시 토글("공백 또는 줄바꿈만 바뀌었어요" + "무시 끄고 보기"), 300ms 자동 갱신, 빌드 파일 경고(변경 창·문제 창 클릭 → 빌드 파일 열기), "검토 완료" 동작 확인.
+
+---
+
 ## 2026-12-01 · Claude · 2단계 엔진 (`stage2-engine` 브랜치)
 
 ### 한 일 (약속 문서 `docs/stage2-contract.md` 3장 그대로)

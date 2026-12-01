@@ -58,6 +58,8 @@ pub enum ChangesPanelEvent {
 pub struct ChangesPanel {
     project_opened: bool,
     loading: bool,
+    /// 프로젝트를 처음 열어 전체 검토 기준점을 찍는 중인지 여부.
+    initializing_baseline: bool,
     marking_reviewed: bool,
     error: Option<String>,
     changeset: Option<ChangeSet>,
@@ -73,6 +75,7 @@ impl ChangesPanel {
         Self {
             project_opened: false,
             loading: false,
+            initializing_baseline: false,
             marking_reviewed: false,
             error: None,
             changeset: None,
@@ -86,15 +89,34 @@ impl ChangesPanel {
         self.changeset.as_ref().map_or(0, |cs| cs.files.len())
     }
 
+    pub fn is_initializing_baseline(&self) -> bool {
+        self.initializing_baseline
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading && self.changeset.is_none()
+    }
+
     pub fn reset_for_project(&mut self, project_opened: bool, cx: &mut Context<Self>) {
         self.project_opened = project_opened;
         self.loading = project_opened;
+        self.initializing_baseline = false;
         self.marking_reviewed = false;
         self.error = None;
         self.changeset = None;
         self.issues.clear();
         self.selected_path = None;
         cx.notify();
+    }
+
+    pub fn set_initializing_baseline(&mut self, initializing: bool, cx: &mut Context<Self>) {
+        if self.initializing_baseline != initializing {
+            self.initializing_baseline = initializing;
+            if initializing {
+                self.loading = true;
+            }
+            cx.notify();
+        }
     }
 
     pub fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
@@ -118,6 +140,7 @@ impl ChangesPanel {
         cx: &mut Context<Self>,
     ) {
         self.loading = false;
+        self.initializing_baseline = false;
         self.marking_reviewed = false;
         self.error = None;
         self.changeset = Some(changeset);
@@ -127,6 +150,7 @@ impl ChangesPanel {
 
     pub fn set_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.loading = false;
+        self.initializing_baseline = false;
         self.marking_reviewed = false;
         self.error = Some(message);
         cx.notify();
@@ -348,10 +372,38 @@ impl ChangesPanel {
         }
 
         let Some(changeset) = &self.changeset else {
+            if self.initializing_baseline {
+                return div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_color(rgb(INFO))
+                            .child(Icon::new(IconName::LoaderCircle).size_3p5())
+                            .child(div().text_color(rgb(TEXT)).child("처음 기준점을 찍는 중…")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_SMALL))
+                            .text_color(rgb(SUBTLE))
+                            .child(
+                                "프로젝트당 처음 한 번만 시간이 걸려요. 다음부터는 바로 열려요.",
+                            ),
+                    );
+            }
             return div()
                 .p_3()
+                .flex()
+                .items_center()
+                .gap_1p5()
                 .text_size(px(FONT_SMALL))
                 .text_color(rgb(MUTED))
+                .child(Icon::new(IconName::LoaderCircle).size_3p5())
                 .child("변경 목록을 확인하는 중…");
         };
 

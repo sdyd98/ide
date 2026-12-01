@@ -378,6 +378,33 @@ impl Workbench {
             .update(cx, |p, cx| p.set_loading(true, cx));
 
         cx.spawn(async move |this, cx| {
+            // 처음 여는 프로젝트인지(기준점 ref 부재) 백그라운드에서 먼저 확인해 진행 문구를 나눈다.
+            let root_for_check = project.root().to_path_buf();
+            let is_first_baseline = cx
+                .background_executor()
+                .spawn(async move {
+                    !root_for_check
+                        .join(".ide")
+                        .join("shadow.git")
+                        .join("refs")
+                        .join("ide")
+                        .join("baseline")
+                        .exists()
+                })
+                .await;
+
+            if is_first_baseline {
+                let _ = this.update(cx, |wb, cx| {
+                    if wb.project_generation != project_gen || wb.review_generation != review_gen {
+                        return;
+                    }
+                    wb.changes_panel
+                        .update(cx, |p, cx| p.set_initializing_baseline(true, cx));
+                    cx.notify();
+                });
+            }
+
+            let started = Instant::now();
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
@@ -394,6 +421,17 @@ impl Workbench {
                 }
                 match outcome {
                     Ok((repo, changeset, issues)) => {
+                        eprintln!(
+                            "[ide] 검토 기준점 준비 완료: 변경 {}개 · 빌드 경고 {}개 ({}ms{})",
+                            changeset.files.len(),
+                            issues.len(),
+                            started.elapsed().as_millis(),
+                            if is_first_baseline {
+                                " · 첫 기준점 생성"
+                            } else {
+                                ""
+                            }
+                        );
                         wb.review_repo = Some(repo);
                         wb.apply_review_result(changeset, issues, cx);
                     }
@@ -999,7 +1037,10 @@ impl Workbench {
             }
             None => ("–".into(), "열린 프로젝트 없음".into()),
         };
-        let change_count = self.changes_panel.read(cx).change_count();
+        let changes_read = self.changes_panel.read(cx);
+        let change_count = changes_read.change_count();
+        let initializing_baseline = changes_read.is_initializing_baseline();
+        let review_loading = changes_read.is_loading();
         let issue_count = self.problems_panel.read(cx).issue_count();
 
         // 라이브러리 기본은 위아래 그라데이션이라, Rider처럼 단색으로 덮는다.
@@ -1067,6 +1108,21 @@ impl Workbench {
                                 ),
                         )
                         .when(self.project.is_some(), |d| {
+                            let (icon, icon_color, label) = if initializing_baseline {
+                                (
+                                    IconName::LoaderCircle,
+                                    INFO,
+                                    "처음 기준점을 찍는 중…".to_string(),
+                                )
+                            } else if review_loading {
+                                (IconName::LoaderCircle, MUTED, "변경 확인 중…".to_string())
+                            } else {
+                                (
+                                    IconName::FileDiff,
+                                    if change_count > 0 { INFO } else { MUTED },
+                                    format!("검토 후 변경 {change_count}개"),
+                                )
+                            };
                             d.child(
                                 div()
                                     .id("toolbar-changes")
@@ -1078,12 +1134,12 @@ impl Workbench {
                                     .rounded(px(6.))
                                     .cursor_pointer()
                                     .text_size(px(FONT_SMALL))
-                                    .when(change_count > 0, |b| {
+                                    .when(change_count > 0 || initializing_baseline, |b| {
                                         b.bg(rgb(TOGGLE_ACTIVE_BG))
                                             .text_color(rgb(TEXT))
                                             .hover(|s| s.bg(rgb(SELECTED_BG)))
                                     })
-                                    .when(change_count == 0, |b| {
+                                    .when(change_count == 0 && !initializing_baseline, |b| {
                                         b.text_color(rgb(MUTED)).hover(|s| s.bg(rgb(HOVER_BG)))
                                     })
                                     .tooltip(|window, cx| {
@@ -1097,10 +1153,8 @@ impl Workbench {
                                         this.left = Some(LeftTool::Changes);
                                         cx.notify();
                                     }))
-                                    .child(Icon::new(IconName::FileDiff).size_3p5().text_color(
-                                        rgb(if change_count > 0 { INFO } else { MUTED }),
-                                    ))
-                                    .child(format!("검토 후 변경 {change_count}개")),
+                                    .child(Icon::new(icon).size_3p5().text_color(rgb(icon_color)))
+                                    .child(label),
                             )
                         })
                         .when(issue_count > 0, |d| {
@@ -1185,9 +1239,13 @@ impl Workbench {
 
     fn left_stripe(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let project_tip = keymap::tooltip_with_shortcut("프로젝트", ShortcutId::ToggleProjectPanel);
-        let change_count = self.changes_panel.read(cx).change_count();
+        let changes_read = self.changes_panel.read(cx);
+        let change_count = changes_read.change_count();
+        let initializing_baseline = changes_read.is_initializing_baseline();
         let issue_count = self.problems_panel.read(cx).issue_count();
-        let changes_tip = if change_count > 0 {
+        let changes_tip = if initializing_baseline {
+            "변경 (처음 기준점을 찍는 중…)".to_string()
+        } else if change_count > 0 {
             format!("변경 ({change_count})")
         } else {
             "변경".to_string()
@@ -1676,6 +1734,7 @@ mod tests {
             IconName::GitBranch,
             IconName::Hammer,
             IconName::ListTree,
+            IconName::LoaderCircle,
             IconName::Lock,
             IconName::MessageSquare,
             IconName::RefreshCw,
