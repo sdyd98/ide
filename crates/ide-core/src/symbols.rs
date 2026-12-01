@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -283,6 +283,90 @@ pub struct Lookup {
     pub ambiguous: bool,
 }
 
+/// 참조 찾기 범위.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UsageScope {
+    /// 내 코드만 (기본). 라이브러리 파일은 빼고 찾는다 ([`SymbolIndex::is_library`]).
+    #[default]
+    Project,
+    /// 라이브러리까지 전부.
+    All,
+}
+
+/// 내 코드로 보는 범위 (솔루션 기준).
+#[derive(Debug, Clone, Default)]
+struct ProjectScope {
+    /// 솔루션 프로젝트에 적힌 파일 (`solution::path_key`).
+    files: HashSet<String>,
+    /// 프로젝트 파일이 있는 폴더 (그 아래 파일은 프로젝트에 안 적혀 있어도 내 코드). 루트는 빼고.
+    dirs: Vec<PathBuf>,
+    /// 루트에 바로 있는 프로젝트가 있음. 그러면 적히지 않은 파일은 폴더 이름으로 가른다.
+    root_project: bool,
+}
+
+/// 솔루션이 없을 때 라이브러리로 보는 폴더 이름 (대소문자 무시, 경로 어느 마디든).
+const LIBRARY_DIRS: &[&str] = &[
+    "thirdparty",
+    "third_party",
+    "third-party",
+    "3rdparty",
+    "external",
+    "externals",
+    "extern",
+    "vendor",
+    "vendors",
+    "deps",
+    "packages",
+    "node_modules",
+];
+
+impl ProjectScope {
+    fn from_solution(solution: &crate::solution::Solution) -> ProjectScope {
+        let mut scope = ProjectScope::default();
+        for project in &solution.projects {
+            match project.path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => scope.dirs.push(dir.to_path_buf()),
+                _ => scope.root_project = true,
+            }
+            for item in &project.items {
+                scope.files.insert(crate::solution::path_key(&item.path));
+            }
+        }
+        scope
+    }
+}
+
+/// 라이브러리 파일인지.
+///
+/// - 솔루션이 있으면: 프로젝트에 적힌 파일이나 (루트가 아닌) 프로젝트 폴더 안이면 내 코드.
+///   그 밖은 라이브러리. 다만 루트에 바로 있는 프로젝트가 있으면 그 밖도 폴더 이름으로 가른다.
+/// - 솔루션이 없으면: 경로에 라이브러리 폴더 이름(`LIBRARY_DIRS`)이 있으면 라이브러리.
+fn is_library_path(scope: Option<&ProjectScope>, path: &Path) -> bool {
+    let in_library_dir = || {
+        path.components().any(|c| match c {
+            std::path::Component::Normal(name) => {
+                let name = name.to_string_lossy().to_ascii_lowercase();
+                LIBRARY_DIRS.contains(&name.as_str())
+            }
+            _ => false,
+        })
+    };
+    match scope {
+        Some(scope) => {
+            if scope.files.contains(&crate::solution::path_key(path))
+                || scope.dirs.iter().any(|d| path.starts_with(d))
+            {
+                false
+            } else if scope.root_project {
+                in_library_dir()
+            } else {
+                true
+            }
+        }
+        None => in_library_dir(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UsageKind {
     Call,
@@ -333,7 +417,12 @@ pub struct Usages {
 #[derive(Debug, Clone)]
 pub struct SymbolIndex {
     inner: Arc<RwLock<IndexState>>,
+    /// 클래스 관계표 캐시: (만든 때의 `IndexState::version`, 표). 색인이 바뀌면 처음 쓸 때 다시 만든다.
+    relations: Arc<Mutex<RelationsCache>>,
 }
+
+/// (만든 때의 색인 버전, 관계표).
+type RelationsCache = Option<(u64, Arc<Relations>)>;
 
 #[derive(Debug)]
 struct IndexState {
@@ -342,7 +431,11 @@ struct IndexState {
     ready: bool,
     /// `build`를 부를 때마다 늘어난다. 예전 `build`가 늦게 넣는 결과를 막는다.
     generation: u64,
+    /// 쓰기 잠금을 잡을 때마다 늘어난다. 캐시가 낡았는지 본다.
+    version: u64,
     files: HashMap<PathBuf, FileEntry>,
+    /// 솔루션이 있으면 내 코드 범위. 없으면 라이브러리 폴더 이름으로 가른다.
+    project_scope: Option<ProjectScope>,
 }
 
 /// 파일 하나의 색인 결과.
@@ -366,8 +459,11 @@ impl SymbolIndex {
                 rules,
                 ready: false,
                 generation: 0,
+                version: 0,
                 files: HashMap::new(),
+                project_scope: None,
             })),
+            relations: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -376,7 +472,22 @@ impl SymbolIndex {
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, IndexState> {
-        self.inner.write().unwrap_or_else(|e| e.into_inner())
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        st.version += 1;
+        st
+    }
+
+    /// 클래스 관계표. 색인이 그대로면 만들어 둔 것을 쓴다 (심볼 수십만 개에서 만들면 수십 ms).
+    fn relations_for(&self, st: &IndexState) -> Arc<Relations> {
+        let mut cache = self.relations.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((version, r)) = cache.as_ref()
+            && *version == st.version
+        {
+            return r.clone();
+        }
+        let r = Arc::new(Relations::from_state(st));
+        *cache = Some((st.version, r.clone()));
+        r
     }
 
     /// 전체 색인 (블로킹). `progress(끝난 파일 수, 전체)`. 이미 있던 내용은 지우고 다시 만든다.
@@ -516,54 +627,72 @@ impl SymbolIndex {
     /// 심볼 이름 퍼지 검색. 점수 높은 순.
     pub fn search(&self, query: &str, filter: SymbolFilter, limit: usize) -> Vec<SymbolMatch> {
         let st = self.read();
-        let all = st
-            .files
-            .values()
-            .flat_map(|e| e.symbols.iter())
-            .filter(|s| filter == SymbolFilter::All || s.kind.is_type());
+        let wanted = |s: &&Symbol| filter == SymbolFilter::All || s.kind.is_type();
         let query = query.trim();
         // (점수, 심볼, 맞은 글자 위치)
-        let mut hits: Vec<(u32, &Symbol, Vec<usize>)> = Vec::new();
-        if query.is_empty() {
-            hits.extend(all.map(|s| (0, s, Vec::new())));
+        let mut hits: Vec<(u32, &Symbol, Vec<usize>)> = if query.is_empty() {
+            st.files
+                .values()
+                .flat_map(|e| e.symbols.iter())
+                .filter(wanted)
+                .map(|s| (0, s, Vec::new()))
+                .collect()
         } else {
             let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-            let mut matcher = Matcher::new(Config::DEFAULT);
-            let mut buf = Vec::new();
-            let mut qualified = String::new();
-            let mut indices = Vec::new();
-            for s in all {
-                // 점수만 먼저 보고, 맞은 것만 글자 위치를 구한다.
-                qualified.clear();
-                if let Some(scope) = &s.scope {
-                    qualified.push_str(scope);
-                    qualified.push_str("::");
-                }
-                qualified.push_str(&s.name);
-                let haystack = Utf32Str::new(&qualified, &mut buf);
-                if pattern.score(haystack, &mut matcher).is_none() {
-                    continue;
-                }
-                indices.clear();
-                let haystack = Utf32Str::new(&qualified, &mut buf);
-                let Some(score) = pattern.indices(haystack, &mut matcher, &mut indices) else {
-                    continue;
-                };
-                indices.sort_unstable();
-                indices.dedup();
-                // 이름 부분에서 맞으면 조금 더 높게 (클래스 이름만 맞은 멤버보다 앞에).
-                let name_start = qualified.chars().count() - s.name.chars().count();
-                let in_name = indices
-                    .iter()
-                    .filter(|&&i| i as usize >= name_start)
-                    .count();
-                hits.push((
-                    score + in_name as u32,
-                    s,
-                    indices.iter().map(|&i| i as usize).collect(),
-                ));
+            let entries: Vec<&FileEntry> = st.files.values().collect();
+            let total: usize = entries.iter().map(|e| e.symbols.len()).sum();
+            // 심볼이 많을 때만 나눠서 센다 (적으면 스레드 만드는 값이 더 든다).
+            let threads = if total < 20_000 {
+                1
+            } else {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 16)
+            };
+            let chunk = entries.len().div_ceil(threads).max(1);
+            if threads == 1 {
+                score_symbols(&entries, &pattern, wanted)
+            } else {
+                std::thread::scope(|scope| {
+                    let workers: Vec<_> = entries
+                        .chunks(chunk)
+                        .map(|part| {
+                            let pattern = &pattern;
+                            scope.spawn(move || score_symbols(part, pattern, wanted))
+                        })
+                        .collect();
+                    workers
+                        .into_iter()
+                        .flat_map(|w| w.join().unwrap_or_default())
+                        .collect()
+                })
             }
+        };
+        let by_name = |a: &Symbol, b: &Symbol| {
+            a.scope
+                .cmp(&b.scope)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+        };
+        let order = |a: &(u32, &Symbol, Vec<usize>), b: &(u32, &Symbol, Vec<usize>)| {
+            if query.is_empty() {
+                by_name(a.1, b.1)
+            } else {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
+                    .then_with(|| by_name(a.1, b.1))
+            }
+        };
+        // 다 정렬하지 않고 앞쪽만 골라 정렬한다. 같은 대상의 선언·정의는 정렬하면 붙어 있으므로,
+        // 넉넉히(8배) 남겨 두면 아래에서 하나로 합친 뒤에도 `limit`개가 찬다.
+        let room = limit.saturating_mul(8).max(64);
+        if hits.len() > room {
+            hits.select_nth_unstable_by(room, order);
+            hits.truncate(room);
         }
+        hits.sort_by(order);
         // 함수의 선언·정의처럼 같은 대상은 한 항목으로 (정의가 대표).
         let mut best: HashMap<(String, u8, Option<SymbolKind>), usize> = HashMap::new();
         let mut keep: Vec<(u32, &Symbol, Vec<usize>)> = Vec::new();
@@ -582,22 +711,6 @@ impl SymbolIndex {
                     keep.push(hit);
                 }
             }
-        }
-        let by_name = |a: &Symbol, b: &Symbol| {
-            a.scope
-                .cmp(&b.scope)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.path.cmp(&b.path))
-                .then_with(|| a.line.cmp(&b.line))
-        };
-        if query.is_empty() {
-            keep.sort_by(|a, b| by_name(a.1, b.1));
-        } else {
-            keep.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.name.len().cmp(&b.1.name.len()))
-                    .then_with(|| by_name(a.1, b.1))
-            });
         }
         keep.truncate(limit);
         keep.into_iter()
@@ -666,7 +779,7 @@ impl SymbolIndex {
                 .filter(|(p, _)| p.as_path() != path)
                 .flat_map(|(_, e)| e.symbols.iter().filter(|s| s.name == name).cloned())
                 .collect();
-            (c, Relations::from_state(&st))
+            (c, self.relations_for(&st))
         };
         candidates.extend(
             parsed
@@ -754,8 +867,51 @@ impl SymbolIndex {
         })
     }
 
-    /// 참조 찾기. 파일을 읽으므로 느릴 수 있다. Local은 그 함수 안에서만 찾는다.
+    /// 참조 찾기 (라이브러리까지 전부). 파일을 읽으므로 느릴 수 있다. Local은 그 함수 안에서만 찾는다.
     pub fn usages_of(&self, target: &Symbol) -> Usages {
+        self.usages_filtered(target, |_| true)
+    }
+
+    /// 범위를 정해 참조 찾기. [`UsageScope::Project`]면 라이브러리 파일은 읽지 않는다.
+    pub fn usages_in(&self, target: &Symbol, scope: UsageScope) -> Usages {
+        match scope {
+            UsageScope::All => self.usages_of(target),
+            UsageScope::Project => {
+                let project_scope = self.read().project_scope.clone();
+                self.usages_filtered(target, |p| !is_library_path(project_scope.as_ref(), p))
+            }
+        }
+    }
+
+    /// 내 코드 범위를 솔루션으로 정한다 (프로젝트에 적힌 파일과 프로젝트 폴더 안).
+    /// `None`이면 라이브러리 폴더 이름(ThirdParty, external, vendor 등)으로 가른다. 바로 돌아온다.
+    pub fn set_solution(&self, solution: Option<&crate::solution::Solution>) {
+        self.write().project_scope = solution.map(ProjectScope::from_solution);
+    }
+
+    /// 라이브러리 파일인지 (참조 찾기 기본 범위에서 빠지는 파일).
+    pub fn is_library(&self, path: &Path) -> bool {
+        is_library_path(self.read().project_scope.as_ref(), path)
+    }
+
+    /// 같은 이름이 나오는 라이브러리 파일 수. 찾기 창의 "라이브러리 N개 파일에도 있어요" 안내용.
+    /// 단어 목록만 보므로 바로 돌아온다.
+    pub fn library_files_mentioning(&self, target: &Symbol) -> usize {
+        if target.kind == SymbolKind::Local {
+            return 0;
+        }
+        let st = self.read();
+        st.files
+            .iter()
+            .filter(|(p, e)| {
+                e.words.contains(target.name.as_str())
+                    && is_library_path(st.project_scope.as_ref(), p)
+            })
+            .count()
+    }
+
+    /// 참조 찾기를 `keep`이 true인 파일에서만 한다.
+    fn usages_filtered(&self, target: &Symbol, keep: impl Fn(&Path) -> bool) -> Usages {
         let (root, rules, paths, relations) = {
             let st = self.read();
             let mut paths: Vec<PathBuf> = if target.kind == SymbolKind::Local {
@@ -763,7 +919,7 @@ impl SymbolIndex {
             } else {
                 st.files
                     .iter()
-                    .filter(|(_, e)| e.words.contains(target.name.as_str()))
+                    .filter(|(p, e)| e.words.contains(target.name.as_str()) && keep(p))
                     .map(|(p, _)| p.clone())
                     .collect()
             };
@@ -772,7 +928,7 @@ impl SymbolIndex {
                 st.project.root().to_path_buf(),
                 st.rules.clone(),
                 paths,
-                Relations::from_state(&st),
+                self.relations_for(&st),
             )
         };
         let mut result = Usages {
@@ -780,17 +936,55 @@ impl SymbolIndex {
             items: Vec::new(),
             hidden_other_class: 0,
         };
-        let Some(mut parser) = new_parser() else {
-            return result;
-        };
-        for rel in &paths {
-            let Ok(decoded) = text::load(&root.join(rel)) else {
-                continue;
-            };
-            let Some(parsed) = parse_text(&mut parser, rel, &decoded.text, &rules) else {
-                continue;
-            };
-            collect_usages(&parsed, &decoded.text, rel, target, &relations, &mut result);
+        // 후보 파일을 여러 스레드가 나눠 읽고 분석한다. 큰 파일이 한쪽에 몰리지 않게 하나씩 집어 간다.
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16)
+            .min(paths.len().max(1));
+        let next = AtomicUsize::new(0);
+        let parts: Vec<Usages> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut part = Usages {
+                            target: target.clone(),
+                            items: Vec::new(),
+                            hidden_other_class: 0,
+                        };
+                        let Some(mut parser) = new_parser() else {
+                            return part;
+                        };
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(rel) = paths.get(i) else {
+                                break;
+                            };
+                            let Ok(decoded) = text::load(&root.join(rel)) else {
+                                continue;
+                            };
+                            let Some(parsed) = parse_text(&mut parser, rel, &decoded.text, &rules)
+                            else {
+                                continue;
+                            };
+                            collect_usages(
+                                &parsed,
+                                &decoded.text,
+                                rel,
+                                target,
+                                &relations,
+                                &mut part,
+                            );
+                        }
+                        part
+                    })
+                })
+                .collect();
+            workers.into_iter().filter_map(|w| w.join().ok()).collect()
+        });
+        for part in parts {
+            result.items.extend(part.items);
+            result.hidden_other_class += part.hidden_other_class;
         }
         // 매크로로 만든 심볼은 정의 자리가 지워져 있어 따로 넣는다.
         if target.from_macro
@@ -992,6 +1186,50 @@ impl Relations {
 }
 
 // ───────────────────────────── 파싱과 추출 ─────────────────────────────
+
+/// 심볼 이름(범위 포함)에 퍼지 점수를 매긴다. 맞은 것만 글자 위치를 구한다.
+fn score_symbols<'a>(
+    entries: &[&'a FileEntry],
+    pattern: &Pattern,
+    wanted: impl Fn(&&'a Symbol) -> bool,
+) -> Vec<(u32, &'a Symbol, Vec<usize>)> {
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut buf = Vec::new();
+    let mut qualified = String::new();
+    let mut indices = Vec::new();
+    let mut hits = Vec::new();
+    for s in entries.iter().flat_map(|e| e.symbols.iter()).filter(wanted) {
+        qualified.clear();
+        if let Some(scope) = &s.scope {
+            qualified.push_str(scope);
+            qualified.push_str("::");
+        }
+        qualified.push_str(&s.name);
+        let haystack = Utf32Str::new(&qualified, &mut buf);
+        if pattern.score(haystack, &mut matcher).is_none() {
+            continue;
+        }
+        indices.clear();
+        let haystack = Utf32Str::new(&qualified, &mut buf);
+        let Some(score) = pattern.indices(haystack, &mut matcher, &mut indices) else {
+            continue;
+        };
+        indices.sort_unstable();
+        indices.dedup();
+        // 이름 부분에서 맞으면 조금 더 높게 (클래스 이름만 맞은 멤버보다 앞에).
+        let name_start = qualified.chars().count() - s.name.chars().count();
+        let in_name = indices
+            .iter()
+            .filter(|&&i| i as usize >= name_start)
+            .count();
+        hits.push((
+            score + in_name as u32,
+            s,
+            indices.iter().map(|&i| i as usize).collect(),
+        ));
+    }
+    hits
+}
 
 fn new_parser() -> Option<Parser> {
     let mut parser = Parser::new();
@@ -3151,6 +3389,259 @@ mod tests {
             t.elapsed(),
             u.items.len()
         );
+    }
+
+    /// 실제 프로젝트 속도: `IDE_PERF_ROOT=<폴더> cargo test -p ide-core --release real_project_perf -- --ignored --nocapture`
+    /// 프로젝트에는 아무것도 쓰지 않는다. 심볼 이름은 출력하지 않고 시간과 건수만 낸다.
+    #[test]
+    #[ignore]
+    fn real_project_perf_from_env() {
+        let Ok(root) = std::env::var("IDE_PERF_ROOT") else {
+            println!("IDE_PERF_ROOT 없음");
+            return;
+        };
+        fn stats(label: &str, mut v: Vec<std::time::Duration>) {
+            if v.is_empty() {
+                println!("{label}: 없음");
+                return;
+            }
+            v.sort();
+            let n = v.len();
+            println!(
+                "{label}: {n}회, 중간 {:?}, 90% {:?}, 최대 {:?}",
+                v[n / 2],
+                v[(n * 9 / 10).min(n - 1)],
+                v[n - 1]
+            );
+        }
+        let project = Project::open(&root).unwrap();
+        let (rules, _) = MacroRules::load(&project).unwrap();
+        for round in 1..=2 {
+            let index = SymbolIndex::new(&project, rules.clone());
+            let t = std::time::Instant::now();
+            index.build(|_, _| {});
+            println!(
+                "전체 색인 {round}회차: {:?} (파일 {}, 심볼 {})",
+                t.elapsed(),
+                index.file_count(),
+                index.symbol_count()
+            );
+        }
+        let index = SymbolIndex::new(&project, rules);
+        index.build(|_, _| {});
+
+        // 검색 (어디서나 검색·심볼로 이동에서 한 글자씩 칠 때)
+        let all = index.search("", SymbolFilter::All, 100_000);
+        let mut search_times = Vec::new();
+        let mut queries: Vec<String> = ["", "a", "Ma", "Ser", "Get", "Upd"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for m in all.iter().step_by((all.len() / 20).max(1)).take(20) {
+            let name = &m.symbol.name;
+            queries.push(name.chars().take(3).collect());
+            queries.push(name.clone());
+        }
+        for q in &queries {
+            let t = std::time::Instant::now();
+            let _ = index.search(q, SymbolFilter::All, 50);
+            search_times.push(t.elapsed());
+        }
+        stats("심볼 검색", search_times);
+
+        // 참조 찾기: 함수·메서드 정의를 고르게 골라서
+        let mut seen = std::collections::HashSet::new();
+        let targets: Vec<Symbol> = all
+            .iter()
+            .map(|m| &m.symbol)
+            .filter(|s| {
+                s.is_definition && matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+            })
+            .filter(|s| seen.insert(s.qualified_name()))
+            .cloned()
+            .collect();
+        let step = (targets.len() / 60).max(1);
+        let mut usage_times = Vec::new();
+        let mut usage_counts = Vec::new();
+        let mut call_sites = Vec::new();
+        for target in targets.iter().step_by(step).take(60) {
+            let t = std::time::Instant::now();
+            let u = index.usages_of(target);
+            usage_times.push(t.elapsed());
+            usage_counts.push(u.items.len());
+            call_sites.extend(
+                u.items
+                    .iter()
+                    .filter(|i| i.kind == UsageKind::Call)
+                    .take(3)
+                    .map(|i| (i.path.clone(), i.line, i.col)),
+            );
+        }
+        // 기본 범위(내 코드만): 솔루션이 있으면 그것으로 가른다.
+        let root_path = project.root().to_path_buf();
+        if let Some(sln) = crate::solution::find_solutions(&root_path).first() {
+            let solution = crate::solution::load(&root_path, sln).unwrap();
+            index.set_solution(Some(&solution));
+        }
+        let library_files = index
+            .read()
+            .files
+            .keys()
+            .filter(|p| index.is_library(p))
+            .count();
+        println!("라이브러리로 본 파일: {library_files}개");
+        let mut scoped_times = Vec::new();
+        for target in targets.iter().step_by(step).take(60) {
+            let t = std::time::Instant::now();
+            let _ = index.usages_in(target, UsageScope::Project);
+            scoped_times.push(t.elapsed());
+        }
+        stats("참조 찾기 (내 코드만, 같은 대상)", scoped_times);
+        let mine: Vec<&Symbol> = targets
+            .iter()
+            .filter(|t| !index.is_library(&t.path))
+            .collect();
+        let mine_step = (mine.len() / 60).max(1);
+        let mut mine_project = Vec::new();
+        let mut mine_all = Vec::new();
+        for target in mine.iter().step_by(mine_step).take(60) {
+            let t = std::time::Instant::now();
+            let _ = index.usages_in(target, UsageScope::Project);
+            mine_project.push(t.elapsed());
+            let t = std::time::Instant::now();
+            let _ = index.usages_of(target);
+            mine_all.push(t.elapsed());
+        }
+        println!("내 코드 함수: {}개 중 {}개", mine.len(), mine_project.len());
+        stats("내 코드 함수 참조 찾기 (내 코드만)", mine_project);
+        stats("내 코드 함수 참조 찾기 (라이브러리 포함)", mine_all);
+
+        usage_counts.sort();
+        println!(
+            "참조 찾기 대상: 함수 {}개 중 {}개, 결과 건수 중간 {} 최대 {}",
+            targets.len(),
+            usage_times.len(),
+            usage_counts
+                .get(usage_counts.len() / 2)
+                .copied()
+                .unwrap_or(0),
+            usage_counts.last().copied().unwrap_or(0)
+        );
+        stats("참조 찾기", usage_times);
+
+        // 정의로 이동: 실제 호출 위치에서 F12
+        let mut texts: std::collections::HashMap<PathBuf, String> = Default::default();
+        let mut lookup_times = Vec::new();
+        let mut found = 0;
+        for (path, line, col) in call_sites.iter().take(120) {
+            let text = texts
+                .entry(path.clone())
+                .or_insert_with(|| text::load(&project.root().join(path)).unwrap().text);
+            let t = std::time::Instant::now();
+            let l = index.lookup(path, text, *line, *col);
+            lookup_times.push(t.elapsed());
+            if l.is_some_and(|l| !l.targets.is_empty()) {
+                found += 1;
+            }
+        }
+        println!(
+            "정의로 이동: 호출 위치 {}곳 중 {found}곳에서 대상 찾음",
+            lookup_times.len()
+        );
+        stats("정의로 이동", lookup_times);
+    }
+
+    #[test]
+    fn usage_scope_skips_library_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("App/foo.cpp", "void Foo() {}\n");
+        write(
+            "App/main.cpp",
+            "void Foo();\nint main() { Foo(); return 0; }\n",
+        );
+        write(
+            "ThirdParty/lib/x.cpp",
+            "void Foo();\nvoid Bar() { Foo(); }\n",
+        );
+        write("Tools/t.cpp", "void Foo();\nvoid Tool() { Foo(); }\n");
+        let project = Project::open(root).unwrap();
+        let index = SymbolIndex::new(&project, MacroRules::default());
+        index.build(|_, _| {});
+        let foo = index
+            .search("Foo", SymbolFilter::All, 10)
+            .into_iter()
+            .map(|m| m.symbol)
+            .find(|s| s.name == "Foo" && s.is_definition)
+            .unwrap();
+        let files = |u: &Usages| -> Vec<String> {
+            let mut v: Vec<String> = u
+                .items
+                .iter()
+                .map(|i| i.path.to_string_lossy().replace('\\', "/"))
+                .collect();
+            v.dedup();
+            v
+        };
+
+        // 솔루션 없음: 라이브러리 폴더 이름으로 가른다
+        assert_eq!(
+            files(&index.usages_in(&foo, UsageScope::All)),
+            [
+                "App/foo.cpp",
+                "App/main.cpp",
+                "ThirdParty/lib/x.cpp",
+                "Tools/t.cpp"
+            ]
+        );
+        assert_eq!(
+            files(&index.usages_in(&foo, UsageScope::Project)),
+            ["App/foo.cpp", "App/main.cpp", "Tools/t.cpp"]
+        );
+        assert_eq!(index.library_files_mentioning(&foo), 1);
+        assert!(index.is_library(Path::new("ThirdParty/lib/x.cpp")));
+
+        // 솔루션: 프로젝트(App)에 적힌 파일과 프로젝트 폴더 안만 내 코드
+        write(
+            "App.sln",
+            "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"App\", \"App\\App.vcxproj\", \"{11111111-1111-1111-1111-111111111111}\"\nEndProject\n",
+        );
+        write(
+            "App/App.vcxproj",
+            "<Project><ItemGroup><ClCompile Include=\"main.cpp\" /></ItemGroup></Project>\n",
+        );
+        let solution = crate::solution::load(root, Path::new("App.sln")).unwrap();
+        index.set_solution(Some(&solution));
+        assert_eq!(
+            files(&index.usages_in(&foo, UsageScope::Project)),
+            ["App/foo.cpp", "App/main.cpp"]
+        );
+        assert_eq!(index.library_files_mentioning(&foo), 2);
+        assert!(!index.is_library(Path::new("App/foo.cpp")));
+        assert!(index.is_library(Path::new("Tools/t.cpp")));
+
+        // 루트에 바로 있는 프로젝트: 적히지 않은 파일은 폴더 이름으로
+        write(
+            "Root.sln",
+            "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Root\", \"Root.vcxproj\", \"{22222222-2222-2222-2222-222222222222}\"\nEndProject\n",
+        );
+        write(
+            "Root.vcxproj",
+            "<Project><ItemGroup><ClCompile Include=\"App\\main.cpp\" /></ItemGroup></Project>\n",
+        );
+        let solution = crate::solution::load(root, Path::new("Root.sln")).unwrap();
+        index.set_solution(Some(&solution));
+        assert_eq!(
+            files(&index.usages_in(&foo, UsageScope::Project)),
+            ["App/foo.cpp", "App/main.cpp", "Tools/t.cpp"]
+        );
+        index.set_solution(None);
+        assert!(!index.is_library(Path::new("Tools/t.cpp")));
     }
 
     #[test]

@@ -1,0 +1,25 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\net\Session.cpp" />
+    <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\*.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\net\Session.h" />
+    <ClInclude Include="src\World &amp; Zone.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)include\Config.h" />
+    <ClInclude Include="$(SolutionDir)Libs\Core\Log.h" />
+    <ClInclude Include="$(UnknownDir)Nope.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="README.md" />
+  </ItemGroup>
+</Project>

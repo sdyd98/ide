@@ -57,6 +57,37 @@
 
 ---
 
+## 2026-12-02 · Claude · Rider 화면 맞추기 엔진 (`rider-ui-engine` 브랜치)
+
+### 한 일
+- `ide-core::solution` 구현 (`docs/rider-ui-contract.md` 4장 그대로, 공개 타입 변경 없음).
+  - `.sln`: UTF-8·BOM·UTF-16, 프로젝트, 솔루션 폴더(`NestedProjects`, GUID 대소문자 무시), 빌드 구성(`SolutionConfigurationPlatforms` 순서, 중복 제거).
+  - `.vcxproj`: 파일 항목(`ClCompile`, `ClInclude`, `None`, `Text`, `CustomBuild`, `ResourceCompile` 등). 와일드카드와 모르는 매크로가 든 항목은 뺀다. 경로 매크로 `$(MSBuildThisFileDirectory)`·`$(MSBuildProjectDirectory)`·`$(ProjectDir)`(프로젝트 폴더), `$(SolutionDir)`(솔루션 폴더)는 푼다. 중복 항목은 하나만.
+  - `.filters`: 항목별 `<Filter>` 경로. 없으면 필터 없음.
+  - 경로는 실제 파일 이름의 대소문자로 맞춘다 (macOS·Windows에서도). 없는 파일은 적힌 그대로.
+  - `tree()`: 솔루션 폴더 → 프로젝트 → 필터 → 파일, 각 단계 폴더 먼저·이름순(대소문자 무시). `locate()`: 구분자·대소문자 무시.
+  - `current_branch()`: 위로 올라가며 `.git` 폴더 또는 worktree·submodule `.git` 파일, 분리된 HEAD는 7자리 해시.
+- 시험 샘플 `fixtures/solution-multi` (솔루션 폴더 2단, 필터 없는 프로젝트, 없는 프로젝트, 대소문자 다른 경로, `&amp;`, 매크로, 와일드카드·중복). 실제 창에서 여러 프로젝트 솔루션을 볼 때 이 폴더를 열면 된다.
+
+### 확인한 것
+- macOS·Windows(winbox) fmt·clippy·전체 테스트 통과 (ide-core 73/72 + 3 ignored).
+- 성능(release): 프로젝트 6개·파일 6000개 `load` 11ms, `tree` 1.4ms.
+- 사용자 실제 솔루션(winbox, 프로젝트 6개): 모두 읽힘, 필터 수가 Rider 화면과 같음(GameServer 5, ServerCore 4), 브랜치 `main`, `load` 2ms. 경로 매크로를 쓰는 프로젝트(30개 파일)도 다 잡힘.
+
+### 추가: 탐색 속도 (사용자 요청 "참조 찾기 속도가 중요, Rider보다 빠르게")
+- 참조 찾기를 여러 스레드로 나눠 처리, 클래스 관계표를 색인이 바뀔 때만 다시 만들도록 캐시, 심볼 검색도 나눠서 점수 매기고 앞쪽만 정렬.
+- 참조 찾기 범위 `UsageScope` 추가 (사용자 결정: 기본은 내 코드만). 화면 할 일은 `docs/rider-ui-contract.md` 3장 F, API는 4-1.
+- 사용자 프로젝트(winbox, release, 파일 5,866개·심볼 26만): 전체 색인 1.8초. 심볼 검색 중간 3ms·최대 17ms. 정의로 이동 중간 5ms. 참조 찾기 내 코드만 중간 0.3~2.8ms·최대 21ms (전에는 중간 39ms·최대 2초).
+- 측정: `IDE_PERF_ROOT=<폴더> cargo test -p ide-core --release real_project_perf -- --ignored --nocapture` (프로젝트에 쓰지 않고 이름은 출력하지 않음).
+
+### 화면 쪽 참고
+- 항목 경로가 루트 밖일 수 있다 (`../ShareDir/proto/x.proto`처럼 `..`로 시작). 트리에는 보이되, 열 때 루트 밖 파일 처리를 확인할 것.
+- 아직 생성되지 않은 파일(예: `*.pb.cc`)도 항목에 있다. Rider처럼 보여 주되 없는 파일은 흐리게, 열면 "파일이 없어요" 안내.
+- 화면에서 한 번 읽고(백그라운드), `.sln`·`.vcxproj`·`.filters`가 바뀌면(파일 감시) 다시 읽는다.
+- 실제 솔루션 확인 테스트: `IDE_SLN_ROOT=<폴더> cargo test -p ide-core --release real_solution -- --ignored --nocapture` (파일 이름은 출력하지 않음).
+
+---
+
 ## 2026-12-02 · Antigravity · 1단계 단축키 Rider 맞춤 및 마우스 가운데 클릭 정의 이동 (`keys-rider` 브랜치)
 
 ### 한 일 (`docs/rider-keymap-check.md` '맞추기' 표 반영, `crates/ide-app`만 수정)
