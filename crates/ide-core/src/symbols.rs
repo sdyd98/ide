@@ -3625,6 +3625,32 @@ mod tests {
             same += ours.intersection(&truth).count();
             missed += truth.difference(&ours).count();
             extra += ours.difference(&truth).count();
+            if std::env::var("IDE_COMPARE_DETAIL").is_ok() {
+                let show = |label: &str, set: Vec<&(String, u32)>| {
+                    for (p, l) in set.into_iter().take(6) {
+                        let line_text = std::fs::read(project.root().join(p))
+                            .ok()
+                            .map(|b| text::decode(&b).text)
+                            .and_then(|t| {
+                                t.split('\n')
+                                    .nth(*l as usize - 1)
+                                    .map(|s| s.trim().chars().take(90).collect::<String>())
+                            })
+                            .unwrap_or_default();
+                        println!("    {label} {p}:{l}  {line_text}");
+                    }
+                };
+                println!(
+                    "  대상 {} ({:?}) 같음 {} 놓침 {} 더함 {}",
+                    target.qualified_name(),
+                    target.kind,
+                    ours.intersection(&truth).count(),
+                    truth.difference(&ours).count(),
+                    ours.difference(&truth).count()
+                );
+                show("놓침", truth.difference(&ours).collect());
+                show("더함", ours.difference(&truth).collect());
+            }
         }
         println!(
             "참조 찾기: 대상 {targets}개(못 잡은 대상 {no_target}), clangd와 같은 줄 {same}, 우리가 놓친 줄 {missed}, 우리만 낸 줄 {extra}"
