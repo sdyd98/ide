@@ -7,8 +7,8 @@ use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, px, rgb};
 
-/// 에디터 바탕, 패널 사이 경계선.
-pub const EDITOR_BG: u32 = 0x1e1f22;
+/// 에디터 바탕. 코드 색(Visual Assist / Visual Studio 다크)의 바탕과 같게 맞춰, 빈 화면과 파일을 연 화면의 밝기를 같게 한다.
+pub const EDITOR_BG: u32 = 0x1e1e1e;
 /// 도구 창, 툴바, 상태바 바탕.
 pub const PANEL_BG: u32 = 0x2b2d30;
 /// 패널과 패널 사이 1px 선.
