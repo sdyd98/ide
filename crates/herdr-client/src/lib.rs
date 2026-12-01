@@ -385,6 +385,40 @@ impl Client {
     pub fn list_agents(&self) -> Result<Vec<AgentInfo>> {
         parse_agent_list(self.request("agent.list", json!({}))?)
     }
+
+    /// 에이전트에 한 줄 지시를 보낸다 (herdr `agent.prompt`). `blocked`면 herdr가 거절한다.
+    pub fn prompt(&self, pane_id: &str, text: &str) -> Result<()> {
+        let _ = (pane_id, text);
+        todo!("3단계: Claude 구현 중 (stage3-engine)")
+    }
+
+    /// herdr 화면에서 그 에이전트 패인으로 이동 (`agent.focus`).
+    pub fn focus(&self, pane_id: &str) -> Result<()> {
+        let _ = pane_id;
+        todo!("3단계: Claude 구현 중 (stage3-engine)")
+    }
+}
+
+impl AgentStatus {
+    /// 지금 지시를 보내도 되는 상태 (idle 또는 done).
+    pub fn is_ready(self) -> bool {
+        matches!(self, AgentStatus::Idle | AgentStatus::Done)
+    }
+}
+
+/// 에이전트 상태 감시. 바뀔 때마다 전체 목록을 넘긴다. drop하면 멈춘다. (docs/stage3-contract.md 3-1)
+pub struct AgentWatcher {
+    _private: (),
+}
+
+impl AgentWatcher {
+    /// `on_change`는 감시 스레드에서 불린다. 연결이 끊기면 다시 찾아 붙는다.
+    pub fn start(
+        on_change: impl Fn(std::result::Result<Vec<AgentInfo>, String>) + Send + 'static,
+    ) -> AgentWatcher {
+        let _ = on_change;
+        todo!("3단계: Claude 구현 중 (stage3-engine)")
+    }
 }
 
 #[cfg(test)]

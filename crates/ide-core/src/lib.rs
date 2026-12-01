@@ -9,9 +9,12 @@
 //! - [`review`]: 검토 기준점과 바뀐 파일 목록 (2단계, `docs/stage2-contract.md`)
 //! - [`buildfiles`]: 빌드 파일 짝 검사 (2단계)
 //!
-//! 이후 단계에서 들어갈 것: 지시 기록(3), 심볼 색인(4), 빌드·오류 파싱(5).
+//! - [`notes`]: 지시 기록, 위치 추적, 검토 지시 파일 (3단계, `docs/stage3-contract.md`)
+//!
+//! 이후 단계에서 들어갈 것: 심볼 색인(4), 빌드·오류 파싱(5).
 
 pub mod buildfiles;
+pub mod notes;
 pub mod project;
 pub mod review;
 pub mod text;
