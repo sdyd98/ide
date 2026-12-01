@@ -15,8 +15,9 @@
 //!
 //! - [`solution`]: 솔루션·프로젝트·필터 읽기, git 브랜치 (Rider 화면 맞추기, `docs/rider-ui-contract.md`)
 //!
-//! 이후 단계에서 들어갈 것: 빌드·오류 파싱(5).
+//! - [`build`]: Visual Studio 찾기, MSBuild 실행·취소, 빌드 출력에서 오류 읽기 (5단계, `docs/stage5-contract.md`)
 
+pub mod build;
 pub mod buildfiles;
 pub mod notes;
 pub mod project;

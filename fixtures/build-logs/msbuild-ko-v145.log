@@ -1,0 +1,201 @@
+
+C:\Program Files\Microsoft Visual Studio\18\Insiders\MSBuild\Microsoft\VC\v180\Microsoft.CppBuild.targets(561,5): warning MSB8029: 중간 디렉터리 또는 출력 디렉터리는 임시 디렉터리 아래에 있을 수 없습니다. 임시 디렉터리 아래에 있으면 증분 빌드 시 문제가 발생할 수 있습니다. [C:\work\gs\GameServer.vcxproj]
+  main.cpp
+C:\work\gs\src\main.cpp(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/main.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\common\Macros.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/main.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\common\Macros.h(29,1): warning C4010: 한 줄로 된 주석에 줄 연속 문자가 있습니다. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/main.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Session.h(37,36): warning C4251: 'Session::handler_': 'std::unique_ptr<PacketHandler,std::default_delete<PacketHandler>>'에서는 'Session'의 클라이언트에서 DLL 인터페이스를 사용하도록 지정해야 함 [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/main.cpp'을(를) 컴파일하는 중)
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\memory(3376,7):
+      'std::unique_ptr<PacketHandler,std::default_delete<PacketHandler>>' 선언을 참조하십시오.
+  
+C:\work\gs\src\main.cpp(15,10): error C4430: 형식 지정자가 없습니다. int로 가정합니다. 참고: C++에서는 기본 int를 지원하지 않습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\main.cpp(15,10): error C2086: 'int printf(const char *const ,...)': 재정의 [C:\work\gs\GameServer.vcxproj]
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\cstdio(62,25):
+      'std::printf' 선언을 참조하십시오.
+  
+C:\work\gs\src\main.cpp(16,5): error C2059: 구문 오류: 'return' [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\main.cpp(17,1): error C2059: 구문 오류: '}' [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\main.cpp(17,1): error C2143: 구문 오류: ';'이(가) '}' 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+  Session.cpp
+C:\work\gs\src\net\Session.cpp(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\common\Macros.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\common\Macros.h(29,1): warning C4010: 한 줄로 된 주석에 줄 연속 문자가 있습니다. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Session.h(37,36): warning C4251: 'Session::handler_': 'std::unique_ptr<PacketHandler,std::default_delete<PacketHandler>>'에서는 'Session'의 클라이언트에서 DLL 인터페이스를 사용하도록 지정해야 함 [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\memory(3376,7):
+      'std::unique_ptr<PacketHandler,std::default_delete<PacketHandler>>' 선언을 참조하십시오.
+  
+C:\work\gs\src\game\Player.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\game\Player.h(26,17): warning C4251: 'Player::name_': 'std::basic_string<char,std::char_traits<char>,std::allocator<char>>'에서는 'Player'의 클라이언트에서 DLL 인터페이스를 사용하도록 지정해야 함 [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\xstring(589,7):
+      'std::basic_string<char,std::char_traits<char>,std::allocator<char>>' 선언을 참조하십시오.
+  
+C:\work\gs\src\net\PacketHandler.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Packets.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Packets.h(26,1): error C2059: 구문 오류: '}' [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Packets.h(26,1): error C2143: 구문 오류: ';'이(가) '}' 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\PacketHandler.h(31,68): warning C4251: 'PacketHandler::handlers_': 'std::unordered_map<PacketId,std::function<void (const void *)>,std::hash<PacketId>,std::equal_to<PacketId>,std::allocator<std::pair<const PacketId,std::function<void (const void *)>>>>'에서는 'PacketHandler'의 클라이언트에서 DLL 인터페이스를 사용하도록 지정해야 함 [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/Session.cpp'을(를) 컴파일하는 중)
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\unordered_map(58,7):
+      'std::unordered_map<PacketId,std::function<void (const void *)>,std::hash<PacketId>,std::equal_to<PacketId>,std::allocator<std::pair<const PacketId,std::function<void (const void *)>>>>' 선언을 참조하십시오.
+  
+C:\work\gs\src\net\Session.cpp(37,10): error C4430: 형식 지정자가 없습니다. int로 가정합니다. 참고: C++에서는 기본 int를 지원하지 않습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.cpp(37,10): error C2086: 'void *memcpy(void *,const void *,size_t)': 재정의 [C:\work\gs\GameServer.vcxproj]
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\cstring(27,25):
+      'std::memcpy' 선언을 참조하십시오.
+  
+C:\work\gs\src\net\Session.cpp(38,5): error C3927: '->': 후행 반환 형식은 비함수 선언자 뒤에 올 수 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.cpp(38,15): error C3613: '->' 후 반환 형식이 없습니다('int'로 간주됨). [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.cpp(38,5): error C4430: 형식 지정자가 없습니다. int로 가정합니다. 참고: C++에서는 기본 int를 지원하지 않습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.cpp(38,15): error C2146: 구문 오류: ';'이(가) 'Dispatch' 식별자 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.cpp(39,1): error C2059: 구문 오류: '}' [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.cpp(39,1): error C2143: 구문 오류: ';'이(가) '}' 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.cpp(41,61): error C2143: 구문 오류: ';'이(가) '{' 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\Session.cpp(41,61): error C2447: '{': 함수 헤더가 없습니다. 이전 스타일의 형식 목록입니까? [C:\work\gs\GameServer.vcxproj]
+  PacketHandler.cpp
+C:\work\gs\src\net\PacketHandler.cpp(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\common\Macros.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\common\Macros.h(29,1): warning C4010: 한 줄로 된 주석에 줄 연속 문자가 있습니다. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Packets.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Packets.h(26,1): error C2059: 구문 오류: '}' [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Packets.h(26,1): error C2143: 구문 오류: ';'이(가) '}' 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\PacketHandler.h(31,68): warning C4251: 'PacketHandler::handlers_': 'std::unordered_map<PacketId,std::function<void (const void *)>,std::hash<PacketId>,std::equal_to<PacketId>,std::allocator<std::pair<const PacketId,std::function<void (const void *)>>>>'에서는 'PacketHandler'의 클라이언트에서 DLL 인터페이스를 사용하도록 지정해야 함 [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\unordered_map(58,7):
+      'std::unordered_map<PacketId,std::function<void (const void *)>,std::hash<PacketId>,std::equal_to<PacketId>,std::allocator<std::pair<const PacketId,std::function<void (const void *)>>>>' 선언을 참조하십시오.
+  
+C:\work\gs\src\game\Player.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\game\Player.h(26,17): warning C4251: 'Player::name_': 'std::basic_string<char,std::char_traits<char>,std::allocator<char>>'에서는 'Player'의 클라이언트에서 DLL 인터페이스를 사용하도록 지정해야 함 [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\xstring(589,7):
+      'std::basic_string<char,std::char_traits<char>,std::allocator<char>>' 선언을 참조하십시오.
+  
+C:\work\gs\src\net\Session.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\net\Session.h(37,36): warning C4251: 'Session::handler_': 'std::unique_ptr<PacketHandler,std::default_delete<PacketHandler>>'에서는 'Session'의 클라이언트에서 DLL 인터페이스를 사용하도록 지정해야 함 [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/net/PacketHandler.cpp'을(를) 컴파일하는 중)
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\memory(3376,7):
+      'std::unique_ptr<PacketHandler,std::default_delete<PacketHandler>>' 선언을 참조하십시오.
+  
+C:\work\gs\src\net\PacketHandler.cpp(13,5): error C3646: 'Register': 알 수 없는 재정의 지정자입니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(12,1): error C4430: 형식 지정자가 없습니다. int로 가정합니다. 참고: C++에서는 기본 int를 지원하지 않습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(13,5): error C2059: 구문 오류: '(' [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(13,5): error C4430: 형식 지정자가 없습니다. int로 가정합니다. 참고: C++에서는 기본 int를 지원하지 않습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(13,5): error C2373: 'kId': 재정의. 형식 한정자가 다릅니다. [C:\work\gs\GameServer.vcxproj]
+      C:\work\gs\src\net\Packets.h(8,1):
+      'kId' 선언을 참조하십시오.
+  
+C:\work\gs\src\net\PacketHandler.cpp(13,5): error C2059: 구문 오류: '[' [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(13,5): error C2143: 구문 오류: ';'이(가) '{' 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(13,5): error C2447: '{': 함수 헤더가 없습니다. 이전 스타일의 형식 목록입니까? [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(13,5): error C2059: 구문 오류: ')' [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(14,5): error C3482: 비정적 멤버 함수 내에서는 'this'는 람다 캡처로만 사용할 수 있습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(14,5): error C3861: 'OnMove': 식별자를 찾을 수 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(14,5): error C4430: 형식 지정자가 없습니다. int로 가정합니다. 참고: C++에서는 기본 int를 지원하지 않습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(14,5): error C2440: '초기화 중': 'initializer list'에서 'int'(으)로 변환할 수 없습니다. [C:\work\gs\GameServer.vcxproj]
+      C:\work\gs\src\net\PacketHandler.cpp(14,5):
+      이니셜라이저에 요소가 너무 많습니다.
+  
+C:\work\gs\src\net\PacketHandler.cpp(15,5): error C3482: 비정적 멤버 함수 내에서는 'this'는 람다 캡처로만 사용할 수 있습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(15,5): error C3861: 'OnChat': 식별자를 찾을 수 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(15,5): error C4430: 형식 지정자가 없습니다. int로 가정합니다. 참고: C++에서는 기본 int를 지원하지 않습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(15,5): error C2374: 'Register': 재정의. 여러 번 초기화했습니다. [C:\work\gs\GameServer.vcxproj]
+      C:\work\gs\src\net\PacketHandler.cpp(14,5):
+      'Register' 선언을 참조하십시오.
+  
+C:\work\gs\src\net\PacketHandler.cpp(15,5): error C2086: 'int Register': 재정의 [C:\work\gs\GameServer.vcxproj]
+      C:\work\gs\src\net\PacketHandler.cpp(14,5):
+      'Register' 선언을 참조하십시오.
+  
+C:\work\gs\src\net\PacketHandler.cpp(16,1): error C2059: 구문 오류: '}' [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(16,1): error C2143: 구문 오류: ';'이(가) '}' 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(18,85): error C2143: 구문 오류: ';'이(가) '{' 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(18,85): error C2447: '{': 함수 헤더가 없습니다. 이전 스타일의 형식 목록입니까? [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(42,5): error C2065: 'SC_LoginResult': 선언되지 않은 식별자입니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(42,20): error C2146: 구문 오류: ';'이(가) 'result' 식별자 앞에 없습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(42,20): error C2064: 항은 1개의 인수를 받아들이는 함수로 계산되지 않습니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(47,41): error C2665: 'Player::Player': 모든 인수 형식을 변환할 수 있는 오버로드된 함수가 없습니다. [C:\work\gs\GameServer.vcxproj]
+      C:\work\gs\src\game\Player.h(30,1):
+      'Player::Player(Player &&)'일 수 있습니다.
+          C:\work\gs\src\net\PacketHandler.cpp(47,41):
+          'Player::Player(Player &&)': 인수 1을(를) 'const char [32]'에서 'Player &&'(으)로 변환할 수 없습니다.
+              C:\work\gs\src\net\PacketHandler.cpp(47,65):
+              원인: 'const char [32]'에서 'Player'(으)로 변환할 수 없습니다.
+      C:\work\gs\src\game\Player.h(30,1):
+      또는       'Player::Player(const Player &)'
+          C:\work\gs\src\net\PacketHandler.cpp(47,41):
+          'Player::Player(const Player &)': 인수 1을(를) 'const char [32]'에서 'const Player &'(으)로 변환할 수 없습니다.
+              C:\work\gs\src\net\PacketHandler.cpp(47,65):
+              원인: 'const char [32]'에서 'const Player'(으)로 변환할 수 없습니다.
+      C:\work\gs\src\net\PacketHandler.cpp(47,41):
+      인수 목록 '(const char [32])'을(를) 일치시키는 동안
+  
+C:\work\gs\src\net\PacketHandler.cpp(49,10): error C2653: 'SC_LoginResult': 클래스 또는 네임스페이스 이름이 아닙니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(49,26): error C2065: 'kId': 선언되지 않은 식별자입니다. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\net\PacketHandler.cpp(61,10): error C4996: 'strncpy': This function or variable may be unsafe. Consider using strncpy_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [C:\work\gs\GameServer.vcxproj]
+  Player.cpp
+C:\work\gs\src\game\Player.cpp(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+C:\work\gs\src\game\Player.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/game/Player.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\common\Macros.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/game/Player.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\common\Macros.h(29,1): warning C4010: 한 줄로 된 주석에 줄 연속 문자가 있습니다. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/game/Player.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\game\Player.h(26,17): warning C4251: 'Player::name_': 'std::basic_string<char,std::char_traits<char>,std::allocator<char>>'에서는 'Player'의 클라이언트에서 DLL 인터페이스를 사용하도록 지정해야 함 [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/game/Player.cpp'을(를) 컴파일하는 중)
+      C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\MSVC\14.51.36231\include\xstring(589,7):
+      'std::basic_string<char,std::char_traits<char>,std::allocator<char>>' 선언을 참조하십시오.
+  
+  OldItem.cpp
+C:\work\gs\src\Common\Macros.h(1,1): warning C4819: 현재 코드 페이지(949)에서 표시할 수 없는 문자가 파일에 들어 있습니다. 데이터가 손실되지 않게 하려면 해당 파일을 유니코드 형식으로 저장하십시오. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/legacy/OldItem.cpp'을(를) 컴파일하는 중)
+  
+C:\work\gs\src\Common\Macros.h(29,1): warning C4010: 한 줄로 된 주석에 줄 연속 문자가 있습니다. [C:\work\gs\GameServer.vcxproj]
+  (소스 파일 'src/legacy/OldItem.cpp'을(를) 컴파일하는 중)
+  
+  코드를 생성하고 있습니다...
