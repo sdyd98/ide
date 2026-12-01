@@ -29,6 +29,8 @@ actions!(
         SaveFile,
         /// 현재 탭 닫기 (⌘W / Ctrl+F4).
         CloseTab,
+        /// 선택 줄에 지시 메모 추가 (⇧⌘M / Ctrl+Shift+M).
+        AddNote,
         /// 팝업 닫기 / 에디터로 포커스 복귀 (Esc).
         FocusEditor,
     ]
@@ -45,6 +47,7 @@ pub enum ShortcutId {
     OpenProject,
     SaveFile,
     CloseTab,
+    AddNote,
     FocusEditor,
 }
 
@@ -127,6 +130,14 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_binding: Some("ctrl-f4"),
     },
     ShortcutSpec {
+        id: ShortcutId::AddNote,
+        label: "지시 추가",
+        mac_display: "⇧⌘M",
+        win_display: "Ctrl+Shift+M",
+        mac_binding: Some("cmd-shift-m"),
+        win_binding: Some("ctrl-shift-m"),
+    },
+    ShortcutSpec {
         id: ShortcutId::FocusEditor,
         label: "에디터로 돌아가기",
         mac_display: "Esc",
@@ -200,6 +211,7 @@ pub fn init(cx: &mut App) {
             ShortcutId::OpenProject => KeyBinding::new(keys, OpenProject, ctx),
             ShortcutId::SaveFile => KeyBinding::new(keys, SaveFile, ctx),
             ShortcutId::CloseTab => KeyBinding::new(keys, CloseTab, ctx),
+            ShortcutId::AddNote => KeyBinding::new(keys, AddNote, ctx),
             ShortcutId::FocusEditor => KeyBinding::new(keys, FocusEditor, ctx),
         };
         bindings.push(binding);
