@@ -3485,10 +3485,16 @@ impl Workbench {
         let config_open = self.toolbar_dropdown == Some(ToolbarDropdown::BuildConfig);
         let target_open = self.toolbar_dropdown == Some(ToolbarDropdown::RunTarget);
 
-        // Islands Dark 제목 줄: 바깥 바탕 `#26282C`, OS별 높이(맥 42px / Windows 34px), 아래 경계선 없음.
+        // Islands Dark 제목 줄: OS별 높이(맥 42px / Windows 34px), 프로젝트가 열려 있으면
+        // 왼쪽 약 1/3 폭에 프로젝트 칩 색으로 은은한 그라데이션을 깐다.
+        let title_bg = if self.project.is_some() {
+            theme::title_bar_project_gradient(ACCENT)
+        } else {
+            rgb(CANVAS_BG).into()
+        };
         TitleBar::new()
             .h(px(TITLE_BAR_H))
-            .bg(rgb(CANVAS_BG))
+            .bg(title_bg)
             .border_b_0()
             .child(
                 div()
@@ -4505,32 +4511,11 @@ impl Render for Workbench {
         let gap = px(ISLAND_GAP);
         let handle_renderer = island_resize_handle();
 
-        // Islands Dark: 모든 도구 창·편집기(탭 줄 포함)를 둥근 섬(반지름 8/7px)으로 감싼다.
-        let center_split = v_resizable("workbench-v-split")
-            .with_state(&self.v_split)
-            .with_handle_appearance(handle_renderer.clone())
-            .child(
-                resizable_panel()
-                    .size_range(px(160.)..Pixels::MAX)
-                    .child(island_panel(EDITOR_BG, self.editor.clone())),
-            )
-            .child(
-                resizable_panel()
-                    .visible(bottom_visible)
-                    .fixed()
-                    .size(px(200.))
-                    .size_range(px(120.)..px(480.))
-                    .child(
-                        div()
-                            .size_full()
-                            .pt(gap)
-                            .child(island_panel(ISLAND_BG, self.bottom_panel())),
-                    ),
-            );
-
-        let main_split = h_resizable("workbench-h-split")
+        // Islands Dark: 위쪽 행(왼쪽 프로젝트·변경·구조 | 가운데 편집기 | 오른쪽 에이전트) 아래에
+        // 아래쪽 도구 창(찾기·문제·지시·빌드)이 왼쪽 막대 옆부터 오른쪽 막대 앞까지 전체 폭으로 깔린다.
+        let top_split = h_resizable("workbench-h-split")
             .with_state(&self.h_split)
-            .with_handle_appearance(handle_renderer)
+            .with_handle_appearance(handle_renderer.clone())
             .child(
                 resizable_panel()
                     .visible(left_visible)
@@ -4547,7 +4532,7 @@ impl Render for Workbench {
             .child(
                 resizable_panel()
                     .size_range(px(320.)..Pixels::MAX)
-                    .child(center_split),
+                    .child(island_panel(EDITOR_BG, self.editor.clone())),
             )
             .child(
                 resizable_panel()
@@ -4560,6 +4545,28 @@ impl Render for Workbench {
                             .size_full()
                             .pl(gap)
                             .child(island_panel(ISLAND_BG, self.right_panel())),
+                    ),
+            );
+
+        let main_split = v_resizable("workbench-v-split")
+            .with_state(&self.v_split)
+            .with_handle_appearance(handle_renderer)
+            .child(
+                resizable_panel()
+                    .size_range(px(160.)..Pixels::MAX)
+                    .child(top_split),
+            )
+            .child(
+                resizable_panel()
+                    .visible(bottom_visible)
+                    .fixed()
+                    .size(px(200.))
+                    .size_range(px(120.)..px(480.))
+                    .child(
+                        div()
+                            .size_full()
+                            .pt(gap)
+                            .child(island_panel(ISLAND_BG, self.bottom_panel())),
                     ),
             );
 

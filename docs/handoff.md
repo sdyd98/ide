@@ -4,6 +4,33 @@
 
 ---
 
+## 2026-12-02 · Antigravity · Rider 화면 맞추기 3차 — 아래 도구 창 전체 폭·제목 줄 프로젝트 색 그라데이션 (`rider-ui` 브랜치)
+
+### 한 일 (`docs/rider-ui-contract.md` 3장 H 1~2번 반영, `crates/ide-app`만 수정 + `docs/rider-ui-contract.md` 함께 커밋)
+- **H-1. 아래 도구 창 전체 폭 배치 (`main.rs`)**:
+  - 분할 계층을 `h_resizable(왼쪽 | v_resizable(편집기 / 아래) | 오른쪽)`에서 **`v_resizable(h_resizable(왼쪽 | 편집기 | 오른쪽) / 아래)`**로 반전.
+  - 아래 도구 창(찾기·문제·지시·빌드)이 열리면 왼쪽 막대 바로 옆부터 오른쪽 막대 앞까지 전체 폭으로 깔리고, 왼쪽 프로젝트 창과 오른쪽 에이전트 창 모두 아래 도구 창 위(`ISLAND_GAP` 5px/3px 틈)에서 끝나도록 맞춤.
+- **H-2. 제목 줄 왼쪽 프로젝트 색 그라데이션 (`theme.rs`, `main.rs`)**:
+  - `theme::mix_rgb`와 `theme::title_bar_project_gradient(chip_color)` 추가: 프로젝트 칩 색(`ACCENT`)을 바깥 바탕(`#26282C`)에 22% 섞은 은은한 색에서 출발해 왼쪽 끝(`0.0`)에서 약 1/3 폭(`0.34`)까지 `90°` 수평 선형 그라데이션으로 `#26282C`에 자연스럽게 녹아들게 적용(열린 프로젝트가 없으면 단색 `#26282C`).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test -p ide-app` 73개 전체 통과 (`title_bar_gradient_blends_chip_color_over_canvas_bg` 신규 추가)
+- `cargo test -p ide-core` 74개 전체 통과 (ignored 4개)
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- 실제 창 육안 실행(`cargo run -p ide-app`) 및 `herdr-client` 소켓 테스트(샌드박스 제한).
+- macOS·Windows 실제 창에서 아래 도구 창 전체 폭 배치 및 제목 줄 왼쪽 1/3 그라데이션 육안 확인.
+
+### 다음 할 일
+- Claude: macOS·winbox 실제 창에서 3장 H 두 항목(아래 도구 창이 프로젝트·에이전트 창 아래 전체 폭으로 깔리는지, 제목 줄 왼쪽 1/3 프로젝트 색 그라데이션 자연스러움) 확인.
+
+---
+
 ## 2026-12-02 · Antigravity · Rider 화면 맞추기 2차 — 둥근 섬·OS별 치수·회색 막대·머리글·합자 끄기 (`rider-ui` 브랜치)
 
 ### 한 일 (`docs/rider-ui-contract.md` 3장 G 1~8번 반영, `crates/ide-app`만 수정 + `docs/rider-ui-contract.md` 함께 커밋)

@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, FontFallbacks, FontFeatures, Global, Hsla, px, rgb, rgba};
+use gpui_kit::{
+    App, Background, FontFallbacks, FontFeatures, Global, Hsla, linear_color_stop, linear_gradient,
+    px, rgb, rgba,
+};
 
 /// 앱에 포함한 JetBrains Mono 정식 글꼴 파일 (SIL OFL 1.1, `assets/fonts/OFL.txt`).
 const JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -160,6 +163,28 @@ pub const FONT_SMALL: f32 = 12.;
 /// Islands Dark 마우스 올림 반투명 색 (`#FFFFFF17`).
 pub fn hover_overlay() -> Hsla {
     rgba(0xffffff17).into()
+}
+
+/// 두 sRGB 24비트 색을 `ratio`(0.0 = `base`, 1.0 = `tint`) 비율로 섞는다.
+pub fn mix_rgb(base: u32, tint: u32, ratio: f32) -> u32 {
+    let t = ratio.clamp(0.0, 1.0);
+    let blend = |shift: u32| -> u32 {
+        let a = ((base >> shift) & 0xff) as f32;
+        let b = ((tint >> shift) & 0xff) as f32;
+        (a * (1.0 - t) + b * t).round().clamp(0.0, 255.0) as u32
+    };
+    (blend(16) << 16) | (blend(8) << 8) | blend(0)
+}
+
+/// Rider 제목 줄 왼쪽 그라데이션: 프로젝트 칩 색을 바깥 바탕(`CANVAS_BG`)에 은은하게(22%) 섞어
+/// 왼쪽 끝에서 시작해 약 1/3 폭(`0.34`)에서 바탕색으로 자연스럽게 사라지게 한다.
+pub fn title_bar_project_gradient(chip_color: u32) -> Background {
+    let left_tint = mix_rgb(CANVAS_BG, chip_color, 0.22);
+    linear_gradient(
+        90.,
+        linear_color_stop(hsla(left_tint), 0.0),
+        linear_color_stop(hsla(CANVAS_BG), 0.34),
+    )
 }
 
 fn hsla(hex: u32) -> Hsla {
@@ -405,5 +430,22 @@ mod tests {
         assert!(tags.iter().any(|(t, v)| t == "calt" && *v == 0));
         assert!(tags.iter().any(|(t, v)| t == "liga" && *v == 0));
         assert!(tags.iter().any(|(t, v)| t == "dlig" && *v == 0));
+    }
+
+    #[test]
+    fn title_bar_gradient_blends_chip_color_over_canvas_bg() {
+        assert_eq!(
+            super::mix_rgb(super::CANVAS_BG, super::ACCENT, 0.0),
+            super::CANVAS_BG
+        );
+        assert_eq!(
+            super::mix_rgb(super::CANVAS_BG, super::ACCENT, 1.0),
+            super::ACCENT
+        );
+        let tinted = super::mix_rgb(super::CANVAS_BG, super::ACCENT, 0.22);
+        // 파랑 칩(`#3871E1`)을 `#26282C`에 22% 섞으면 파랑 채널이 가장 크게 올라간다.
+        assert!((tinted & 0xff) > (super::CANVAS_BG & 0xff));
+        assert!(((tinted >> 8) & 0xff) > ((super::CANVAS_BG >> 8) & 0xff));
+        let _bg = super::title_bar_project_gradient(super::ACCENT);
     }
 }
