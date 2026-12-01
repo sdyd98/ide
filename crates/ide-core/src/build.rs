@@ -67,7 +67,7 @@ pub fn find_visual_studio() -> Vec<VsInstall> {
 fn vswhere_path() -> Option<PathBuf> {
     ["ProgramFiles(x86)", "ProgramFiles"]
         .iter()
-        .filter_map(|var| std::env::var_os(var))
+        .filter_map(std::env::var_os)
         .map(|dir| {
             PathBuf::from(dir)
                 .join("Microsoft Visual Studio")
