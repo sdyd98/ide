@@ -9,7 +9,7 @@ edition = "2024"
 # 개발·검증에 쓴 Rust 버전. 이보다 낮으면 빌드 전에 바로 알려 준다.
 rust-version = "1.100"
 version = "0.0.1"
-license = "UNLICENSED"
+license = "MIT"
 publish = false
 
 [workspace.dependencies]
