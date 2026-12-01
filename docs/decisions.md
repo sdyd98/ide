@@ -38,3 +38,4 @@
 | 2026-12-01 | 1단계부터 역할 분담: Antigravity = 화면(`ide-app`), Claude = 엔진(`ide-core`, `herdr-client`). 동시에 진행, 서로 검토 | 사용자 | — |
 | 2026-12-01 | macOS 단축키도 Windows VS 키맵과 같게, Ctrl → ⌘, Alt → ⌥로만 바꾼다 | 사용자 | — |
 | 2026-12-01 | 3단계부터 `ide-core`도 tree-sitter(C 코드)를 쓴다. macOS에서 Windows 대상 교차 검사는 `herdr-client`만 하고, `ide-core`·`ide-app`은 Windows PC·CI에서 확인 | Claude | C 코드는 Windows SDK 없이 교차 컴파일 불가. 지시가 속한 함수 이름(3단계)과 심볼 색인(4단계)에 tree-sitter 필요 |
+| 2026-12-01 | 4단계 단축키는 사용자 Rider 키 구성(winbox "라이더 커스텀 키맵", 부모 Visual Studio 2022)에서 실제로 적용되는 값을 따른다. macOS는 Ctrl→⌘, Alt→⌥ | 사용자 | "키 구성은 내 Rider 구성을 확인해". 헤더↔소스가 키맵 PDF에 없었음 |

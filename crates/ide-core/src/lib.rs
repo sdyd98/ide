@@ -11,11 +11,14 @@
 //!
 //! - [`notes`]: 지시 기록, 위치 추적, 검토 지시 파일 (3단계, `docs/stage3-contract.md`)
 //!
-//! 이후 단계에서 들어갈 것: 심볼 색인(4), 빌드·오류 파싱(5).
+//! - [`symbols`]: 심볼 색인, 정의로 이동, 참조 찾기, 헤더↔소스 (4단계, `docs/stage4-contract.md`)
+//!
+//! 이후 단계에서 들어갈 것: 빌드·오류 파싱(5).
 
 pub mod buildfiles;
 pub mod notes;
 pub mod project;
 pub mod review;
+pub mod symbols;
 pub mod text;
 pub mod watch;

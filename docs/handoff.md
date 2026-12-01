@@ -4,6 +4,22 @@
 
 ---
 
+## 2026-12-01 · Claude · 4단계 약속 (`main`)
+
+### 한 일
+- `docs/stage4-contract.md`: 심볼 색인, 매크로 무시(자동 + `.ide/macros.txt`), 정의로 이동, 참조 찾기(다른 클래스 같은 이름 거르기), 구조, 헤더↔소스, 화면 할 일, 단축키.
+- `crates/ide-core/src/symbols.rs`: 타입과 함수 모양 (본문은 `stage4-engine`에서 구현, 지금은 `todo!()`).
+- 단축키는 사용자 결정으로 **사용자 Rider 키 구성**을 따른다 (`docs/decisions.md`). winbox Rider의 "라이더 커스텀 키맵"에서 읽은 값이 약속 문서 5장에 있다.
+
+### 다음 할 일
+- Antigravity: 약속 문서 4장(화면 할 일)을 `stage4-ui` 브랜치에서. 질문이나 바꿀 것은 이 문서에.
+- Claude: `stage4-engine` (`.worktrees/engine`)에서 엔진 구현.
+
+### 나중에 따로 (사용자 결정)
+- 1단계 단축키가 사용자 Rider와 다른 곳: 파일로 이동(IDE Ctrl+Shift+T / Rider Ctrl+Alt+L), 프로젝트 창(IDE Ctrl+Alt+L / Rider Alt+1), 어디서나 검색(Rider는 Ctrl+Alt+J도). 4단계에서는 바꾸지 않고, 단축키 전체 점검 때 맞춘다.
+
+---
+
 ## 2026-12-01 · Claude · Windows 실기 검사와 경로 수정 (winbox, `fix-windows-verbatim-path` 브랜치)
 
 ### 한 일
