@@ -121,7 +121,7 @@ impl AgentsPanel {
                 });
                 Load::Ready(agents)
             }
-            Err(e) => Load::Failed(e),
+            Err(e) => Load::Failed(format_herdr_error(&e)),
         };
 
         if load != self.load {
@@ -146,7 +146,8 @@ impl AgentsPanel {
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 if let Err(err) = outcome {
-                    panel.focus_notice = Some(format!("패인({pane_id}) 이동 실패: {err}"));
+                    let msg = format_herdr_error(&err.to_string());
+                    panel.focus_notice = Some(format!("패인({pane_id}) 이동 실패: {msg}"));
                     cx.notify();
                 }
             });
@@ -416,6 +417,26 @@ pub fn status_color(s: AgentStatus) -> u32 {
     }
 }
 
+/// herdr 연결·요청 오류 원문을 사용자가 이해하기 쉬운 한국어 안내로 정리한다.
+/// 특히 Windows에서 관리자 권한으로 뜬 herdr 파이프에 일반 권한으로 붙을 때 나오는
+/// `PermissionDenied` / `"For an elevated server"` 원문을 읽기 좋게 바꾼다.
+pub fn format_herdr_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("elevated") {
+        return "관리자 권한으로 뜬 herdr라 연결하지 못했어요. 같은 권한으로 IDE를 실행하거나 일반 권한 herdr를 써 주세요."
+            .to_string();
+    }
+    if lower.contains("permissiondenied")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("os error 5")
+        || raw.contains("액세스가 거부")
+    {
+        return "herdr에 연결할 권한이 없어요 (관리자 권한으로 뜬 herdr일 수 있어요).".to_string();
+    }
+    raw.to_string()
+}
+
 /// 경로의 마지막 폴더 이름. 끝의 `/`·`\\`는 무시하고, 루트(`/`, `C:\\`)면 그대로 둔다.
 pub fn last_folder(path: &str) -> String {
     let trimmed = path.trim_end_matches(['/', '\\']);
@@ -427,7 +448,7 @@ pub fn last_folder(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::last_folder;
+    use super::{format_herdr_error, last_folder};
 
     #[test]
     fn last_folder_names() {
@@ -437,5 +458,19 @@ mod tests {
         assert_eq!(last_folder("/"), "/");
         assert_eq!(last_folder(r"C:\"), r"C:\");
         assert_eq!(last_folder("C:"), "C:");
+    }
+
+    #[test]
+    fn formats_elevated_and_permission_herdr_errors() {
+        let win_elevated = r#"herdr 연결 실패: Error: Custom { kind: PermissionDenied, error: "For an elevated server, client must also be elevated" }"#;
+        let msg = format_herdr_error(win_elevated);
+        assert!(msg.contains("관리자 권한으로 뜬 herdr"));
+        assert!(!msg.contains("PermissionDenied"));
+
+        let access_denied = "herdr 연결 실패: Access is denied. (os error 5)";
+        assert!(format_herdr_error(access_denied).contains("권한이 없어요"));
+
+        let plain = "herdr를 찾지 못함: 실행 중이 아님";
+        assert_eq!(format_herdr_error(plain), plain);
     }
 }

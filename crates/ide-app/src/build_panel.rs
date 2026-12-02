@@ -478,6 +478,8 @@ impl BuildPanel {
         };
         self.live_errors = outcome.errors;
         self.live_warnings = outcome.warnings;
+        // "빌드를 멈추는 중…" 등 진행 중 안내 띠를 종료 시 비운다 (실패 직후 set_notice로 넣는 오류는 유지).
+        self.notice = None;
         let show_problems = !self.diagnostics.is_empty() || !outcome.success;
         self.run_state = BuildRunState::Finished { label, outcome };
         if show_problems && !self.diagnostics.is_empty() {

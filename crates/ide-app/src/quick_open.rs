@@ -83,6 +83,10 @@ pub enum QuickCommand {
     OpenMacroRules,
     RebuildSymbols,
     SwitchHeaderSource,
+    ShowOutgoingCalls,
+    ToggleClangd,
+    SetClangdPath,
+    RestartClangd,
     BuildSolution,
     BuildCurrentProject,
     RebuildSolution,
@@ -188,6 +192,38 @@ const QUICK_COMMANDS: &[CommandSpec] = &[
         keywords: "헤더 소스 전환 switch header source cpp h",
         icon: IconName::ArrowLeftRight,
         shortcut: Some(ShortcutId::SwitchHeaderSource),
+    },
+    CommandSpec {
+        command: QuickCommand::ShowOutgoingCalls,
+        label: "부르는 대상",
+        detail: "현재 함수가 부르는 함수 목록을 정밀 탐색(clangd)으로 보여 줘요",
+        keywords: "부르는 대상 호출 outgoing calls call hierarchy",
+        icon: IconName::PhoneOutgoing,
+        shortcut: None,
+    },
+    CommandSpec {
+        command: QuickCommand::ToggleClangd,
+        label: "정밀 탐색 켜기/끄기",
+        detail: "clangd 기반 C/C++ 정밀 탐색을 켜거나 꺼요",
+        keywords: "정밀 탐색 켜기 끄기 clangd toggle enable disable",
+        icon: IconName::Crosshair,
+        shortcut: None,
+    },
+    CommandSpec {
+        command: QuickCommand::SetClangdPath,
+        label: "clangd 경로 지정…",
+        detail: "직접 설치한 clangd 실행 파일 경로를 지정해요",
+        keywords: "clangd 경로 지정 path binary executable",
+        icon: IconName::FolderOpen,
+        shortcut: None,
+    },
+    CommandSpec {
+        command: QuickCommand::RestartClangd,
+        label: "정밀 탐색 다시 시작",
+        detail: "컴파일 명령을 다시 만들고 clangd를 재시작해요",
+        keywords: "정밀 탐색 다시 시작 clangd restart compdb",
+        icon: IconName::RefreshCw,
+        shortcut: None,
     },
 ];
 
@@ -862,6 +898,7 @@ impl Render for QuickOpenModal {
             .id("quick-open-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x00000066))
             .flex()
             .justify_center()
@@ -884,6 +921,7 @@ impl Render for QuickOpenModal {
                     .border_color(rgb(SELECTED_BG))
                     .rounded(px(8.))
                     .shadow_lg()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -1194,6 +1232,27 @@ mod tests {
             folder
                 .iter()
                 .any(|(c, _)| c.command == QuickCommand::OpenFolder)
+        );
+
+        assert!(
+            filter_commands("부르는 대상")
+                .iter()
+                .any(|(c, _)| c.command == QuickCommand::ShowOutgoingCalls)
+        );
+        assert!(
+            filter_commands("정밀 탐색 켜기")
+                .iter()
+                .any(|(c, _)| c.command == QuickCommand::ToggleClangd)
+        );
+        assert!(
+            filter_commands("clangd 경로")
+                .iter()
+                .any(|(c, _)| c.command == QuickCommand::SetClangdPath)
+        );
+        assert!(
+            filter_commands("정밀 탐색 다시 시작")
+                .iter()
+                .any(|(c, _)| c.command == QuickCommand::RestartClangd)
         );
     }
 

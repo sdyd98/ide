@@ -8,6 +8,7 @@ mod agents;
 mod build_diagnostics;
 mod build_panel;
 mod changes_panel;
+mod clangd_ui;
 mod editor;
 mod editor_folding;
 mod find_panel;
@@ -43,6 +44,11 @@ use ide_core::build::{
     Diagnostic as BuildDiagnostic, VsInstall,
 };
 use ide_core::buildfiles::{self, BuildFileIssue};
+use ide_core::clangd::{
+    self, AskError, CallDir, Clangd, ClangdBinary, ClangdConfig, ClangdEvent, ClangdSettings,
+    DOWNLOAD_MB, FileState,
+};
+use ide_core::compdb::{self, CdbReport, CdbRequest};
 use ide_core::notes::{Note, NoteStatus, NoteStore, PreparedSend};
 use ide_core::project::{FileIndex, Project};
 use ide_core::recent::{RecentEntry, RecentList};
@@ -57,6 +63,10 @@ use ide_core::watch::{FileEvent, ProjectWatcher};
 use agents::{AgentsPanel, AgentsPanelEvent};
 use build_panel::{BuildPanel, BuildPanelEvent, BuildSetupBanner, format_diagnostic_note_text};
 use changes_panel::{ChangesPanel, ChangesPanelEvent, default_diff_options};
+use clangd_ui::{
+    ClangdPhase, MissingIncludesState, format_failed_projects_notice, status_bar_view,
+    top_prefetch_paths_from_calls, top_prefetch_paths_from_usages,
+};
 use editor::{ActiveTabStatus, EditorWorkspace, EditorWorkspaceEvent};
 use find_panel::{FindPanel, FindPanelEvent, FindViewMode};
 use keymap::{
@@ -64,8 +74,8 @@ use keymap::{
     DoubleShiftTracker, FileStructurePopup, FindUsages, FocusEditor, GoToClass, GoToDefinition,
     GoToFile, GoToSymbol, LocateCurrentFile, NavigateBack, NavigateForward, NextBuildError,
     OpenFolder, OpenMacroRules, OpenProject, PrevBuildError, RebuildSolution, RecentFiles,
-    SaveFile, SearchEverywhere, ShortcutId, ShowIncomingCalls, ShowUsages, SwitchHeaderSource,
-    ToggleBuildPanel, ToggleFindPanel, ToggleProblemsPanel, ToggleProjectPanel,
+    SaveFile, SearchEverywhere, ShortcutId, ShowIncomingCalls, ShowOutgoingCalls, ShowUsages,
+    SwitchHeaderSource, ToggleBuildPanel, ToggleFindPanel, ToggleProblemsPanel, ToggleProjectPanel,
     ToggleStructurePanel,
 };
 use nav_history::{NavHistory, NavLocation};
@@ -94,6 +104,7 @@ gpui_kit::assets::icon_assets!(
         Columns2,
         Crosshair,
         Diamond,
+        Download,
         FileCode,
         FileDiff,
         FileMinus,
@@ -111,6 +122,7 @@ gpui_kit::assets::icon_assets!(
         Package,
         Pencil,
         PhoneIncoming,
+        PhoneOutgoing,
         Play,
         Rows2,
         Save,
@@ -225,6 +237,18 @@ struct BreadcrumbItem {
     target: BreadcrumbTarget,
 }
 
+/// 저장하지 않은 편집이 있을 때 창 안에 띄우는 한국어 종료 확인 모달 상태.
+/// Windows 기본 `TaskDialogIndirect`의 영어 `"Warning"` 제목을 피하고
+/// macOS·Windows 모두에서 같은 한국어 `"종료 확인"` 대화 상자를 보여 준다.
+struct CloseConfirmState {
+    focus_handle: FocusHandle,
+    dirty_names: Vec<String>,
+    /// 0: 모두 저장하고 종료, 1: 저장하지 않고 종료, 2: 취소.
+    selected_button: usize,
+    /// `[모두 저장하고 종료]` 선택 후 백그라운드 저장이 진행 중인지 여부.
+    saving: bool,
+}
+
 /// 에이전트가 작업 중일 때 IDE 안에 잠시 담아 두는 전송 대기 항목.
 struct QueuedSend {
     pane_id: String,
@@ -318,6 +342,37 @@ struct Workbench {
     find_panel_generation: u64,
     /// 커서 옆 사용처 팝업(`⇧⌥F`) 비동기 `usages_in` 세대.
     usages_popup_generation: u64,
+    /// 사용처 팝업에 `clangd` 정확 답이 이미 적용되었는지 여부 (SymbolIndex보다 먼저 도착할 때 대비).
+    usages_popup_exact_ready: bool,
+    /// 6단계 정밀 탐색(clangd) 프로세스 핸들.
+    clangd: Option<Clangd>,
+    /// 6단계 정밀 탐색 현재 상태 (상태바·팝오버·질의 가드용).
+    clangd_phase: ClangdPhase,
+    /// 6단계 정밀 탐색 설정 (`clangd.json`).
+    clangd_settings: ClangdSettings,
+    /// 감지된 `clangd` 실행 파일·버전 정보 (상태바 툴팁용).
+    clangd_binary: Option<ClangdBinary>,
+    /// 마지막으로 만든 `compile_commands.json` 보고서 (출처·파일 수·실패 프로젝트).
+    clangd_cdb: Option<CdbReport>,
+    /// clangd 시작·재시작 세대 (오래된 백그라운드 결과 무시용).
+    clangd_generation: u64,
+    /// 상태바 "정밀 탐색 꺼짐" 클릭 시 열리는 팝오버 열림 여부.
+    clangd_popover_open: bool,
+    /// `compdb::affects_commands` 파일 변경 또는 빌드 구성 변경 시 300ms 디바운스 재시작 예약 여부.
+    clangd_restart_pending: bool,
+    /// 현재 열린 프로젝트에 대해 초기 clangd 시작 파이프라인을 탔는지 여부.
+    clangd_started_for_project: bool,
+    /// 현재 열린 프로젝트의 초기 솔루션 로드가 끝났는지 여부 (솔루션+VS 확인 후 compdb 생성).
+    solution_loaded_for_clangd: bool,
+    /// 편집 뒤 300ms 묶어 `Clangd::did_change`를 보낼 C/C++ 파일 절대 경로 집합.
+    pending_clangd_sync: HashSet<PathBuf>,
+    clangd_sync_pending: bool,
+    /// 마지막으로 헤더↔소스 짝 `prefetch`를 수행한 활성 파일 경로.
+    last_prefetched_active: Option<PathBuf>,
+    /// 파일별 못 찾은 생성 헤더 배너와 닫기 기억 상태.
+    clangd_missing_includes: MissingIncludesState,
+    _clangd_event_task: Option<Task<()>>,
+    _clangd_download_task: Option<Task<()>>,
     /// 뒤로/앞으로 탐색 위치 기록 (4단계 8번).
     nav_history: NavHistory,
     /// 검토 기준점 그림자 저장소 (2단계).
@@ -341,6 +396,8 @@ struct Workbench {
     status_notice_generation: u64,
     /// 저장하지 않은 편집 종료 확인 대화 상자가 열려 있거나 저장 중인지 여부 (재진입 방지).
     confirming_close: bool,
+    /// 저장하지 않은 편집 종료 확인 모달 상태 (`Some`이면 화면 최상단에 표시).
+    close_confirm: Option<CloseConfirmState>,
     /// 사용자가 종료를 확인한 뒤 창 닫기/종료를 바로 허용할지 여부.
     allow_close_confirmed: bool,
     double_shift: DoubleShiftTracker,
@@ -390,6 +447,7 @@ impl Workbench {
                         panel.set_selected_path(active_diff.as_deref(), cx);
                     });
                     this.sync_structure_for_active_tab(cx);
+                    this.prefetch_counterparts_for_active_tab(cx);
                     cx.notify();
                 }
                 EditorWorkspaceEvent::DiffOptionsChanged(options) => {
@@ -448,6 +506,7 @@ impl Workbench {
                 EditorWorkspaceEvent::FindUsagesForSymbol(sym) => {
                     this.run_usages_for_symbol(
                         sym.clone(),
+                        None,
                         UsageFollowUp::FindPanelUsages,
                         None,
                         window,
@@ -482,6 +541,30 @@ impl Workbench {
                 EditorWorkspaceEvent::OpenFileFailed(msg) => {
                     this.set_transient_notice(msg.clone(), cx);
                 }
+                EditorWorkspaceEvent::FileBufferSynced { path, text } => {
+                    this.pending_clangd_sync.remove(path);
+                    if let Some(clangd) = &this.clangd {
+                        clangd.did_change(path, text);
+                    }
+                    this.prefetch_counterparts_for_active_tab(cx);
+                }
+                EditorWorkspaceEvent::FileBufferEdited(path) => {
+                    this.schedule_clangd_file_sync(path.clone(), cx);
+                }
+                EditorWorkspaceEvent::FileClosed(path) => {
+                    this.pending_clangd_sync.remove(path);
+                    if let Some(clangd) = &this.clangd {
+                        clangd.did_close(path);
+                    }
+                }
+                EditorWorkspaceEvent::TriggerSolutionBuild => {
+                    this.trigger_build(BuildAction::Build, false, cx);
+                }
+                EditorWorkspaceEvent::DismissMissingIncludes { key, includes } => {
+                    this.clangd_missing_includes
+                        .dismiss(key.clone(), includes.clone());
+                    this.sync_missing_includes_to_editor(cx);
+                }
             },
         ));
         // 구조 도구 창 이벤트 처리 (4단계).
@@ -495,6 +578,7 @@ impl Workbench {
                 StructurePanelEvent::FindUsages(sym) => {
                     this.run_usages_for_symbol(
                         sym.clone(),
+                        None,
                         UsageFollowUp::FindPanelUsages,
                         None,
                         window,
@@ -506,7 +590,7 @@ impl Workbench {
                 }
             },
         ));
-        // 찾기 도구 창 이벤트 처리 (4단계 + 참조 찾기 범위).
+        // 찾기 도구 창 이벤트 처리 (4단계 + 참조 찾기 범위 + 6단계 부르는 대상·정밀 탐색).
         subscriptions.push(cx.subscribe_in(
             &find_panel,
             window,
@@ -514,20 +598,41 @@ impl Workbench {
                 FindPanelEvent::JumpTo { path, line, col } => {
                     this.navigate_to_location(path.clone(), *line, *col, true, window, cx);
                 }
-                FindPanelEvent::Refresh(sym) => {
-                    let follow_up = match this.find_panel.read(cx).mode() {
-                        FindViewMode::Usages => UsageFollowUp::FindPanelUsages,
-                        FindViewMode::IncomingCalls => UsageFollowUp::IncomingCalls,
-                    };
-                    this.run_usages_for_symbol(sym.clone(), follow_up, None, window, cx);
+                FindPanelEvent::Refresh {
+                    target,
+                    mode,
+                    query_pos,
+                } => {
+                    let follow_up = follow_up_for_find_mode(*mode);
+                    this.run_usages_for_symbol(
+                        target.clone(),
+                        query_pos.clone(),
+                        follow_up,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
-                FindPanelEvent::ScopeChanged(target) => {
+                FindPanelEvent::ScopeChanged {
+                    target,
+                    mode,
+                    query_pos,
+                }
+                | FindPanelEvent::ModeChanged {
+                    target,
+                    mode,
+                    query_pos,
+                } => {
                     if let Some(sym) = target {
-                        let follow_up = match this.find_panel.read(cx).mode() {
-                            FindViewMode::Usages => UsageFollowUp::FindPanelUsages,
-                            FindViewMode::IncomingCalls => UsageFollowUp::IncomingCalls,
-                        };
-                        this.run_usages_for_symbol(sym.clone(), follow_up, None, window, cx);
+                        let follow_up = follow_up_for_find_mode(*mode);
+                        this.run_usages_for_symbol(
+                            sym.clone(),
+                            query_pos.clone(),
+                            follow_up,
+                            None,
+                            window,
+                            cx,
+                        );
                     }
                 }
             },
@@ -718,6 +823,23 @@ impl Workbench {
             goto_generation: 0,
             find_panel_generation: 0,
             usages_popup_generation: 0,
+            usages_popup_exact_ready: false,
+            clangd: None,
+            clangd_phase: ClangdPhase::NoProject,
+            clangd_settings: ClangdSettings::default(),
+            clangd_binary: None,
+            clangd_cdb: None,
+            clangd_generation: 0,
+            clangd_popover_open: false,
+            clangd_restart_pending: false,
+            clangd_started_for_project: false,
+            solution_loaded_for_clangd: false,
+            pending_clangd_sync: HashSet::new(),
+            clangd_sync_pending: false,
+            last_prefetched_active: None,
+            clangd_missing_includes: MissingIncludesState::default(),
+            _clangd_event_task: None,
+            _clangd_download_task: None,
             nav_history: NavHistory::new(),
             review_repo: None,
             changeset: None,
@@ -733,6 +855,7 @@ impl Workbench {
             status_notice: None,
             status_notice_generation: 0,
             confirming_close: false,
+            close_confirm: None,
             allow_close_confirmed: false,
             double_shift: DoubleShiftTracker::new(),
             _subscriptions: subscriptions,
@@ -773,7 +896,14 @@ impl Workbench {
             self.confirming_close,
             dirty_names.len(),
         ) {
-            CloseDecision::CloseNow => true,
+            CloseDecision::CloseNow => {
+                if !self.allow_close_confirmed && self.clangd.is_some() {
+                    self.quit_gracefully(cx);
+                    false
+                } else {
+                    true
+                }
+            }
             CloseDecision::IgnoreAlreadyConfirming => false,
             CloseDecision::Prompt => {
                 self.prompt_close_with_unsaved(dirty_names, window, cx);
@@ -791,11 +921,35 @@ impl Workbench {
             self.confirming_close,
             dirty_names.len(),
         ) {
-            CloseDecision::CloseNow => cx.quit(),
+            CloseDecision::CloseNow => self.quit_gracefully(cx),
             CloseDecision::IgnoreAlreadyConfirming => {}
             CloseDecision::Prompt => {
                 self.prompt_close_with_unsaved(dirty_names, window, cx);
             }
+        }
+    }
+
+    /// 실행 중인 `clangd` 프로세스가 남지 않도록 백그라운드에서 정리한 뒤 앱을 종료한다.
+    fn quit_gracefully(&mut self, cx: &mut Context<Self>) {
+        self.close_confirm = None;
+        self.allow_close_confirmed = true;
+        self.confirming_close = false;
+        self.clangd_generation = self.clangd_generation.wrapping_add(1);
+        self._clangd_event_task = None;
+        self._clangd_download_task = None;
+        let clangd = self.clangd.take();
+        if let Some(c) = clangd {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        c.stop();
+                    })
+                    .await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        } else {
+            cx.quit();
         }
     }
 
@@ -815,99 +969,346 @@ impl Workbench {
         if self.confirming_close {
             return;
         }
+        self.toolbar_dropdown = None;
+        self.clangd_popover_open = false;
+        self.close_quick_open(window, cx);
+        self.close_symbol_popup(window, cx);
         self.confirming_close = true;
-        let (message, detail) = format_unsaved_prompt(&dirty_names);
-        let answers = [
-            PromptButton::ok("모두 저장하고 종료"),
-            PromptButton::new("저장하지 않고 종료"),
-            PromptButton::cancel("취소"),
-        ];
-        let prompt_rx = window.prompt(PromptLevel::Warning, &message, Some(&detail), &answers, cx);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        self.close_confirm = Some(CloseConfirmState {
+            focus_handle,
+            dirty_names,
+            selected_button: 0,
+            saving: false,
+        });
+        cx.notify();
+    }
+
+    /// 종료 확인 모달의 `[취소]` / `Esc` 처리.
+    fn cancel_close_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm.as_ref().is_some_and(|c| c.saving) {
+            return;
+        }
+        self.close_confirm = None;
+        self.confirming_close = false;
+        let target = self.default_focus_handle(cx);
+        window.focus(&target, cx);
+        cx.notify();
+    }
+
+    /// 종료 확인 모달의 `[저장하지 않고 종료]` 처리.
+    fn confirm_close_without_saving(&mut self, cx: &mut Context<Self>) {
+        if self.close_confirm.as_ref().is_some_and(|c| c.saving) {
+            return;
+        }
+        self.quit_gracefully(cx);
+    }
+
+    /// 종료 확인 모달의 `[모두 저장하고 종료]` 처리 (기존 백그라운드 저장 경로 사용).
+    fn confirm_save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.close_confirm.as_mut() else {
+            return;
+        };
+        if confirm.saving {
+            return;
+        }
+        confirm.saving = true;
+        self.status_notice_generation = self.status_notice_generation.wrapping_add(1);
+        self.status_notice = Some("저장하는 중…".into());
+        let save_jobs = self
+            .editor
+            .update(cx, |ed, cx| ed.collect_dirty_save_jobs(cx));
+        cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let choice = prompt_rx.await;
-            match choice {
-                // 0: 모두 저장하고 종료
-                Ok(0) => {
-                    let save_jobs = this
-                        .update(cx, |wb, cx| {
-                            wb.status_notice_generation =
-                                wb.status_notice_generation.wrapping_add(1);
-                            wb.status_notice = Some("저장하는 중…".into());
-                            cx.notify();
-                            wb.editor
-                                .update(cx, |ed, cx| ed.collect_dirty_save_jobs(cx))
-                        })
-                        .unwrap_or_default();
-
-                    let results = if save_jobs.is_empty() {
-                        Vec::new()
-                    } else {
-                        cx.background_executor()
-                            .spawn(async move {
-                                save_jobs
-                                    .into_iter()
-                                    .map(|job| {
-                                        let res = text::save(&job.path, &job.content, &job.format)
-                                            .map_err(|e| e.to_string());
-                                        (job.path, res)
-                                    })
-                                    .collect::<Vec<_>>()
+            let results = if save_jobs.is_empty() {
+                Vec::new()
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        save_jobs
+                            .into_iter()
+                            .map(|job| {
+                                let res = text::save(&job.path, &job.content, &job.format)
+                                    .map_err(|e| e.to_string());
+                                (job.path, res)
                             })
-                            .await
-                    };
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+            };
 
-                    let _ = this.update(cx, |wb, cx| {
-                        let errs = if results.is_empty() {
-                            Vec::new()
-                        } else {
-                            wb.editor
-                                .update(cx, |ed, cx| ed.finish_dirty_save_jobs(results, cx))
-                        };
-                        if !errs.is_empty() {
-                            wb.confirming_close = false;
-                            wb.status_notice_generation =
-                                wb.status_notice_generation.wrapping_add(1);
-                            wb.status_notice = Some(format!(
-                                "저장에 실패해 종료하지 않았어요: {}",
-                                errs.join(", ")
-                            ));
-                            cx.notify();
-                            return;
-                        }
-                        if !wb.editor.read(cx).dirty_file_names().is_empty() {
-                            wb.confirming_close = false;
-                            wb.status_notice_generation =
-                                wb.status_notice_generation.wrapping_add(1);
-                            wb.status_notice = Some(
-                                "아직 저장되지 않은 편집이 남아 있어 종료하지 않았어요".into(),
-                            );
-                            cx.notify();
-                            return;
-                        }
-                        wb.allow_close_confirmed = true;
-                        wb.confirming_close = false;
-                        cx.quit();
-                    });
+            let _ = this.update_in(cx, |wb, window, cx| {
+                let errs = if results.is_empty() {
+                    Vec::new()
+                } else {
+                    wb.editor
+                        .update(cx, |ed, cx| ed.finish_dirty_save_jobs(results, cx))
+                };
+                if !errs.is_empty() {
+                    wb.close_confirm = None;
+                    wb.confirming_close = false;
+                    wb.status_notice_generation = wb.status_notice_generation.wrapping_add(1);
+                    wb.status_notice = Some(format!(
+                        "저장에 실패해 종료하지 않았어요: {}",
+                        errs.join(", ")
+                    ));
+                    let target = wb.default_focus_handle(cx);
+                    window.focus(&target, cx);
+                    cx.notify();
+                    return;
                 }
-                // 1: 저장하지 않고 종료
-                Ok(1) => {
-                    let _ = this.update(cx, |wb, cx| {
-                        wb.allow_close_confirmed = true;
-                        wb.confirming_close = false;
-                        cx.quit();
-                    });
+                if !wb.editor.read(cx).dirty_file_names().is_empty() {
+                    wb.close_confirm = None;
+                    wb.confirming_close = false;
+                    wb.status_notice_generation = wb.status_notice_generation.wrapping_add(1);
+                    wb.status_notice =
+                        Some("아직 저장되지 않은 편집이 남아 있어 종료하지 않았어요".into());
+                    let target = wb.default_focus_handle(cx);
+                    window.focus(&target, cx);
+                    cx.notify();
+                    return;
                 }
-                // 2: 취소 또는 대화 상자 닫힘
-                _ => {
-                    let _ = this.update(cx, |wb, cx| {
-                        wb.confirming_close = false;
-                        cx.notify();
-                    });
-                }
-            }
+                wb.quit_gracefully(cx);
+            });
         })
         .detach();
+    }
+
+    /// 종료 확인 모달 오버레이 (`Some`이면 창 중앙에 한국어 `"종료 확인"` 카드를 띄운다).
+    fn close_confirm_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let confirm = self.close_confirm.as_ref()?;
+        let (message, detail) = format_unsaved_prompt(&confirm.dirty_names);
+        let selected = confirm.selected_button;
+        let saving = confirm.saving;
+
+        Some(
+            div()
+                .id("close-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000080))
+                .flex()
+                .items_center()
+                .justify_center()
+                .track_focus(&confirm.focus_handle)
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let Some(c) = this.close_confirm.as_mut() else {
+                        return;
+                    };
+                    if c.saving {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "escape" => {
+                            cx.stop_propagation();
+                            this.cancel_close_confirm(window, cx);
+                        }
+                        "enter" => {
+                            cx.stop_propagation();
+                            match c.selected_button {
+                                0 => this.confirm_save_and_close(window, cx),
+                                1 => this.confirm_close_without_saving(cx),
+                                _ => this.cancel_close_confirm(window, cx),
+                            }
+                        }
+                        "tab" => {
+                            cx.stop_propagation();
+                            if event.keystroke.modifiers.shift {
+                                c.selected_button = (c.selected_button + 2) % 3;
+                            } else {
+                                c.selected_button = (c.selected_button + 1) % 3;
+                            }
+                            cx.notify();
+                        }
+                        "right" => {
+                            cx.stop_propagation();
+                            c.selected_button = (c.selected_button + 1) % 3;
+                            cx.notify();
+                        }
+                        "left" => {
+                            cx.stop_propagation();
+                            c.selected_button = (c.selected_button + 2) % 3;
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.cancel_close_confirm(window, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .id("close-confirm-card")
+                        .w(px(440.))
+                        .bg(rgb(SURFACE_BG))
+                        .border_1()
+                        .border_color(rgb(SELECTED_BG))
+                        .rounded(px(10.))
+                        .shadow_lg()
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .px_4()
+                                .py_3()
+                                .border_b_1()
+                                .border_color(rgb(SEAM))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size_4()
+                                        .text_color(rgb(WARNING)),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .child("종료 확인"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_4()
+                                .py_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .child(message),
+                                )
+                                .child(
+                                    div()
+                                        .p_2p5()
+                                        .rounded(px(6.))
+                                        .bg(rgb(EDITOR_BG))
+                                        .border_1()
+                                        .border_color(rgb(SEAM))
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(MUTED))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(
+                                            detail.lines().map(|line| {
+                                                div().truncate().child(line.to_string())
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_4()
+                                .py_3()
+                                .border_t_1()
+                                .border_color(rgb(SEAM))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("close-confirm-cancel")
+                                        .h(px(30.))
+                                        .px_3()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(if selected == 2 {
+                                            ACCENT
+                                        } else {
+                                            SEAM
+                                        }))
+                                        .bg(rgb(EDITOR_BG))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(if saving { SUBTLE } else { TEXT }))
+                                        .when(!saving, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(rgb(HOVER_BG)))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cancel_close_confirm(window, cx);
+                                                }))
+                                        })
+                                        .child("취소"),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-confirm-discard")
+                                        .h(px(30.))
+                                        .px_3()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(if selected == 1 {
+                                            WARNING
+                                        } else {
+                                            SEAM
+                                        }))
+                                        .bg(rgb(WARNING_BG))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(if saving { SUBTLE } else { WARNING }))
+                                        .when(!saving, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(rgb(WARNING_BG_HOVER)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_close_without_saving(cx);
+                                                }))
+                                        })
+                                        .child("저장하지 않고 종료"),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-confirm-save")
+                                        .h(px(30.))
+                                        .px_3()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(if selected == 0 {
+                                            0x93c5fd
+                                        } else {
+                                            ACCENT
+                                        }))
+                                        .bg(rgb(ACCENT))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(FONT_SMALL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .when(!saving, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.confirm_save_and_close(window, cx);
+                                                }))
+                                        })
+                                        .child(if saving {
+                                            "저장하는 중…"
+                                        } else {
+                                            "모두 저장하고 종료"
+                                        }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 앱 시작 시 최근 목록을 백그라운드에서 읽는다. 인자 없이 켰으면 존재하는 첫 항목을 바로 연다.
@@ -1235,6 +1636,19 @@ impl Workbench {
         self.goto_generation = self.goto_generation.wrapping_add(1);
         self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
         self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+        self.usages_popup_exact_ready = false;
+        self.stop_clangd_process(cx);
+        self.clangd_phase = ClangdPhase::Starting;
+        self.clangd_binary = None;
+        self.clangd_cdb = None;
+        self.clangd_popover_open = false;
+        self.clangd_restart_pending = false;
+        self.clangd_started_for_project = false;
+        self.solution_loaded_for_clangd = false;
+        self.pending_clangd_sync.clear();
+        self.clangd_sync_pending = false;
+        self.last_prefetched_active = None;
+        self.clangd_missing_includes.clear_all();
         self.nav_history.clear();
         self.review_repo = None;
         self.changeset = None;
@@ -1395,6 +1809,13 @@ impl Workbench {
                     wb.project_panel.update(cx, |panel, cx| {
                         panel.set_solution(None, Vec::new(), HashSet::new(), initial_load, cx);
                     });
+                }
+                wb.solution_loaded_for_clangd = true;
+                if !wb.clangd_started_for_project {
+                    wb.maybe_start_clangd_when_ready(cx);
+                } else {
+                    // 솔루션 전환 또는 솔루션 파일 재로드 시 컴파일 명령을 다시 만들고 clangd를 재시작한다.
+                    wb.schedule_clangd_restart(cx);
                 }
                 cx.notify();
             });
@@ -1812,9 +2233,10 @@ impl Workbench {
                     }
                     Err(e) => {
                         eprintln!("[ide] 지시 전송 실패({agent_label} / {pane_id}): {e}");
+                        let friendly = agents::format_herdr_error(&e.to_string());
                         wb.revert_notes_to_draft(
                             note_ids,
-                            format!("전송 실패: {e} (상태를 '작성 중'으로 되돌렸어요)"),
+                            format!("전송 실패: {friendly} (상태를 '작성 중'으로 되돌렸어요)"),
                             true,
                             cx,
                         );
@@ -2321,6 +2743,7 @@ impl Workbench {
                 let arc = Arc::new(index);
                 wb.file_index = Some(Arc::clone(&arc));
                 wb.indexing = false;
+                wb.prefetch_counterparts_for_active_tab(cx);
                 if let Some(modal) = &wb.quick_open {
                     modal.update(cx, |m, cx| m.set_index(arc, cx));
                 }
@@ -2430,6 +2853,8 @@ impl Workbench {
         let mut needs_rescan = false;
         let mut needs_solution_reload = false;
         let mut needs_branch_refresh = false;
+        let mut needs_build_settings_reload = false;
+        let mut needs_compdb_restart = false;
 
         for event in events {
             let event_path = match &event {
@@ -2439,6 +2864,12 @@ impl Workbench {
             };
             if is_solution_related_path(event_path) {
                 needs_solution_reload = true;
+            }
+            if is_build_settings_path(&project_tree::resolve_path(root, event_path), root) {
+                needs_build_settings_reload = true;
+            }
+            if compdb::affects_commands(event_path) {
+                needs_compdb_restart = true;
             }
             if is_git_head_path(event_path) {
                 needs_branch_refresh = true;
@@ -2515,8 +2946,12 @@ impl Workbench {
         if needs_rescan {
             self.schedule_file_rescan(cx);
         }
-        if needs_solution_reload {
+        if needs_build_settings_reload {
+            self.reload_build_settings(true, cx);
+        } else if needs_solution_reload {
             self.schedule_solution_reload(cx);
+        } else if needs_compdb_restart {
+            self.schedule_clangd_restart(cx);
         }
         if needs_branch_refresh {
             self.refresh_git_branch(cx);
@@ -2723,7 +3158,7 @@ impl Workbench {
             return;
         }
         if is_build_settings_path(&saved_abs_path, project.root()) {
-            self.reload_build_settings(cx);
+            self.reload_build_settings(false, cx);
             return;
         }
         if let Ok(rel) = saved_abs_path.strip_prefix(project.root())
@@ -2774,6 +3209,698 @@ impl Workbench {
         self.start_symbol_index(project, project_gen, cx);
     }
 
+    // ───────────────────────────── 6단계 정밀 탐색 (clangd) ─────────────────────────────
+
+    /// 현재 실행 중인 `clangd` 프로세스를 백그라운드에서 멈추고 내부 핸들을 비운다.
+    fn stop_clangd_process(&mut self, cx: &mut Context<Self>) {
+        self.clangd_generation = self.clangd_generation.wrapping_add(1);
+        self._clangd_event_task = None;
+        self._clangd_download_task = None;
+        self.clangd_restart_pending = false;
+        if let Some(old) = self.clangd.take() {
+            cx.background_executor()
+                .spawn(async move {
+                    old.stop();
+                })
+                .detach();
+        }
+    }
+
+    /// 솔루션 로드와 VS 탐색이 모두 끝난 시점에 현재 프로젝트의 정밀 탐색을 시작한다.
+    fn maybe_start_clangd_when_ready(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_none()
+            || !self.solution_loaded_for_clangd
+            || !self.vs_scanned
+            || self.clangd_started_for_project
+        {
+            return;
+        }
+        self.clangd_started_for_project = true;
+        self.launch_clangd(cx);
+    }
+
+    /// 현재 선택된 구성·도구 집합이 반영된 `BuildSettings` 복사본을 만든다 (`compdb::generate` 입력).
+    fn effective_build_settings_for_compdb(&self) -> BuildSettings {
+        let mut settings = self.build_settings.clone();
+        if self.selected_configuration.is_some() {
+            settings.configuration = self.selected_configuration.clone();
+        }
+        settings
+    }
+
+    /// 백그라운드에서 `ClangdSettings::load` → `clangd::find` → `compdb::generate` → `Clangd::start`를 실행한다.
+    fn launch_clangd(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            self.clangd_phase = ClangdPhase::NoProject;
+            cx.notify();
+            return;
+        };
+        let old_clangd = self.clangd.take();
+        self._clangd_event_task = None;
+        self.clangd_restart_pending = false;
+        self.clangd_popover_open = false;
+        self.clangd_missing_includes.clear_active();
+        self.sync_missing_includes_to_editor(cx);
+
+        self.clangd_generation = self.clangd_generation.wrapping_add(1);
+        let clangd_gen = self.clangd_generation;
+        let project_gen = self.project_generation;
+        self.clangd_phase = ClangdPhase::Starting;
+        cx.notify();
+
+        let solution = self.solution.clone();
+        let vs = select_vs_for_build(
+            &self.vs_installs,
+            &self.required_toolsets,
+            self.build_settings.toolset_override.as_deref(),
+        )
+        .cloned();
+        let build_settings = self.effective_build_settings_for_compdb();
+
+        enum LaunchOutcome {
+            Disabled(ClangdSettings),
+            MissingBinary(ClangdSettings),
+            CompdbFailed {
+                settings: ClangdSettings,
+                binary: ClangdBinary,
+                error: String,
+            },
+            StartFailed {
+                settings: ClangdSettings,
+                binary: ClangdBinary,
+                cdb: CdbReport,
+                error: String,
+            },
+            Started {
+                settings: ClangdSettings,
+                binary: ClangdBinary,
+                cdb: CdbReport,
+                clangd: Clangd,
+                rx: watch_bridge::EventReceiver<ClangdEvent>,
+            },
+        }
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(old) = old_clangd {
+                        old.stop();
+                    }
+                    let settings = ClangdSettings::load();
+                    if settings.disabled {
+                        return LaunchOutcome::Disabled(settings);
+                    }
+                    let Some(binary) = clangd::find(&settings) else {
+                        return LaunchOutcome::MissingBinary(settings);
+                    };
+                    let req = CdbRequest {
+                        root: &root,
+                        solution: solution.as_ref(),
+                        vs: vs.as_ref(),
+                        settings: &build_settings,
+                    };
+                    let cdb = match compdb::generate(&req) {
+                        Ok(report) => report,
+                        Err(err) => {
+                            return LaunchOutcome::CompdbFailed {
+                                settings,
+                                binary,
+                                error: err.to_string(),
+                            };
+                        }
+                    };
+                    let (tx, rx) = watch_bridge::channel::<ClangdEvent>();
+                    let cfg = ClangdConfig {
+                        binary: binary.clone(),
+                        root: root.clone(),
+                        cdb: cdb.clone(),
+                    };
+                    match Clangd::start(cfg, move |ev| {
+                        tx.send(ev);
+                    }) {
+                        Ok(clangd) => LaunchOutcome::Started {
+                            settings,
+                            binary,
+                            cdb,
+                            clangd,
+                            rx,
+                        },
+                        Err(err) => LaunchOutcome::StartFailed {
+                            settings,
+                            binary,
+                            cdb,
+                            error: err.to_string(),
+                        },
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen || wb.clangd_generation != clangd_gen {
+                    if let LaunchOutcome::Started { clangd, .. } = outcome {
+                        cx.background_executor()
+                            .spawn(async move { clangd.stop() })
+                            .detach();
+                    }
+                    return;
+                }
+                match outcome {
+                    LaunchOutcome::Disabled(settings) => {
+                        wb.clangd_settings = settings;
+                        wb.clangd_binary = None;
+                        wb.clangd_cdb = None;
+                        wb.clangd_phase = ClangdPhase::Disabled;
+                    }
+                    LaunchOutcome::MissingBinary(settings) => {
+                        wb.clangd_settings = settings;
+                        wb.clangd_binary = None;
+                        wb.clangd_cdb = None;
+                        wb.clangd_phase = ClangdPhase::MissingBinary;
+                    }
+                    LaunchOutcome::CompdbFailed {
+                        settings,
+                        binary,
+                        error,
+                    } => {
+                        eprintln!("[ide] compile_commands.json 생성 실패: {error}");
+                        wb.clangd_settings = settings;
+                        wb.clangd_binary = Some(binary);
+                        wb.clangd_cdb = None;
+                        let msg = format!("컴파일 명령을 만들지 못했어요: {error}");
+                        wb.clangd_phase = ClangdPhase::Failed(msg.clone());
+                        wb.set_transient_notice(msg, cx);
+                    }
+                    LaunchOutcome::StartFailed {
+                        settings,
+                        binary,
+                        cdb,
+                        error,
+                    } => {
+                        eprintln!("[ide] clangd 시작 실패: {error}");
+                        wb.clangd_settings = settings;
+                        wb.clangd_binary = Some(binary);
+                        wb.clangd_cdb = Some(cdb);
+                        let msg = format!("clangd를 시작하지 못했어요: {error}");
+                        wb.clangd_phase = ClangdPhase::Failed(msg.clone());
+                        wb.set_transient_notice(msg, cx);
+                    }
+                    LaunchOutcome::Started {
+                        settings,
+                        binary,
+                        cdb,
+                        clangd,
+                        rx,
+                    } => {
+                        eprintln!(
+                            "[ide] clangd 시작: {} · {} ({}개 파일)",
+                            binary.version.trim(),
+                            cdb.source.label(),
+                            cdb.file_count
+                        );
+                        if let Some(notice) = format_failed_projects_notice(&cdb.failed_projects) {
+                            wb.set_transient_notice(notice, cx);
+                        }
+                        wb.clangd_settings = settings;
+                        wb.clangd_binary = Some(binary);
+                        wb.clangd_cdb = Some(cdb);
+                        wb.clangd = Some(clangd.clone());
+                        wb.clangd_phase = ClangdPhase::Starting;
+                        // 이미 열려 있는 C/C++ 탭들을 모두 clangd에 동기화한다.
+                        for (path, text) in wb.editor.read(cx).open_cpp_tab_buffers(cx) {
+                            clangd.did_change(&path, &text);
+                        }
+                        wb.last_prefetched_active = None;
+                        wb.prefetch_counterparts_for_active_tab(cx);
+                        wb.start_clangd_event_loop(project_gen, clangd_gen, rx, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `ClangdEvent`를 50ms 묶음으로 소비해 상태바·못 찾은 헤더 배너·크래시 알림을 갱신한다 (약속 4-11).
+    fn start_clangd_event_loop(
+        &mut self,
+        project_gen: u64,
+        clangd_gen: u64,
+        rx: watch_bridge::EventReceiver<ClangdEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let Some(first) = rx.recv().await else {
+                    break;
+                };
+                let mut batch = vec![first];
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                batch.extend(rx.drain());
+
+                let keep_going = this
+                    .update(cx, |wb, cx| {
+                        if wb.project_generation != project_gen
+                            || wb.clangd_generation != clangd_gen
+                        {
+                            return false;
+                        }
+                        let mut missing_changed = false;
+                        for ev in batch {
+                            match ev {
+                                ClangdEvent::Ready => {
+                                    if matches!(
+                                        wb.clangd_phase,
+                                        ClangdPhase::Starting | ClangdPhase::Restarting
+                                    ) {
+                                        wb.clangd_phase = ClangdPhase::Starting;
+                                    }
+                                }
+                                ClangdEvent::Indexing { done, total } => {
+                                    wb.clangd_phase = ClangdPhase::Indexing { done, total };
+                                }
+                                ClangdEvent::Indexed => {
+                                    wb.clangd_phase = ClangdPhase::Ready;
+                                }
+                                ClangdEvent::FileReady { .. } => {}
+                                ClangdEvent::MissingIncludes { path, includes } => {
+                                    wb.clangd_missing_includes.update(&path, includes);
+                                    missing_changed = true;
+                                }
+                                ClangdEvent::Crashed {
+                                    message,
+                                    restarting,
+                                } => {
+                                    if restarting {
+                                        wb.clangd_phase = ClangdPhase::Restarting;
+                                    } else {
+                                        wb.clangd_phase = ClangdPhase::Failed(message.clone());
+                                        wb.set_transient_notice(
+                                            format!("정밀 탐색이 멈췄어요: {message}"),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if missing_changed {
+                            wb.sync_missing_includes_to_editor(cx);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self._clangd_event_task = Some(task);
+    }
+
+    /// `compile_commands.json`에 영향을 주는 파일 변경이나 빌드 구성 변경 시 300ms 디바운스 후 재시작한다.
+    fn schedule_clangd_restart(&mut self, cx: &mut Context<Self>) {
+        if self.project.is_none()
+            || !self.clangd_started_for_project
+            || self.clangd_settings.disabled
+            || matches!(
+                self.clangd_phase,
+                ClangdPhase::Disabled
+                    | ClangdPhase::MissingBinary
+                    | ClangdPhase::Downloading { .. }
+            )
+            || self.clangd_restart_pending
+        {
+            return;
+        }
+        self.clangd_restart_pending = true;
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                wb.clangd_restart_pending = false;
+                wb.restart_clangd_with_fresh_compdb(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 컴파일 명령을 다시 만들고 실행 중인 `Clangd::restart(cdb)`를 백그라운드에서 부른다.
+    fn restart_clangd_with_fresh_compdb(&mut self, cx: &mut Context<Self>) {
+        if self.clangd_settings.disabled {
+            return;
+        }
+        let Some(clangd) = self.clangd.clone() else {
+            self.launch_clangd(cx);
+            return;
+        };
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        let clangd_gen = self.clangd_generation;
+        let solution = self.solution.clone();
+        let vs = select_vs_for_build(
+            &self.vs_installs,
+            &self.required_toolsets,
+            self.build_settings.toolset_override.as_deref(),
+        )
+        .cloned();
+        let build_settings = self.effective_build_settings_for_compdb();
+
+        self.clangd_missing_includes.clear_active();
+        self.sync_missing_includes_to_editor(cx);
+        self.clangd_phase = ClangdPhase::Starting;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let req = CdbRequest {
+                        root: &root,
+                        solution: solution.as_ref(),
+                        vs: vs.as_ref(),
+                        settings: &build_settings,
+                    };
+                    let cdb = compdb::generate(&req)?;
+                    clangd.restart(cdb.clone());
+                    Ok::<CdbReport, std::io::Error>(cdb)
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen || wb.clangd_generation != clangd_gen {
+                    return;
+                }
+                match result {
+                    Ok(cdb) => {
+                        eprintln!(
+                            "[ide] clangd 재시작: {} ({}개 파일)",
+                            cdb.source.label(),
+                            cdb.file_count
+                        );
+                        if let Some(notice) = format_failed_projects_notice(&cdb.failed_projects) {
+                            wb.set_transient_notice(notice, cx);
+                        }
+                        wb.clangd_cdb = Some(cdb);
+                        wb.clangd_phase = ClangdPhase::Starting;
+                    }
+                    Err(err) => {
+                        let msg = format!("컴파일 명령을 만들지 못했어요: {err}");
+                        wb.stop_clangd_process(cx);
+                        wb.clangd_phase = ClangdPhase::Failed(msg.clone());
+                        wb.set_transient_notice(msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Windows에서 사용자가 `[clangd 받기]`를 눌렀을 때만 내려받기를 시작하고 끝나면 바로 시작한다.
+    fn start_clangd_download(&mut self, cx: &mut Context<Self>) {
+        if !clangd::can_download() || matches!(self.clangd_phase, ClangdPhase::Downloading { .. }) {
+            return;
+        }
+        self.clangd_popover_open = false;
+        self.clangd_phase = ClangdPhase::Downloading {
+            downloaded: 0,
+            total: 0,
+        };
+        cx.notify();
+
+        let (tx, rx) = watch_bridge::channel::<(u64, u64)>();
+        let task = cx.spawn(async move |this, cx| {
+            let progress_task = cx.spawn({
+                let this = this.clone();
+                async move |cx| {
+                    while let Some((downloaded, total)) = rx.recv().await {
+                        let keep = this
+                            .update(cx, |wb, cx| {
+                                if !matches!(wb.clangd_phase, ClangdPhase::Downloading { .. }) {
+                                    return false;
+                                }
+                                wb.clangd_phase = ClangdPhase::Downloading { downloaded, total };
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut last_sent = Instant::now() - Duration::from_secs(1);
+                    clangd::download(move |downloaded, total| {
+                        if downloaded == 0
+                            || (total > 0 && downloaded >= total)
+                            || last_sent.elapsed() >= Duration::from_millis(50)
+                        {
+                            tx.send((downloaded, total));
+                            last_sent = Instant::now();
+                        }
+                    })
+                })
+                .await;
+            drop(progress_task);
+
+            let _ = this.update(cx, |wb, cx| {
+                wb._clangd_download_task = None;
+                match result {
+                    Ok(_) => {
+                        wb.clangd_settings.disabled = false;
+                        wb.set_transient_notice("clangd를 받았어요. 정밀 탐색을 시작할게요", cx);
+                        if wb.project.is_some() {
+                            wb.launch_clangd(cx);
+                        } else {
+                            wb.clangd_phase = ClangdPhase::NoProject;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[ide] clangd 받기 실패: {err}");
+                        wb.clangd_phase = ClangdPhase::MissingBinary;
+                        wb.set_transient_notice(format!("clangd 받기 실패: {err}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self._clangd_download_task = Some(task);
+    }
+
+    /// 명령 "정밀 탐색 켜기/끄기" — `ClangdSettings.disabled`를 토글·저장하고 멈추거나 시작한다.
+    fn toggle_clangd_enabled(&mut self, cx: &mut Context<Self>) {
+        self.clangd_popover_open = false;
+        let next_disabled = !self.clangd_settings.disabled;
+        self.clangd_settings.disabled = next_disabled;
+        let settings_to_save = self.clangd_settings.clone();
+
+        if next_disabled {
+            self.stop_clangd_process(cx);
+            self.clangd_missing_includes.clear_all();
+            self.sync_missing_includes_to_editor(cx);
+            if self.project.is_some() {
+                self.clangd_phase = ClangdPhase::Disabled;
+            }
+            self.set_transient_notice("정밀 탐색을 껐어요", cx);
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = settings_to_save.save();
+                })
+                .detach();
+            cx.notify();
+            return;
+        }
+
+        self.set_transient_notice("정밀 탐색을 켰어요", cx);
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move { settings_to_save.save() })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                if wb.project.is_some() {
+                    wb.clangd_started_for_project = true;
+                    wb.launch_clangd(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 명령 "clangd 경로 지정…" — 실행 파일을 골라 유효성 확인 뒤 저장하고 바로 시작한다.
+    fn prompt_clangd_binary_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clangd_popover_open = false;
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("clangd 실행 파일 선택".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(picked) = paths.into_iter().next() else {
+                return;
+            };
+            let checked = cx
+                .background_executor()
+                .spawn(async move {
+                    let candidate = ClangdSettings {
+                        disabled: false,
+                        path: Some(picked),
+                    };
+                    let found = clangd::find(&candidate)?;
+                    let _ = candidate.save();
+                    Some((candidate, found))
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                let Some((settings, binary)) = checked else {
+                    wb.set_transient_notice("선택한 파일에서 clangd를 실행하지 못했어요", cx);
+                    return;
+                };
+                wb.clangd_settings = settings;
+                wb.set_transient_notice(
+                    format!("clangd 경로를 저장했어요 ({})", binary.version.trim()),
+                    cx,
+                );
+                if wb.project.is_some() {
+                    wb.clangd_started_for_project = true;
+                    wb.launch_clangd(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 명령 "정밀 탐색 다시 시작" (또는 상태바 팝오버 `[다시 시작]`).
+    fn restart_clangd_command(&mut self, cx: &mut Context<Self>) {
+        self.clangd_popover_open = false;
+        if self.project.is_none() {
+            self.set_transient_notice("먼저 프로젝트 폴더를 열어 주세요", cx);
+            return;
+        }
+        if self.clangd_settings.disabled {
+            self.clangd_settings.disabled = false;
+            let settings_to_save = self.clangd_settings.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = settings_to_save.save();
+                })
+                .detach();
+        }
+        self.clangd_started_for_project = true;
+        self.launch_clangd(cx);
+    }
+
+    /// 편집한 C/C++ 파일들을 300ms 묶어 `Clangd::did_change`로 보낸다 (약속 4-3).
+    fn schedule_clangd_file_sync(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.clangd.is_none() {
+            return;
+        }
+        self.pending_clangd_sync.insert(path);
+        if self.clangd_sync_pending {
+            return;
+        }
+        self.clangd_sync_pending = true;
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                wb.clangd_sync_pending = false;
+                let paths: Vec<PathBuf> = wb.pending_clangd_sync.drain().collect();
+                let Some(clangd) = wb.clangd.as_ref() else {
+                    return;
+                };
+                let editor = wb.editor.read(cx);
+                for path in paths {
+                    if let Some(text) = editor.file_tab_text(&path, cx) {
+                        clangd.did_change(&path, &text);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 정의 이동·참조 찾기 직전에 해당 파일의 미전송 편집이 있으면 즉시 `Clangd::did_change`로 보낸다.
+    fn flush_clangd_sync_for_path(&mut self, path: &Path, cx: &App) {
+        let Some(clangd) = self.clangd.as_ref() else {
+            return;
+        };
+        let target_key = clangd_ui::normalize_clangd_path_key(path);
+        let matched: Vec<PathBuf> = self
+            .pending_clangd_sync
+            .iter()
+            .filter(|p| clangd_ui::normalize_clangd_path_key(p) == target_key)
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return;
+        }
+        for p in matched {
+            self.pending_clangd_sync.remove(&p);
+        }
+        if let Some(text) = self.editor.read(cx).file_tab_text(path, cx) {
+            clangd.did_change(path, &text);
+        }
+    }
+
+    /// 활성 C/C++ 탭이 바뀔 때 짝 헤더/소스 파일을 `Clangd::prefetch`로 미리 연다 (약속 4-3).
+    fn prefetch_counterparts_for_active_tab(&mut self, cx: &App) {
+        let (Some(clangd), Some(files)) = (self.clangd.as_ref(), self.file_index.as_ref()) else {
+            return;
+        };
+        let Some(rel) = self.editor.read(cx).active_relative_path() else {
+            return;
+        };
+        if !symbols::is_cpp_file(&rel) {
+            return;
+        }
+        if self.last_prefetched_active.as_deref() == Some(rel.as_path()) {
+            return;
+        }
+        self.last_prefetched_active = Some(rel.clone());
+        let matches = symbols::counterparts(files, &rel);
+        if !matches.is_empty() {
+            clangd.prefetch(&matches);
+        }
+    }
+
+    fn sync_missing_includes_to_editor(&self, cx: &mut Context<Self>) {
+        let visible = self.clangd_missing_includes.visible_map();
+        self.editor.update(cx, |ed, cx| {
+            ed.set_missing_includes(visible, cx);
+        });
+    }
+
     // ───────────────────────────── 5단계 빌드 ─────────────────────────────
 
     /// 백그라운드에서 Visual Studio / Build Tools 설치 목록을 찾는다 (`vswhere` 실행).
@@ -2791,6 +3918,7 @@ impl Workbench {
                 wb.vs_installs = installs;
                 wb.vs_scanned = true;
                 wb.vs_scanning = false;
+                wb.maybe_start_clangd_when_ready(cx);
                 if run_pending_on_done && let Some(req) = wb.pending_build.take() {
                     wb.continue_build_after_vs(req, cx);
                 }
@@ -3125,6 +4253,7 @@ impl Workbench {
                             }
                         }
                         if let Some(outcome) = finished {
+                            let build_succeeded = outcome.success;
                             wb.active_build = None;
                             wb._build_tick_task = None;
                             wb.build_panel
@@ -3133,6 +4262,10 @@ impl Workbench {
                             wb.editor.update(cx, |ed, cx| {
                                 ed.set_build_diagnostics(all_diags, cx);
                             });
+                            if build_succeeded && wb.clangd_missing_includes.has_any() {
+                                // 빌드에서 생성 헤더가 만들어졌을 수 있으므로 clangd를 새로 띄워 다시 검사한다.
+                                wb.schedule_clangd_restart(cx);
+                            }
                             cx.notify();
                             return true;
                         }
@@ -3202,6 +4335,7 @@ impl Workbench {
             p.set_toolset_override(Some(toolset), cx);
         });
         self.save_build_settings(cx);
+        self.schedule_clangd_restart(cx);
         let req = self.pending_build.take().unwrap_or(PendingBuild {
             action: BuildAction::Build,
             only_current_project: false,
@@ -3219,6 +4353,7 @@ impl Workbench {
             p.set_toolset_override(None, cx);
         });
         self.save_build_settings(cx);
+        self.schedule_clangd_restart(cx);
         self.set_transient_notice("도구 집합 지정을 해제했어요", cx);
         cx.notify();
     }
@@ -3249,8 +4384,9 @@ impl Workbench {
         .detach();
     }
 
-    /// `.ide/build.json`이 저장됐을 때 백그라운드에서 설정을 다시 읽어 반영한다.
-    fn reload_build_settings(&mut self, cx: &mut Context<Self>) {
+    /// `.ide/build.json`이 저장·변경됐을 때 백그라운드에서 설정을 다시 읽어 반영한다.
+    /// `quiet == true`(파일 감시 경로)이고 내용이 이미 같으면 알림과 중복 재시작을 건너뛴다.
+    fn reload_build_settings(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
             return;
         };
@@ -3266,6 +4402,9 @@ impl Workbench {
                 }
                 match loaded {
                     Ok(settings) => {
+                        if quiet && settings == wb.build_settings {
+                            return;
+                        }
                         let solution_changed = settings.solution != wb.selected_solution_path
                             && settings.solution.is_some();
                         if let Some(cfg) = &settings.configuration
@@ -3286,12 +4425,24 @@ impl Workbench {
                         });
                         if solution_changed && let Some(project) = wb.project.clone() {
                             wb.start_solution_and_branch_load(project, project_gen, false, cx);
+                        } else {
+                            wb.schedule_clangd_restart(cx);
                         }
-                        wb.set_transient_notice("빌드 설정(.ide/build.json)을 다시 읽었어요", cx);
+                        if !quiet {
+                            wb.set_transient_notice(
+                                "빌드 설정(.ide/build.json)을 다시 읽었어요",
+                                cx,
+                            );
+                        }
                         cx.notify();
                     }
                     Err(err) => {
-                        wb.set_transient_notice(format!(".ide/build.json 읽기 실패: {err}"), cx);
+                        if !quiet {
+                            wb.set_transient_notice(
+                                format!(".ide/build.json 읽기 실패: {err}"),
+                                cx,
+                            );
+                        }
                     }
                 }
             });
@@ -3820,7 +4971,7 @@ impl Workbench {
         }
     }
 
-    /// 정의로 이동 (`F12`, `⌘/Ctrl+클릭`, 마우스 가운데 클릭, 4단계 2번).
+    /// 정의로 이동 (`F12`, `⌘/Ctrl+클릭`, 마우스 가운데 클릭, 4단계 2번 + 6단계 정밀 탐색).
     fn trigger_go_to_definition(
         &mut self,
         anchor_override: Option<Point<Pixels>>,
@@ -3845,15 +4996,40 @@ impl Workbench {
         self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
         let origin_loc = Some(NavLocation::file(ctx.abs_path.clone(), ctx.line, ctx.col));
         let rel_path = ctx.relative_path.clone();
+        let query_pos = (rel_path.clone(), ctx.line, ctx.col);
         let line = ctx.line;
         let col = ctx.col;
         let text = ctx.text;
+
+        self.flush_clangd_sync_for_path(&ctx.abs_path, cx);
+        // 6단계 4-4: 이 파일이 clangd에서 이미 분석 완료(Ready)일 때만 300ms 제한으로 먼저 묻는다.
+        let clangd_ready = self
+            .clangd
+            .as_ref()
+            .filter(|c| {
+                self.clangd_phase.is_active() && c.file_state(&rel_path) == FileState::Ready
+            })
+            .cloned();
 
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let lookup = index.lookup(&rel_path, &text, line, col)?;
+                    let lookup = if let Some(clangd) = clangd_ready {
+                        match clangd.lookup(
+                            &index,
+                            &rel_path,
+                            &text,
+                            line,
+                            col,
+                            Duration::from_millis(300),
+                        ) {
+                            Ok(Some(res)) => Some(res),
+                            Ok(None) | Err(_) => index.lookup(&rel_path, &text, line, col),
+                        }
+                    } else {
+                        index.lookup(&rel_path, &text, line, col)
+                    }?;
                     let decision = resolve_goto_decision(&lookup, &rel_path, line);
                     let fallback_sym = match &decision {
                         GotoDecision::FallbackToUsages(None) => {
@@ -3895,6 +5071,7 @@ impl Workbench {
                                 symbols: targets,
                             },
                             anchor,
+                            true,
                             window,
                             cx,
                         );
@@ -3903,6 +5080,7 @@ impl Workbench {
                         if let Some(sym) = fallback_sym {
                             wb.run_usages_for_symbol(
                                 sym,
+                                Some(query_pos),
                                 UsageFollowUp::FindPanelUsages,
                                 anchor,
                                 window,
@@ -3921,7 +5099,7 @@ impl Workbench {
         .detach();
     }
 
-    /// 참조 찾기 (`⇧F12`), 사용처 팝업 (`⇧⌥F`), 호출하는 곳 (`⌥⌘F`) 공용 진입점 (4단계 3번).
+    /// 참조 찾기 (`⇧F12`), 사용처 팝업 (`⇧⌥F`), 부르는 곳 (`⌥⌘F`), 부르는 대상 공용 진입점.
     fn trigger_usages(
         &mut self,
         follow_up: UsageFollowUp,
@@ -3948,32 +5126,72 @@ impl Workbench {
         }
         let origin_loc = Some(NavLocation::file(ctx.abs_path.clone(), ctx.line, ctx.col));
         let rel_path = ctx.relative_path;
+        let query_pos = (rel_path.clone(), ctx.line, ctx.col);
         let line = ctx.line;
         let col = ctx.col;
         let text = ctx.text;
+
+        self.flush_clangd_sync_for_path(&ctx.abs_path, cx);
+        let clangd_ready = self
+            .clangd
+            .as_ref()
+            .filter(|c| {
+                self.clangd_phase.is_active() && c.file_state(&rel_path) == FileState::Ready
+            })
+            .cloned();
 
         cx.spawn_in(window, async move |this, cx| {
             let resolved = cx
                 .background_executor()
                 .spawn(async move {
-                    let lookup = index.lookup(&rel_path, &text, line, col)?;
-                    let deduped = dedup_targets_preferring_definitions(&lookup.targets);
-                    if lookup.ambiguous && deduped.len() > 1 {
-                        return Some((lookup.name, deduped, true));
+                    let lookup = if let Some(clangd) = clangd_ready {
+                        match clangd.lookup(
+                            &index,
+                            &rel_path,
+                            &text,
+                            line,
+                            col,
+                            Duration::from_millis(300),
+                        ) {
+                            Ok(Some(res)) => Some(res),
+                            Ok(None) | Err(_) => index.lookup(&rel_path, &text, line, col),
+                        }
+                    } else {
+                        index.lookup(&rel_path, &text, line, col)
+                    };
+
+                    if let Some(lookup) = lookup {
+                        let deduped = dedup_targets_preferring_definitions(&lookup.targets);
+                        if lookup.ambiguous && deduped.len() > 1 {
+                            return Some((lookup.name, deduped, true, query_pos));
+                        }
+                        if let Some(target) = lookup
+                            .here
+                            .or_else(|| deduped.into_iter().next())
+                            .or_else(|| lookup.targets.into_iter().next())
+                            .or_else(|| {
+                                if lookup.on_declaration {
+                                    let outline = index.outline(&rel_path, &text);
+                                    find_outline_symbol_at(&outline, line, &lookup.name)
+                                } else {
+                                    None
+                                }
+                            })
+                        {
+                            return Some((lookup.name, vec![target], false, query_pos));
+                        }
                     }
-                    let target = lookup
-                        .here
-                        .or_else(|| deduped.into_iter().next())
-                        .or_else(|| lookup.targets.into_iter().next())
-                        .or_else(|| {
-                            if lookup.on_declaration {
-                                let outline = index.outline(&rel_path, &text);
-                                find_outline_symbol_at(&outline, line, &lookup.name)
-                            } else {
-                                None
-                            }
-                        })?;
-                    Some((lookup.name, vec![target], false))
+
+                    // 부르는 대상은 함수 본문 안에 커서가 있어도 감싸는 함수를 찾아 바로 질의한다.
+                    if follow_up == UsageFollowUp::OutgoingCalls {
+                        let outline = index.outline(&rel_path, &text);
+                        if let Some(ix) = symbols_ui::active_outline_index(&outline, line) {
+                            let sym = outline[ix].symbol.clone();
+                            let pos = (sym.path.clone(), sym.line, sym.col);
+                            return Some((sym.name.clone(), vec![sym], false, pos));
+                        }
+                    }
+                    None
                 })
                 .await;
 
@@ -3990,7 +5208,7 @@ impl Workbench {
                 ) {
                     return;
                 }
-                let Some((name, targets, ambiguous)) = resolved else {
+                let Some((name, targets, ambiguous, qpos)) = resolved else {
                     wb.set_transient_notice("커서 아래에서 심볼을 찾지 못했어요", cx);
                     return;
                 };
@@ -4002,22 +5220,25 @@ impl Workbench {
                             follow_up,
                         },
                         anchor,
+                        true,
                         window,
                         cx,
                     );
                 } else if let Some(target) = targets.into_iter().next() {
-                    wb.run_usages_for_symbol(target, follow_up, anchor, window, cx);
+                    wb.run_usages_for_symbol(target, Some(qpos), follow_up, anchor, window, cx);
                 }
             });
         })
         .detach();
     }
 
-    /// 확정된 대상 심볼에 대해 `SymbolIndex::usages_in`을 백그라운드 실행해 찾기 창이나 사용처 팝업에 띄운다.
+    /// 확정된 대상 심볼에 대해 빠른 엔진(`SymbolIndex`)과 정밀 탐색(`Clangd`, 15초)을 병렬 실행한다.
     /// 기본 범위는 내 코드만(`UsageScope::Project`)이며, 찾기 창은 "라이브러리 포함" 토글 선택을 따른다.
+    #[allow(clippy::too_many_arguments)]
     fn run_usages_for_symbol(
         &mut self,
         target: Symbol,
+        query_pos: Option<(PathBuf, u32, u32)>,
         follow_up: UsageFollowUp,
         anchor: Option<Point<Pixels>>,
         window: &mut Window,
@@ -4028,12 +5249,132 @@ impl Workbench {
         };
         let project_gen = self.project_generation;
         let target_name = target.qualified_name();
+        let resolved_qpos =
+            query_pos.unwrap_or_else(|| (target.path.clone(), target.line, target.col));
         let scope = match follow_up {
-            UsageFollowUp::FindPanelUsages | UsageFollowUp::IncomingCalls => {
-                self.find_panel.read(cx).usage_scope()
-            }
+            UsageFollowUp::FindPanelUsages
+            | UsageFollowUp::IncomingCalls
+            | UsageFollowUp::OutgoingCalls => self.find_panel.read(cx).usage_scope(),
             UsageFollowUp::ShowUsagesPopup => UsageScope::Project,
         };
+
+        self.flush_clangd_sync_for_path(&resolved_qpos.0, cx);
+        let active_clangd = self
+            .clangd
+            .as_ref()
+            .filter(|_| self.clangd_phase.is_active())
+            .cloned();
+
+        // 부르는 대상은 clangd 전용 (약속 4-6: 준비 전이면 "정밀 탐색이 준비되면 보여요").
+        if follow_up == UsageFollowUp::OutgoingCalls {
+            self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
+            let panel_gen = self.find_panel_generation;
+            self.bottom = Some(BottomTool::Find);
+            let Some(clangd) = active_clangd else {
+                self.find_panel.update(cx, |p, cx| {
+                    p.set_status_message(
+                        Some(target),
+                        Some(resolved_qpos),
+                        FindViewMode::OutgoingCalls,
+                        "정밀 탐색이 준비되면 보여요",
+                        cx,
+                    );
+                });
+                cx.notify();
+                return;
+            };
+
+            self.find_panel.update(cx, |p, cx| {
+                p.set_loading(
+                    target.clone(),
+                    Some(resolved_qpos.clone()),
+                    FindViewMode::OutgoingCalls,
+                    true,
+                    cx,
+                );
+            });
+            cx.notify();
+
+            let (q_path, q_line, q_col) = resolved_qpos.clone();
+            let qpos_for_ui = resolved_qpos;
+            let clangd_for_bg = clangd.clone();
+            let started = Instant::now();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        clangd_for_bg.calls(
+                            &index,
+                            &q_path,
+                            q_line,
+                            q_col,
+                            CallDir::Outgoing,
+                            scope,
+                            Duration::from_secs(15),
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |wb, cx| {
+                    if wb.project_generation != project_gen || wb.find_panel_generation != panel_gen
+                    {
+                        return;
+                    }
+                    match res {
+                        Ok(Some(calls)) => {
+                            eprintln!(
+                                "[ide] clangd 부르는 대상 완료: {} ({}개 함수, {}ms)",
+                                calls.target.qualified_name(),
+                                calls.edges.len(),
+                                started.elapsed().as_millis()
+                            );
+                            let prefetch = top_prefetch_paths_from_calls(&calls, 4);
+                            if !prefetch.is_empty() {
+                                clangd.prefetch(&prefetch);
+                            }
+                            wb.find_panel.update(cx, |p, cx| {
+                                p.set_calls_result(calls, Some(qpos_for_ui), scope, cx);
+                            });
+                        }
+                        Ok(None) => {
+                            wb.find_panel.update(cx, |p, cx| {
+                                p.set_status_message(
+                                    Some(target),
+                                    Some(qpos_for_ui),
+                                    FindViewMode::OutgoingCalls,
+                                    "함수가 아니거나 부르는 대상이 없어요",
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(AskError::NotReady | AskError::Stopped) => {
+                            wb.find_panel.update(cx, |p, cx| {
+                                p.set_status_message(
+                                    Some(target),
+                                    Some(qpos_for_ui),
+                                    FindViewMode::OutgoingCalls,
+                                    "정밀 탐색이 준비되면 보여요",
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(AskError::Timeout | AskError::Failed(_)) => {
+                            wb.find_panel.update(cx, |p, cx| {
+                                p.set_status_message(
+                                    Some(target),
+                                    Some(qpos_for_ui),
+                                    FindViewMode::OutgoingCalls,
+                                    "부르는 대상을 시간 안에 가져오지 못했어요",
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
 
         let (req_gen, origin_nav, notice_gen) = match follow_up {
             UsageFollowUp::FindPanelUsages => {
@@ -4041,7 +5382,13 @@ impl Workbench {
                 let panel_gen = self.find_panel_generation;
                 self.bottom = Some(BottomTool::Find);
                 self.find_panel.update(cx, |p, cx| {
-                    p.set_loading(target.clone(), FindViewMode::Usages, cx);
+                    p.set_loading(
+                        target.clone(),
+                        Some(resolved_qpos.clone()),
+                        FindViewMode::Usages,
+                        active_clangd.is_some(),
+                        cx,
+                    );
                 });
                 cx.notify();
                 (panel_gen, None, None)
@@ -4051,29 +5398,43 @@ impl Workbench {
                 let panel_gen = self.find_panel_generation;
                 self.bottom = Some(BottomTool::Find);
                 self.find_panel.update(cx, |p, cx| {
-                    p.set_loading(target.clone(), FindViewMode::IncomingCalls, cx);
+                    p.set_loading(
+                        target.clone(),
+                        Some(resolved_qpos.clone()),
+                        FindViewMode::IncomingCalls,
+                        active_clangd.is_some(),
+                        cx,
+                    );
                 });
                 cx.notify();
                 (panel_gen, None, None)
             }
             UsageFollowUp::ShowUsagesPopup => {
                 self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+                self.usages_popup_exact_ready = false;
                 let popup_gen = self.usages_popup_generation;
                 let origin = self.editor.read(cx).active_nav_location(cx);
                 let notice =
                     self.set_transient_notice(format!("'{target_name}' 사용처를 찾는 중…"), cx);
                 (popup_gen, origin, Some(notice))
             }
+            UsageFollowUp::OutgoingCalls => unreachable!(),
         };
 
+        // 1) 지금 엔진(SymbolIndex)으로 즉시 답을 띄운다.
         let started = Instant::now();
+        let index_fast = index.clone();
+        let target_fast = target.clone();
+        let qpos_fast = resolved_qpos.clone();
+        let origin_nav_fast = origin_nav.clone();
+        let clangd_will_check = active_clangd.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let (usages, library_mentions) = cx
                 .background_executor()
                 .spawn(async move {
-                    let usages = index.usages_in(&target, scope);
+                    let usages = index_fast.usages_in(&target_fast, scope);
                     let library_mentions = if scope == UsageScope::Project {
-                        index.library_files_mentioning(&target)
+                        index_fast.library_files_mentioning(&target_fast)
                     } else {
                         0
                     };
@@ -4086,18 +5447,22 @@ impl Workbench {
                     UsageFollowUp::FindPanelUsages | UsageFollowUp::IncomingCalls => {
                         if wb.project_generation != project_gen
                             || wb.find_panel_generation != req_gen
+                            || wb.find_panel.read(cx).is_exact()
                         {
                             return;
                         }
                     }
                     UsageFollowUp::ShowUsagesPopup => {
+                        if wb.usages_popup_exact_ready {
+                            return;
+                        }
                         let current_nav = wb.editor.read(cx).active_nav_location(cx);
                         if !should_apply_cursor_request(
                             project_gen,
                             wb.project_generation,
                             req_gen,
                             wb.usages_popup_generation,
-                            origin_nav.as_ref(),
+                            origin_nav_fast.as_ref(),
                             current_nav.as_ref(),
                             wb.quick_open.is_some(),
                         ) {
@@ -4108,6 +5473,7 @@ impl Workbench {
                             return;
                         }
                     }
+                    UsageFollowUp::OutgoingCalls => return,
                 }
                 let scope_label = match scope {
                     UsageScope::Project => "내 코드",
@@ -4127,9 +5493,11 @@ impl Workbench {
                         wb.find_panel.update(cx, |p, cx| {
                             p.set_result(
                                 usages,
+                                Some(qpos_fast),
                                 FindViewMode::Usages,
                                 scope,
                                 library_mentions,
+                                false,
                                 cx,
                             );
                         });
@@ -4140,9 +5508,11 @@ impl Workbench {
                         wb.find_panel.update(cx, |p, cx| {
                             p.set_result(
                                 usages,
+                                Some(qpos_fast),
                                 FindViewMode::IncomingCalls,
                                 scope,
                                 library_mentions,
+                                false,
                                 cx,
                             );
                         });
@@ -4158,28 +5528,248 @@ impl Workbench {
                                 show_uncertain: false,
                                 scope,
                                 library_mentions,
+                                exact: false,
+                                clangd_checking: clangd_will_check,
                             },
                             anchor,
+                            false,
                             window,
                             cx,
                         );
                     }
+                    UsageFollowUp::OutgoingCalls => {}
                 }
             });
         })
         .detach();
+
+        // 2) 동시에 clangd 정밀 질의(15초)를 돌려 답이 오면 목록을 통째로 바꾸고 "정확" 칩을 붙인다.
+        let Some(clangd) = active_clangd else {
+            return;
+        };
+        let clangd_started = Instant::now();
+        let (q_path, q_line, q_col) = resolved_qpos.clone();
+        match follow_up {
+            UsageFollowUp::FindPanelUsages => {
+                let clangd_bg = clangd.clone();
+                let qpos_exact = resolved_qpos;
+                cx.spawn(async move |this, cx| {
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let usages = clangd_bg.usages(
+                                &index,
+                                &target,
+                                &q_path,
+                                q_line,
+                                q_col,
+                                scope,
+                                Duration::from_secs(15),
+                            )?;
+                            let library_mentions = if scope == UsageScope::Project {
+                                index.library_files_mentioning(&target)
+                            } else {
+                                0
+                            };
+                            Ok::<_, AskError>((usages, library_mentions))
+                        })
+                        .await;
+                    let _ = this.update(cx, |wb, cx| {
+                        if wb.project_generation != project_gen
+                            || wb.find_panel_generation != req_gen
+                        {
+                            return;
+                        }
+                        match outcome {
+                            Ok((usages, library_mentions)) => {
+                                eprintln!(
+                                    "[ide] clangd 참조 정확 답: {} ({}건, {}ms)",
+                                    usages.target.qualified_name(),
+                                    usages.items.len(),
+                                    clangd_started.elapsed().as_millis()
+                                );
+                                let prefetch = top_prefetch_paths_from_usages(&usages, 4);
+                                if !prefetch.is_empty() {
+                                    clangd.prefetch(&prefetch);
+                                }
+                                wb.find_panel.update(cx, |p, cx| {
+                                    p.set_result(
+                                        usages,
+                                        Some(qpos_exact),
+                                        FindViewMode::Usages,
+                                        scope,
+                                        library_mentions,
+                                        true,
+                                        cx,
+                                    );
+                                });
+                            }
+                            Err(_) => {
+                                wb.find_panel.update(cx, |p, cx| {
+                                    p.set_clangd_checking(false, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            UsageFollowUp::IncomingCalls => {
+                let clangd_bg = clangd.clone();
+                let qpos_exact = resolved_qpos;
+                cx.spawn(async move |this, cx| {
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            clangd_bg.calls(
+                                &index,
+                                &q_path,
+                                q_line,
+                                q_col,
+                                CallDir::Incoming,
+                                scope,
+                                Duration::from_secs(15),
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |wb, cx| {
+                        if wb.project_generation != project_gen
+                            || wb.find_panel_generation != req_gen
+                        {
+                            return;
+                        }
+                        match outcome {
+                            Ok(Some(calls)) => {
+                                eprintln!(
+                                    "[ide] clangd 부르는 곳 정확 답: {} ({}개 함수, {}ms)",
+                                    calls.target.qualified_name(),
+                                    calls.edges.len(),
+                                    clangd_started.elapsed().as_millis()
+                                );
+                                let prefetch = top_prefetch_paths_from_calls(&calls, 4);
+                                if !prefetch.is_empty() {
+                                    clangd.prefetch(&prefetch);
+                                }
+                                wb.find_panel.update(cx, |p, cx| {
+                                    p.set_calls_result(calls, Some(qpos_exact), scope, cx);
+                                });
+                            }
+                            Ok(None) | Err(_) => {
+                                wb.find_panel.update(cx, |p, cx| {
+                                    p.set_clangd_checking(false, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            UsageFollowUp::ShowUsagesPopup => {
+                let clangd_bg = clangd.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let usages = clangd_bg.usages(
+                                &index,
+                                &target,
+                                &q_path,
+                                q_line,
+                                q_col,
+                                scope,
+                                Duration::from_secs(15),
+                            )?;
+                            let library_mentions = if scope == UsageScope::Project {
+                                index.library_files_mentioning(&target)
+                            } else {
+                                0
+                            };
+                            Ok::<_, AskError>((usages, library_mentions))
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |wb, window, cx| {
+                        if wb.project_generation != project_gen
+                            || wb.usages_popup_generation != req_gen
+                        {
+                            return;
+                        }
+                        match outcome {
+                            Ok((usages, library_mentions)) => {
+                                let prefetch = top_prefetch_paths_from_usages(&usages, 4);
+                                if !prefetch.is_empty() {
+                                    clangd.prefetch(&prefetch);
+                                }
+                                wb.usages_popup_exact_ready = true;
+                                if let Some(popup) = &wb.symbol_popup {
+                                    popup.update(cx, |p, cx| {
+                                        p.upgrade_usages_exact(usages, cx);
+                                    });
+                                } else {
+                                    let current_nav = wb.editor.read(cx).active_nav_location(cx);
+                                    if should_apply_cursor_request(
+                                        project_gen,
+                                        wb.project_generation,
+                                        req_gen,
+                                        wb.usages_popup_generation,
+                                        origin_nav.as_ref(),
+                                        current_nav.as_ref(),
+                                        wb.quick_open.is_some(),
+                                    ) {
+                                        if notice_gen
+                                            .is_some_and(|g| wb.status_notice_generation == g)
+                                        {
+                                            wb.status_notice = None;
+                                        }
+                                        wb.open_symbol_popup(
+                                            SymbolPopupKind::UsagesList {
+                                                usages,
+                                                show_uncertain: false,
+                                                scope,
+                                                library_mentions,
+                                                exact: true,
+                                                clangd_checking: false,
+                                            },
+                                            anchor,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(popup) = &wb.symbol_popup {
+                                    popup.update(cx, |p, cx| {
+                                        p.set_clangd_checking(false, cx);
+                                    });
+                                }
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+            UsageFollowUp::OutgoingCalls => {}
+        }
     }
 
     fn open_symbol_popup(
         &mut self,
         kind: SymbolPopupKind,
         anchor: Option<Point<Pixels>>,
+        reset_usages_gen: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_quick_open(window, cx);
+        self.clangd_popover_open = false;
         self.goto_generation = self.goto_generation.wrapping_add(1);
-        self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+        if reset_usages_gen {
+            self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+            self.usages_popup_exact_ready = false;
+        }
         let popup = cx.new(|cx| SymbolPopup::new(kind, anchor, window, cx));
         let sub = cx.subscribe_in(
             &popup,
@@ -4201,21 +5791,24 @@ impl Workbench {
                     let fu = *follow_up;
                     let anc = *anchor;
                     this.close_symbol_popup(window, cx);
-                    this.run_usages_for_symbol(sym, fu, anc, window, cx);
+                    this.run_usages_for_symbol(sym, None, fu, anc, window, cx);
                 }
                 SymbolPopupEvent::OpenInFindPanel {
                     usages,
                     scope,
                     library_mentions,
+                    exact,
                 } => {
                     let usages = usages.clone();
                     let scope = *scope;
                     let library_mentions = *library_mentions;
+                    let exact = *exact;
                     this.close_symbol_popup(window, cx);
-                    if this.find_panel.read(cx).usage_scope() != scope {
-                        // 찾기 창이 이미 "라이브러리 포함"을 켜 둔 상태라면 그 설정에 맞춰 다시 찾는다.
+                    if this.find_panel.read(cx).usage_scope() != scope || !exact {
+                        // 범위가 다르거나 아직 정밀 탐색 전이면 찾기 창에서 다시 묻는다.
                         this.run_usages_for_symbol(
                             usages.target,
+                            None,
                             UsageFollowUp::FindPanelUsages,
                             None,
                             window,
@@ -4225,7 +5818,15 @@ impl Workbench {
                         this.find_panel_generation = this.find_panel_generation.wrapping_add(1);
                         this.bottom = Some(BottomTool::Find);
                         this.find_panel.update(cx, |p, cx| {
-                            p.set_result(usages, FindViewMode::Usages, scope, library_mentions, cx);
+                            p.set_result(
+                                usages,
+                                None,
+                                FindViewMode::Usages,
+                                scope,
+                                library_mentions,
+                                true,
+                                cx,
+                            );
                         });
                         cx.notify();
                     }
@@ -4238,6 +5839,7 @@ impl Workbench {
                     });
                     this.run_usages_for_symbol(
                         sym,
+                        None,
                         UsageFollowUp::FindPanelUsages,
                         None,
                         window,
@@ -4262,6 +5864,8 @@ impl Workbench {
     fn close_symbol_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.symbol_popup.take().is_some() {
             self._symbol_popup_sub = None;
+            self.usages_popup_generation = self.usages_popup_generation.wrapping_add(1);
+            self.usages_popup_exact_ready = false;
             let target = self
                 .editor
                 .read(cx)
@@ -4395,6 +5999,7 @@ impl Workbench {
             return;
         }
         self.close_symbol_popup(window, cx);
+        self.clangd_popover_open = false;
 
         let root = self.project.as_ref().map(|p| p.root().to_path_buf());
         let file_index = self.file_index.clone();
@@ -4508,6 +6113,18 @@ impl Workbench {
                         QuickCommand::RebuildSymbols => this.reload_macro_rules_and_rebuild(cx),
                         QuickCommand::SwitchHeaderSource => {
                             this.on_switch_header_source(&SwitchHeaderSource, window, cx);
+                        }
+                        QuickCommand::ShowOutgoingCalls => {
+                            this.on_show_outgoing_calls(&ShowOutgoingCalls, window, cx);
+                        }
+                        QuickCommand::ToggleClangd => {
+                            this.toggle_clangd_enabled(cx);
+                        }
+                        QuickCommand::SetClangdPath => {
+                            this.prompt_clangd_binary_path(window, cx);
+                        }
+                        QuickCommand::RestartClangd => {
+                            this.restart_clangd_command(cx);
                         }
                     }
                 }
@@ -4681,6 +6298,11 @@ impl Workbench {
             cx.notify();
             return;
         }
+        if self.clangd_popover_open {
+            self.clangd_popover_open = false;
+            cx.notify();
+            return;
+        }
         if self.symbol_popup.is_some() {
             self.close_symbol_popup(window, cx);
             return;
@@ -4723,6 +6345,15 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.trigger_usages(UsageFollowUp::IncomingCalls, window, cx);
+    }
+
+    fn on_show_outgoing_calls(
+        &mut self,
+        _: &ShowOutgoingCalls,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_usages(UsageFollowUp::OutgoingCalls, window, cx);
     }
 
     fn on_file_structure_popup(
@@ -4789,6 +6420,7 @@ impl Workbench {
                         files: matches,
                     },
                     anchor,
+                    true,
                     window,
                     cx,
                 );
@@ -5497,6 +7129,7 @@ impl Workbench {
                     .id("toolbar-dropdown-backdrop")
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -5519,6 +7152,7 @@ impl Workbench {
                             .border_1()
                             .border_color(rgb(SEAM))
                             .shadow_lg()
+                            .occlude()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -5747,6 +7381,7 @@ impl Workbench {
                     .id("toolbar-dropdown-backdrop")
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -5770,6 +7405,7 @@ impl Workbench {
                             .border_1()
                             .border_color(rgb(SEAM))
                             .shadow_lg()
+                            .occlude()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -5905,6 +7541,7 @@ impl Workbench {
                     .id("toolbar-dropdown-backdrop")
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -5924,6 +7561,8 @@ impl Workbench {
                             .bg(rgb(SURFACE_BG))
                             .border_1()
                             .border_color(rgb(SEAM))
+                            .shadow_lg()
+                            .occlude()
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -6051,6 +7690,7 @@ impl Workbench {
                 .id("toolbar-dropdown-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -6073,6 +7713,8 @@ impl Workbench {
                         .bg(rgb(SURFACE_BG))
                         .border_1()
                         .border_color(rgb(SEAM))
+                        .shadow_lg()
+                        .occlude()
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -6112,6 +7754,7 @@ impl Workbench {
                                                 this.build_settings.configuration =
                                                     Some(value.clone());
                                                 this.save_build_settings(cx);
+                                                this.schedule_clangd_restart(cx);
                                             }
                                             ToolbarDropdown::RunTarget => {
                                                 this.selected_run_target = Some(value.clone());
@@ -6464,6 +8107,12 @@ impl Workbench {
         let build_read = self.build_panel.read(cx);
         let build_running = build_read.is_running();
         let build_summary = build_read.status_bar_summary();
+        let clangd_view = status_bar_view(
+            &self.clangd_phase,
+            self.clangd_binary.as_ref(),
+            self.clangd_cdb.as_ref(),
+            clangd::can_download(),
+        );
 
         let outline_slice = active_meta.as_ref().and_then(|meta| {
             self.active_outline
@@ -6608,6 +8257,60 @@ impl Workbench {
                 )
                 .child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|"))
             })
+            .when_some(clangd_view, |d, view| {
+                let tip = view.tooltip.clone();
+                let icon = if view.spinning {
+                    IconName::LoaderCircle
+                } else if view.color == SUCCESS {
+                    IconName::CircleCheck
+                } else {
+                    IconName::CircleAlert
+                };
+                let pill = div()
+                    .id("status-clangd")
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(rgb(view.color))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .when(view.clickable, |s| {
+                        s.cursor_pointer()
+                            .hover(|h| h.bg(hover_overlay()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toolbar_dropdown = None;
+                                this.clangd_popover_open = !this.clangd_popover_open;
+                                cx.notify();
+                            }))
+                    })
+                    .child(Icon::new(icon).size_3())
+                    .child(view.label);
+
+                d.child(pill)
+                    .when(view.show_download_button, |d| {
+                        d.child(
+                            div()
+                                .id("status-clangd-download")
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(rgb(ACCENT))
+                                .text_size(px(11.))
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_clangd_download(cx);
+                                }))
+                                .child(format!("clangd 받기 (약 {DOWNLOAD_MB} MB)")),
+                        )
+                    })
+                    .child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|"))
+            })
             .when_some(tab_status, |d, status| match status {
                 ActiveTabStatus::File(st) => d
                     .child(
@@ -6662,6 +8365,225 @@ impl Workbench {
                     .child(herdr_text),
             )
     }
+    /// 상태 줄의 "정밀 탐색 꺼짐" 클릭 시 이유와 `[다시 시작]` / `[clangd 받기]` / `[clangd 경로 지정…]`을 보여 주는 팝오버.
+    fn clangd_popover_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.clangd_popover_open || !self.clangd_phase.is_off_clickable() {
+            return None;
+        }
+        let can_dl = clangd::can_download();
+        let (title, reason, show_download, show_enable, show_restart) = match &self.clangd_phase {
+            ClangdPhase::MissingBinary => {
+                let reason = if can_dl {
+                    format!(
+                        "이 PC에서 clangd를 찾지 못했어요.\n약 {DOWNLOAD_MB} MB를 받으면 C/C++ 정밀 탐색을 바로 시작할 수 있어요."
+                    )
+                } else {
+                    "clangd를 찾지 못했어요.\n터미널에서 Xcode 명령줄 도구를 설치한 뒤 다시 시작해 주세요:\nxcode-select --install"
+                        .to_string()
+                };
+                ("정밀 탐색 꺼짐: clangd 없음", reason, can_dl, false, true)
+            }
+            ClangdPhase::Disabled => (
+                "정밀 탐색 꺼짐",
+                "설정에서 정밀 탐색을 꺼 두었어요. 지금은 빠른 심볼 엔진으로 탐색하고 있어요."
+                    .to_string(),
+                false,
+                true,
+                false,
+            ),
+            ClangdPhase::Failed(msg) => ("정밀 탐색 꺼짐", msg.clone(), false, false, true),
+            _ => return None,
+        };
+
+        Some(
+            div()
+                .id("clangd-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.clangd_popover_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("clangd-popover-card")
+                        .absolute()
+                        .bottom(px(STATUS_BAR_H + 6.))
+                        .right(px(12.))
+                        .w(px(360.))
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(rgb(SURFACE_BG))
+                        .border_1()
+                        .border_color(rgb(SELECTED_BG))
+                        .shadow_lg()
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT))
+                                        .child(
+                                            Icon::new(IconName::CircleAlert)
+                                                .size_4()
+                                                .text_color(rgb(WARNING)),
+                                        )
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .id("clangd-popover-close")
+                                        .size(px(22.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .text_color(rgb(MUTED))
+                                        .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clangd_popover_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::Close).size_3p5()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(FONT_SMALL))
+                                .text_color(rgb(MUTED))
+                                .child(reason),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .when(show_download, |d| {
+                                    d.child(
+                                        div()
+                                            .id("clangd-popover-download")
+                                            .h(px(28.))
+                                            .px_2p5()
+                                            .rounded(px(6.))
+                                            .bg(rgb(ACCENT))
+                                            .text_size(px(FONT_SMALL))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_clangd_download(cx);
+                                            }))
+                                            .child(Icon::new(IconName::Download).size_3p5())
+                                            .child(format!("clangd 받기 (약 {DOWNLOAD_MB} MB)")),
+                                    )
+                                })
+                                .when(show_enable, |d| {
+                                    d.child(
+                                        div()
+                                            .id("clangd-popover-enable")
+                                            .h(px(28.))
+                                            .px_2p5()
+                                            .rounded(px(6.))
+                                            .bg(rgb(ACCENT))
+                                            .text_size(px(FONT_SMALL))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_clangd_enabled(cx);
+                                            }))
+                                            .child("정밀 탐색 켜기"),
+                                    )
+                                })
+                                .when(show_restart, |d| {
+                                    d.child(
+                                        div()
+                                            .id("clangd-popover-restart")
+                                            .h(px(28.))
+                                            .px_2p5()
+                                            .rounded(px(6.))
+                                            .bg(rgb(if show_download { EDITOR_BG } else { ACCENT }))
+                                            .border_1()
+                                            .border_color(rgb(if show_download {
+                                                SEAM
+                                            } else {
+                                                ACCENT
+                                            }))
+                                            .text_size(px(FONT_SMALL))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if show_download {
+                                                TEXT
+                                            } else {
+                                                0xffffff
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(SELECTED_BG)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.restart_clangd_command(cx);
+                                            }))
+                                            .child(Icon::new(IconName::RefreshCw).size_3p5())
+                                            .child("다시 시작"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("clangd-popover-pick-path")
+                                        .h(px(28.))
+                                        .px_2p5()
+                                        .rounded(px(6.))
+                                        .bg(rgb(EDITOR_BG))
+                                        .border_1()
+                                        .border_color(rgb(SEAM))
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(TEXT))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(HOVER_BG)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.prompt_clangd_binary_path(window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::FolderOpen).size_3p5())
+                                        .child("clangd 경로 지정…"),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// 열린 프로젝트가 없을 때 가운데 섬에 표시하는 빈 화면 (최근 목록 + "열기…", "폴더 열기…").
     fn welcome_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let recent_items = self.recent_items.clone();
@@ -7065,6 +8987,8 @@ impl Render for Workbench {
 
         let macro_banner = self.macro_warnings_banner(cx);
         let toolbar_dropdown = self.toolbar_dropdown_overlay(cx);
+        let clangd_popover = self.clangd_popover_overlay(cx);
+        let close_confirm = self.close_confirm_overlay(cx);
 
         let root = div()
             .id("workbench-root")
@@ -7105,6 +9029,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::on_find_usages))
             .on_action(cx.listener(Self::on_show_usages))
             .on_action(cx.listener(Self::on_show_incoming_calls))
+            .on_action(cx.listener(Self::on_show_outgoing_calls))
             .on_action(cx.listener(Self::on_file_structure_popup))
             .on_action(cx.listener(Self::on_toggle_structure_panel))
             .on_action(cx.listener(Self::on_go_to_symbol))
@@ -7145,8 +9070,19 @@ impl Render for Workbench {
             )
             .child(self.status_bar(cx))
             .when_some(toolbar_dropdown, |d, menu| d.child(menu))
+            .when_some(clangd_popover, |d, pop| d.child(pop))
             .when_some(self.quick_open.clone(), |d, modal| d.child(modal))
             .when_some(self.symbol_popup.clone(), |d, popup| d.child(popup))
+            .when_some(close_confirm, |d, modal| d.child(modal))
+    }
+}
+
+/// 찾기 도구 창 모드(`FindViewMode`)를 `run_usages_for_symbol`의 `UsageFollowUp`으로 바꾼다.
+fn follow_up_for_find_mode(mode: FindViewMode) -> UsageFollowUp {
+    match mode {
+        FindViewMode::Usages => UsageFollowUp::FindPanelUsages,
+        FindViewMode::IncomingCalls => UsageFollowUp::IncomingCalls,
+        FindViewMode::OutgoingCalls => UsageFollowUp::OutgoingCalls,
     }
 }
 
@@ -7952,6 +9888,7 @@ mod tests {
             IconName::Columns2,
             IconName::Crosshair,
             IconName::Diamond,
+            IconName::Download,
             IconName::ExternalLink,
             IconName::File,
             IconName::FileCode,
@@ -7976,6 +9913,7 @@ mod tests {
             IconName::PanelBottomOpen,
             IconName::Pencil,
             IconName::PhoneIncoming,
+            IconName::PhoneOutgoing,
             IconName::Play,
             IconName::RefreshCw,
             IconName::Rows2,

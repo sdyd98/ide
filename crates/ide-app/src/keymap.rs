@@ -43,6 +43,8 @@ actions!(
         ShowUsages,
         /// 호출하는 곳 → 찾기 도구 창 (⌥⌘F / Ctrl+Alt+F).
         ShowIncomingCalls,
+        /// 부르는 대상 → 찾기 도구 창 (단축키 없음, 명령 목록·편집기 메뉴).
+        ShowOutgoingCalls,
         /// 파일 멤버로 이동 팝업 (⌥\ / Alt+\).
         FileStructurePopup,
         /// 구조 도구 창 열고 닫기 (⌥⌘T / Ctrl+Alt+T).

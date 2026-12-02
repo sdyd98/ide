@@ -28,8 +28,10 @@ pub enum UsageFollowUp {
     FindPanelUsages,
     /// 커서 옆 사용처 팝업 (`⇧⌥F`).
     ShowUsagesPopup,
-    /// 하단 찾기 도구 창 (호출하는 곳).
+    /// 하단 찾기 도구 창 (부르는 곳).
     IncomingCalls,
+    /// 하단 찾기 도구 창 (부르는 대상, clangd 전용).
+    OutgoingCalls,
 }
 
 /// 팝업에 담길 내용 종류.
@@ -52,6 +54,10 @@ pub enum SymbolPopupKind {
         scope: UsageScope,
         /// 내 코드만 찾았을 때 같은 이름이 나오는 라이브러리 파일 수.
         library_mentions: usize,
+        /// 6단계: `clangd` 정확 답으로 갱신되었는지 여부 (`"정확"` 칩 표시).
+        exact: bool,
+        /// 6단계: `clangd` 정밀 질의가 백그라운드에서 진행 중인지 여부.
+        clangd_checking: bool,
     },
     /// 헤더↔소스 짝 후보 여럿 중 선택 (`⌥O`).
     Counterparts {
@@ -75,6 +81,7 @@ pub enum SymbolPopupEvent {
         usages: Usages,
         scope: UsageScope,
         library_mentions: usize,
+        exact: bool,
     },
     /// 사용처 팝업에서 `[포함해서 찾기]` 클릭 → 찾기 도구 창에서 라이브러리 포함(`UsageScope::All`) 재검색.
     IncludeLibrariesInFindPanel(Symbol),
@@ -110,6 +117,36 @@ impl SymbolPopup {
             anchor,
             selected: 0,
             scroll_handle: ScrollHandle::new(),
+        }
+    }
+
+    /// 6단계: 사용처 팝업 결과를 `clangd` 정밀 답으로 통째로 바꾸고 `"정확"` 칩을 붙인다.
+    pub fn upgrade_usages_exact(&mut self, new_usages: Usages, cx: &mut Context<Self>) {
+        if let SymbolPopupKind::UsagesList {
+            usages,
+            exact,
+            clangd_checking,
+            ..
+        } = &mut self.kind
+        {
+            *usages = new_usages;
+            *exact = true;
+            *clangd_checking = false;
+            let max_ix = self.item_count().saturating_sub(1);
+            self.selected = self.selected.min(max_ix);
+            cx.notify();
+        }
+    }
+
+    /// 6단계: 사용처 팝업의 `"clangd 확인 중…"` 표시를 끈다.
+    pub fn set_clangd_checking(&mut self, checking: bool, cx: &mut Context<Self>) {
+        if let SymbolPopupKind::UsagesList {
+            clangd_checking, ..
+        } = &mut self.kind
+            && *clangd_checking != checking
+        {
+            *clangd_checking = checking;
+            cx.notify();
         }
     }
 
@@ -269,7 +306,8 @@ impl SymbolPopup {
                 let action_label = match follow_up {
                     UsageFollowUp::FindPanelUsages => "참조 찾을 대상 선택",
                     UsageFollowUp::ShowUsagesPopup => "사용처 볼 대상 선택",
-                    UsageFollowUp::IncomingCalls => "호출하는 곳 볼 대상 선택",
+                    UsageFollowUp::IncomingCalls => "부르는 곳 볼 대상 선택",
+                    UsageFollowUp::OutgoingCalls => "부르는 대상 볼 함수 선택",
                 };
                 div()
                     .flex_shrink_0()
@@ -297,14 +335,22 @@ impl SymbolPopup {
                 usages,
                 scope,
                 library_mentions,
+                exact,
+                clangd_checking,
                 ..
             } => {
                 let (icon, color) = symbol_kind_visual(usages.target.kind);
                 let sure_count = usages.items.iter().filter(|u| u.sure).count();
-                let uncertain_count = usages.items.len().saturating_sub(sure_count);
+                let uncertain_count = if *exact {
+                    0
+                } else {
+                    usages.items.len().saturating_sub(sure_count)
+                };
                 let usages_for_open = usages.clone();
                 let scope_for_open = *scope;
                 let library_mentions_for_open = *library_mentions;
+                let exact_flag = *exact;
+                let checking_flag = *clangd_checking;
 
                 div()
                     .flex_shrink_0()
@@ -343,6 +389,34 @@ impl SymbolPopup {
                                 format!("{sure_count}건")
                             }),
                     )
+                    .when(exact_flag, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .rounded(px(10.))
+                                .bg(rgb(0x1f3a29))
+                                .border_1()
+                                .border_color(rgb(SUCCESS))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(SUCCESS))
+                                .child("정확"),
+                        )
+                    })
+                    .when(checking_flag, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.))
+                                .text_color(rgb(INFO))
+                                .child(Icon::new(IconName::LoaderCircle).size_3())
+                                .child("clangd 확인 중…"),
+                        )
+                    })
                     .child(div().flex_1())
                     .child(
                         div()
@@ -368,6 +442,7 @@ impl SymbolPopup {
                                     usages: usages_for_open.clone(),
                                     scope: scope_for_open,
                                     library_mentions: library_mentions_for_open,
+                                    exact: exact_flag,
                                 });
                             }))
                             .child(Icon::new(IconName::PanelBottomOpen).size_3())
@@ -419,10 +494,16 @@ impl SymbolPopup {
                 show_uncertain,
                 scope,
                 library_mentions,
+                exact,
+                ..
             } => {
                 let visible = Self::visible_usages(usages, *show_uncertain);
                 let sure_count = usages.items.iter().filter(|u| u.sure).count();
-                let uncertain_count = usages.items.len().saturating_sub(sure_count);
+                let uncertain_count = if *exact {
+                    0
+                } else {
+                    usages.items.len().saturating_sub(sure_count)
+                };
                 let can_toggle_uncertain = sure_count > 0 && uncertain_count > 0;
 
                 let mut children: Vec<AnyElement> = Vec::new();
@@ -472,7 +553,7 @@ impl SymbolPopup {
                     );
                 }
 
-                if usages.hidden_other_class > 0 {
+                if !*exact && usages.hidden_other_class > 0 {
                     children.push(
                         div()
                             .flex_shrink_0()
@@ -740,6 +821,7 @@ impl Render for SymbolPopup {
             .id("symbol-popup-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_capture_key_down))
             .on_mouse_down(
@@ -813,13 +895,15 @@ fn selected_scroll_child_index(kind: &SymbolPopupKind, selected: usize) -> Optio
             show_uncertain,
             scope,
             library_mentions,
+            exact,
+            ..
         } => {
             let len = SymbolPopup::visible_usages(usages, *show_uncertain).len();
             if selected >= len {
                 return None;
             }
             let banner_offset = usize::from(*scope == UsageScope::Project && *library_mentions > 0)
-                + usize::from(usages.hidden_other_class > 0);
+                + usize::from(!*exact && usages.hidden_other_class > 0);
             Some(banner_offset + selected)
         }
         SymbolPopupKind::Counterparts { files, .. } => (selected < files.len()).then_some(selected),
@@ -923,6 +1007,8 @@ mod tests {
             show_uncertain: false,
             scope: UsageScope::Project,
             library_mentions: 0,
+            exact: false,
+            clangd_checking: false,
         };
         assert_eq!(selected_scroll_child_index(&kind_banner, 0), Some(1));
         assert_eq!(selected_scroll_child_index(&kind_banner, 1), Some(2));
@@ -934,6 +1020,8 @@ mod tests {
             show_uncertain: false,
             scope: UsageScope::Project,
             library_mentions: 5,
+            exact: false,
+            clangd_checking: false,
         };
         assert_eq!(selected_scroll_child_index(&kind_two_banners, 0), Some(2));
         assert_eq!(selected_scroll_child_index(&kind_two_banners, 1), Some(3));
@@ -948,6 +1036,8 @@ mod tests {
             show_uncertain: false,
             scope: UsageScope::All,
             library_mentions: 5,
+            exact: true,
+            clangd_checking: false,
         };
         assert_eq!(selected_scroll_child_index(&kind_plain, 0), Some(0));
     }

@@ -41,6 +41,7 @@ use crate::build_diagnostics::{
     tracked_for_file,
 };
 use crate::changes_panel::{default_diff_options, normalize_rel_path, status_visual};
+use crate::clangd_ui::{format_missing_includes_banner, normalize_clangd_path_key};
 use crate::editor_folding;
 use crate::keymap;
 use crate::nav_history::NavLocation;
@@ -137,6 +138,16 @@ pub enum EditorWorkspaceEvent {
     DeleteNote(u64),
     /// 파일 열기 실패 (예: 솔루션 트리의 아직 생성되지 않은 파일 클릭 시 상태바 안내).
     OpenFileFailed(String),
+    /// C/C++ 편집 탭이 새로 열리거나 디스크에서 다시 읽혀 전체 텍스트를 정밀 탐색(clangd)에 동기화해야 함.
+    FileBufferSynced { path: PathBuf, text: String },
+    /// C/C++ 편집 탭 버퍼가 편집됨 (워크벤치가 300ms 묶어 `Clangd::did_change` 전송).
+    FileBufferEdited(PathBuf),
+    /// C/C++ 편집 탭이 닫힘 (`Clangd::did_close` 전송용).
+    FileClosed(PathBuf),
+    /// 못 찾은 생성 헤더 배너에서 `[솔루션 빌드]` 클릭.
+    TriggerSolutionBuild,
+    /// 못 찾은 생성 헤더 배너에서 `[닫기]` 클릭 (해당 파일·헤더 묶음 다시 띄우지 않음).
+    DismissMissingIncludes { key: String, includes: Vec<String> },
 }
 
 /// 상태바에 표시할 현재 파일 정보 스냅샷.
@@ -365,6 +376,8 @@ pub struct EditorWorkspace {
     notes: Vec<Note>,
     /// 최근 빌드의 모든 진단 목록 (새 탭을 열 때도 해당 파일의 오류·경고를 즉시 표시).
     build_diagnostics: Vec<BuildDiagnostic>,
+    /// 6단계 정밀 탐색(clangd)에서 보고한 파일별 못 찾은 생성 헤더 목록 (정규화 경로 키 → 헤더 이름들).
+    missing_includes: HashMap<String, Vec<String>>,
     /// 비교 탭 줄 아래에서 작성 중인 새 지시 입력창.
     diff_composer: Option<DiffNoteComposer>,
     /// 비교 탭 기존 지시 카드의 인라인 수정 상태.
@@ -395,6 +408,7 @@ impl EditorWorkspace {
             diff_options: default_diff_options(),
             notes: Vec::new(),
             build_diagnostics: Vec::new(),
+            missing_includes: HashMap::new(),
             diff_composer: None,
             diff_editing: None,
             editor_popup: None,
@@ -744,6 +758,41 @@ impl EditorWorkspace {
         }
     }
 
+    /// 정밀 탐색(clangd)에서 보고한 파일별 못 찾은 헤더 배너 맵을 갱신한다.
+    pub fn set_missing_includes(
+        &mut self,
+        map: HashMap<String, Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.missing_includes != map {
+            self.missing_includes = map;
+            cx.notify();
+        }
+    }
+
+    /// 현재 열려 있는 모든 C/C++ 편집 탭의 `(절대 경로, 현재 버퍼 텍스트)` 목록을 돌려준다.
+    pub fn open_cpp_tab_buffers(&self, cx: &App) -> Vec<(PathBuf, String)> {
+        self.tabs
+            .iter()
+            .filter_map(WorkspaceTab::as_file)
+            .filter(|t| symbols::is_cpp_file(&t.path))
+            .map(|t| (t.path.clone(), t.editor.read(cx).value().to_string()))
+            .collect()
+    }
+
+    /// 지정 경로 편집 탭의 현재 버퍼 텍스트를 돌려준다 (`Clangd::did_change` 300ms 디바운스 전송용).
+    pub fn file_tab_text(&self, target_path: &Path, cx: &App) -> Option<String> {
+        let target_key = normalize_clangd_path_key(target_path);
+        self.tabs
+            .iter()
+            .filter_map(WorkspaceTab::as_file)
+            .find(|t| {
+                normalize_clangd_path_key(&t.path) == target_key
+                    || normalize_clangd_path_key(&t.rel_path_buf) == target_key
+            })
+            .map(|t| t.editor.read(cx).value().to_string())
+    }
+
     /// 프로젝트를 새로 열었을 때 기존 탭과 최근 기록을 비운다.
     pub fn reset_for_project(&mut self, cx: &mut Context<Self>) {
         self.tabs.clear();
@@ -756,6 +805,7 @@ impl EditorWorkspace {
         self.middle_click_down = None;
         self.notes.clear();
         self.build_diagnostics.clear();
+        self.missing_includes.clear();
         self.diff_composer = None;
         self.diff_editing = None;
         self.editor_popup = None;
@@ -1143,6 +1193,7 @@ impl EditorWorkspace {
         } else {
             Vec::new()
         };
+        let content_for_sync = is_cpp.then(|| content.clone());
         let editor = build_configured_editor(
             lang,
             !is_large,
@@ -1224,6 +1275,7 @@ impl EditorWorkspace {
 
         self.tabs.push(WorkspaceTab::File(tab));
         let ix = self.tabs.len() - 1;
+        let path_for_sync = path.clone();
         self.record_recent(path);
         self.activate_tab(ix, window, cx);
         if let Some((line, col)) = target_loc {
@@ -1231,6 +1283,12 @@ impl EditorWorkspace {
             self.emit_status_if_changed(cx);
         }
         self.refresh_active_occurrences(cx);
+        if let Some(text) = content_for_sync {
+            cx.emit(EditorWorkspaceEvent::FileBufferSynced {
+                path: path_for_sync,
+                text,
+            });
+        }
     }
 
     fn bind_editor_subscriptions(
@@ -1264,6 +1322,11 @@ impl EditorWorkspace {
                 if is_active {
                     this.refresh_active_occurrences(cx);
                     cx.emit(EditorWorkspaceEvent::ActiveBufferEdited);
+                }
+                if symbols::is_cpp_file(&path_for_change) {
+                    cx.emit(EditorWorkspaceEvent::FileBufferEdited(
+                        path_for_change.clone(),
+                    ));
                 }
             }
         });
@@ -1408,6 +1471,10 @@ impl EditorWorkspace {
         }
         let closed_active = self.active == Some(ix);
         let removed = self.tabs.remove(ix);
+        let closed_cpp_path = match &removed {
+            WorkspaceTab::File(tab) if symbols::is_cpp_file(&tab.path) => Some(tab.path.clone()),
+            _ => None,
+        };
         if closed_active {
             self.diff_composer = None;
             self.diff_editing = None;
@@ -1452,6 +1519,9 @@ impl EditorWorkspace {
             self.refresh_active_occurrences(cx);
         }
         self.emit_status_if_changed(cx);
+        if let Some(closed_path) = closed_cpp_path {
+            cx.emit(EditorWorkspaceEvent::FileClosed(closed_path));
+        }
         cx.notify();
     }
 
@@ -1671,6 +1741,7 @@ impl EditorWorkspace {
                         let prev_scroll = tab.editor.read(cx).scroll_offset();
                         let was_focused = tab.editor.focus_handle(cx).is_focused(window);
 
+                        let synced_text = symbols::is_cpp_file(&path).then(|| decoded.text.clone());
                         tab.editor.update(cx, |state, cx| {
                             state.set_value(decoded.text, window, cx);
                             if was_focused {
@@ -1693,6 +1764,12 @@ impl EditorWorkspace {
                         workspace.emit_status_if_changed(cx);
                         if workspace.active_path() == Some(path.as_path()) {
                             cx.emit(EditorWorkspaceEvent::ActiveBufferEdited);
+                        }
+                        if let Some(text) = synced_text {
+                            cx.emit(EditorWorkspaceEvent::FileBufferSynced {
+                                path: path.clone(),
+                                text,
+                            });
                         }
                         cx.notify();
                     }
@@ -2867,6 +2944,85 @@ impl EditorWorkspace {
             );
         }
 
+        let rel_key = normalize_clangd_path_key(&tab.rel_path_buf);
+        let abs_key = normalize_clangd_path_key(&tab.path);
+        let missing_entry = self
+            .missing_includes
+            .get(&rel_key)
+            .map(|inc| (rel_key.clone(), inc))
+            .or_else(|| {
+                self.missing_includes
+                    .get(&abs_key)
+                    .map(|inc| (abs_key.clone(), inc))
+            });
+        if let Some((dismiss_key, includes)) = missing_entry
+            && !includes.is_empty()
+        {
+            let banner_text = format_missing_includes_banner(includes);
+            let includes_for_dismiss = includes.clone();
+            banners.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(WARNING_BG))
+                    .border_b_1()
+                    .border_color(rgb(SEAM))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(FONT_SMALL))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size_3p5()
+                            .flex_shrink_0()
+                            .text_color(rgb(WARNING)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(TEXT))
+                            .child(banner_text),
+                    )
+                    .child(
+                        div()
+                            .id("banner-missing-inc-build")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(SELECTED_BG)))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(EditorWorkspaceEvent::TriggerSolutionBuild);
+                            }))
+                            .child("솔루션 빌드"),
+                    )
+                    .child(
+                        div()
+                            .id("banner-missing-inc-dismiss")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(rgb(HOVER_BG))
+                            .text_color(rgb(TEXT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(SELECTED_BG)))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(EditorWorkspaceEvent::DismissMissingIncludes {
+                                    key: dismiss_key.clone(),
+                                    includes: includes_for_dismiss.clone(),
+                                });
+                            }))
+                            .child("닫기"),
+                    ),
+            );
+        }
+
         if let Some(notice) = &tab.notice {
             banners.push(
                 div()
@@ -3485,10 +3641,14 @@ impl Render for EditorWorkspace {
                                                 )
                                                 .menu(
                                                     keymap::tooltip_with_shortcut(
-                                                        "호출하는 곳",
+                                                        "부르는 곳",
                                                         keymap::ShortcutId::ShowIncomingCalls,
                                                     ),
                                                     Box::new(keymap::ShowIncomingCalls),
+                                                )
+                                                .menu(
+                                                    "부르는 대상",
+                                                    Box::new(keymap::ShowOutgoingCalls),
                                                 )
                                                 .menu(
                                                     keymap::tooltip_with_shortcut(
