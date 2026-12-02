@@ -76,7 +76,7 @@ fn is_always_ignored(name: &std::ffi::OsStr) -> bool {
 }
 
 /// `.gitignore`를 따르는 탐색기. `.gitignore` 같은 점 파일도 보여 준다.
-fn walker(dir: &Path, max_depth: Option<usize>) -> ignore::WalkBuilder {
+pub(crate) fn walker(dir: &Path, max_depth: Option<usize>) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(dir);
     builder
         .max_depth(max_depth)
@@ -91,7 +91,7 @@ fn walker(dir: &Path, max_depth: Option<usize>) -> ignore::WalkBuilder {
 /// `\\?\C:\a` → `C:\a`, `\\?\UNC\서버\공유` → `\\서버\공유`. git 같은 바깥 프로그램은 `\\?\` 경로를
 /// 저장소로 알아보지 못한다. 긴 경로는 Rust 표준 라이브러리가 파일을 열 때 알아서 처리한다.
 /// 다른 꼴(macOS 경로, 드라이브 문자가 없는 `\\?\` 경로)은 그대로 둔다.
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     let Some(s) = path.to_str() else {
         return path;
     };

@@ -305,7 +305,7 @@ struct ProjectScope {
 }
 
 /// 솔루션이 없을 때 라이브러리로 보는 폴더 이름 (대소문자 무시, 경로 어느 마디든).
-const LIBRARY_DIRS: &[&str] = &[
+pub(crate) const LIBRARY_DIRS: &[&str] = &[
     "thirdparty",
     "third_party",
     "third-party",

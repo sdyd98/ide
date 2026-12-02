@@ -4,6 +4,30 @@
 
 ---
 
+## 2026-12-02 · Claude · 솔루션으로 열기 — 약속과 엔진 (`sln-open-engine`)
+
+### 한 일
+- 약속: `docs/sln-open-contract.md` (동작, 엔진 API, 화면 할 일, 시험 자료, 완료 기준).
+- 브랜치: `sln-open-engine` = `stage5-engine` + `stage5-ui` 합침 + 이번 엔진. 화면은 이 브랜치에서 `sln-open-ui`를 만들어 시작하면 된다.
+- `ide-core::solution`: `is_solution_file`, `find_solutions_deep`(하위 3단계, .gitignore·숨김·빌드 출력·라이브러리 폴더 건너뜀), `pick_solution`, `OpenPlan`, `plan_open`(폴더 또는 `.sln` → 루트·솔루션 목록·열 솔루션·`chosen_by_user`·`outside_files`).
+  - `.sln`을 고르면 루트 = 참조하는 프로젝트 파일과 그 안 파일이 다 들어가는 가장 가까운 위 폴더. git 저장소 맨 위, 홈 폴더 바로 아래, 드라이브 맨 위 바로 아래에서 멈추고 남은 파일 수를 `outside_files`로.
+  - 폴더를 열면 `.ide/build.json`의 `solution`(기억한 것)이 먼저. 찾기 범위 밖이어도 파일이 있으면 목록 맨 앞에 넣는다.
+- `ide-core::recent` (새 모듈): `RecentList`(최대 10, 같은 루트는 하나, `recent.json`), `app_data_dir`(`IDE_APP_DATA_DIR` 먼저).
+- 시험 자료 `fixtures/solution-nested/` (솔루션 밖 프로젝트를 참조하는 솔루션, 자기 폴더만 쓰는 솔루션, 라이브러리 폴더·너무 깊은 곳의 솔루션).
+- `project::walker`, `project::strip_verbatim_prefix`, `symbols::LIBRARY_DIRS`를 크레이트 안에서 쓸 수 있게 `pub(crate)`로.
+
+### 확인한 것
+- macOS fmt·clippy·전체 테스트 통과 (ide-core 102 + 6 ignored, ide-app 80). 새 시험 15개: 깊은 찾기, 고르기 순서, 솔루션 밖 프로젝트를 포함하도록 루트 올리기, 자기 폴더 솔루션, 기억한 솔루션(찾기 범위 밖 포함, 없어진 것·루트 밖은 무시), 다른 파일·없는 경로 거절, git 경계, 홈 경계, 최근 목록 순서·최대·저장·깨진 파일, 앱 데이터 폴더.
+
+### 확인 못 한 것
+- Windows 검사 (winbox 꺼짐). `climb_limit`의 드라이브 맨 위(`C:\`) 판단과 `%APPDATA%`는 Windows에서 실제로 봐야 한다.
+
+### 다음 할 일
+- Antigravity: `sln-open-engine`에서 `sln-open-ui`를 만들어 약속 3장 (열기 창, 폴더 열기, 인자·끌어 놓기, `plan_open` 적용, 제목 줄 솔루션 ▾, 최근 목록·빈 화면, 인자 없이 켜면 마지막 것).
+- Claude: 화면이 끝나면 macOS 실제 창으로 5장 완료 기준 확인 (`IDE_APP_DATA_DIR`를 임시 폴더로).
+
+---
+
 ## 2026-12-02 · Claude · 공개 준비: 커밋 메일 다시 씀, README·MIT
 
 - **커밋 기록을 다시 썼다 (커밋 번호가 모두 바뀜).** 만든 사람 메일을 GitHub 가림 주소로 바꿨을 뿐 내용은 같다. 앞으로의 커밋도 이 저장소 설정(`user.email`)으로 가림 주소를 쓴다.

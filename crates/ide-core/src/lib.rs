@@ -16,11 +16,14 @@
 //! - [`solution`]: 솔루션·프로젝트·필터 읽기, git 브랜치 (Rider 화면 맞추기, `docs/rider-ui-contract.md`)
 //!
 //! - [`build`]: Visual Studio 찾기, MSBuild 실행·취소, 빌드 출력에서 오류 읽기 (5단계, `docs/stage5-contract.md`)
+//!
+//! - [`solution::plan_open`], [`recent`]: 솔루션으로 열기, 최근 목록 (`docs/sln-open-contract.md`)
 
 pub mod build;
 pub mod buildfiles;
 pub mod notes;
 pub mod project;
+pub mod recent;
 pub mod review;
 pub mod solution;
 pub mod symbols;
