@@ -4,6 +4,26 @@
 
 ---
 
+## 2026-12-02 · Claude · 솔루션으로 열기 확인 (macOS 실제 창)
+
+### 확인한 것 (`585edc9`, 시험 사본과 `IDE_APP_DATA_DIR` 임시 폴더로, 한글 입력 상태)
+- 검사: fmt·clippy·전체 테스트 통과 (ide-app 81, ide-core 102 + 6 ignored, herdr-client 14 + 2).
+- 완료 기준 1: ⌘O 열기 창에서 `game-server/GameServer.sln`을 고르면 트리·빌드 구성이 바로 잡히고 `.ide/build.json`·최근 목록에 저장됨.
+- 완료 기준 2: 명령줄로 `solution-nested/Server/Game.sln`을 열면 루트가 `solution-nested`, 솔루션 밖 `Net` 프로젝트가 트리에 들어오고 심볼 색인 파일 4개(`Libs/Net` 포함).
+- 완료 기준 3: 제목 줄 솔루션 ▾에 `Game`·`Tools`와 "다른 솔루션 열기…". `Tools`로 바꾸면 트리가 바뀌고 저장됨.
+- 완료 기준 4: 끄고 인자 없이 켜면 마지막 것(`Tools`)이 열림. 프로젝트 이름 메뉴의 최근 목록에서 고르면 그 루트·솔루션으로 열림. 최근 목록이 비어 있으면 빈 화면(열기·폴더 열기 버튼, 안내)이 나옴.
+- 새 강제 종료 기록 없음.
+
+### 찾은 것 (이번 변경 전부터 있던 것)
+- **macOS 앱 메뉴가 없다.** ⌘Q로 꺼지지 않고, macOS 기본 입력란(열기 창의 "폴더로 이동" 경로 칸 등)에서 ⌘V·⌘A가 안 된다 (Cocoa는 편집 단축키를 메뉴로 보냄). GPUI `cx.set_menus`로 앱 메뉴(종료)와 편집 메뉴(실행 취소·다시 실행·잘라내기·복사·붙여넣기·모두 선택, `OsAction`)를 넣으면 된다.
+- 작은 것: 솔루션을 바꾼 직후 마우스가 트리 위에 있으면 이전 항목의 경로 말풍선(`Libs/Net/Net.vcxproj`)이 마우스를 움직일 때까지 남는다.
+
+### 확인 못 한 것
+- 창에 끌어 놓기 (자동 조작으로 재현하기 어려움), `outside_files` 안내 문구 (엔진 시험으로만 확인).
+- Windows 전체 (winbox 꺼짐). GitHub에 main을 올리면 Windows 자동 검사(fmt·clippy·테스트)는 돈다.
+
+---
+
 ## 2026-12-02 · Antigravity · 솔루션으로 열기 화면 (`sln-open-ui` 브랜치)
 
 ### 한 일 (`docs/sln-open-contract.md` 3장 전체 반영, `crates/ide-app`만 수정)
