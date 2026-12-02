@@ -538,7 +538,7 @@ fn scan_items(xml: &str) -> Vec<ScannedItem> {
 }
 
 /// 태그 안의 `name="값"` (작은따옴표도).
-fn attribute(tag: &str, name: &str) -> Option<String> {
+pub(crate) fn attribute(tag: &str, name: &str) -> Option<String> {
     let mut search = tag;
     while let Some(i) = search.find(name) {
         let before_ok = i == 0
@@ -561,7 +561,7 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -576,7 +576,7 @@ fn unescape(s: &str) -> String {
 // 경로
 
 /// `a/./b/../c` → `a/c`. 루트 밖으로 나가는 `..`는 그대로 남는다.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out: Vec<Component> = Vec::new();
     for c in path.components() {
         match c {
@@ -595,7 +595,7 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 /// 빌드 파일에 적힌 경로(`\` 또는 `/`)를 그 파일이 있는 폴더 기준으로 붙여 루트 기준 경로로.
-fn join_entry(base_dir: &Path, entry: &str) -> PathBuf {
+pub(crate) fn join_entry(base_dir: &Path, entry: &str) -> PathBuf {
     let entry = entry.trim().replace('\\', "/");
     let relative: PathBuf = entry.split('/').filter(|s| !s.is_empty()).collect();
     normalize(&base_dir.join(relative))
