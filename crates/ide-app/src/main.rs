@@ -767,30 +767,41 @@ impl Workbench {
 
     /// 창 닫기(`on_window_should_close`) 시 저장하지 않은 편집이 있으면 확인 프롬프트를 띄운다.
     fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.allow_close_confirmed {
-            return true;
-        }
         let dirty_names = self.editor.read(cx).dirty_file_names();
-        if dirty_names.is_empty() {
-            return true;
+        match close_decision(
+            self.allow_close_confirmed,
+            self.confirming_close,
+            dirty_names.len(),
+        ) {
+            CloseDecision::CloseNow => true,
+            CloseDecision::IgnoreAlreadyConfirming => false,
+            CloseDecision::Prompt => {
+                self.prompt_close_with_unsaved(dirty_names, window, cx);
+                false
+            }
         }
-        self.prompt_close_with_unsaved(dirty_names, window, cx);
-        false
     }
 
     /// macOS `⌘Q` 및 앱 메뉴 "종료" 요청 처리. 저장하지 않은 편집이 있으면 같은 확인을 거친다.
     #[cfg(target_os = "macos")]
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.allow_close_confirmed {
-            cx.quit();
-            return;
-        }
         let dirty_names = self.editor.read(cx).dirty_file_names();
-        if dirty_names.is_empty() {
-            cx.quit();
-            return;
+        match close_decision(
+            self.allow_close_confirmed,
+            self.confirming_close,
+            dirty_names.len(),
+        ) {
+            CloseDecision::CloseNow => cx.quit(),
+            CloseDecision::IgnoreAlreadyConfirming => {}
+            CloseDecision::Prompt => {
+                self.prompt_close_with_unsaved(dirty_names, window, cx);
+            }
         }
-        self.prompt_close_with_unsaved(dirty_names, window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit(window, cx);
     }
 
     /// 저장하지 않은 파일 목록을 보여 주고 저장 후 종료 / 저장 없이 종료 / 취소를 묻는다.
@@ -7055,7 +7066,7 @@ impl Render for Workbench {
         let macro_banner = self.macro_warnings_banner(cx);
         let toolbar_dropdown = self.toolbar_dropdown_overlay(cx);
 
-        div()
+        let root = div()
             .id("workbench-root")
             .relative()
             .key_context(keymap::WORKBENCH_CONTEXT)
@@ -7111,8 +7122,11 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::on_toggle_build_panel))
             .on_action(cx.listener(Self::on_toggle_problems_panel))
             .on_action(cx.listener(Self::on_next_build_error))
-            .on_action(cx.listener(Self::on_prev_build_error))
-            .size_full()
+            .on_action(cx.listener(Self::on_prev_build_error));
+        #[cfg(target_os = "macos")]
+        let root = root.on_action(cx.listener(Self::on_quit));
+
+        root.size_full()
             .flex()
             .flex_col()
             .bg(rgb(CANVAS_BG))
@@ -7760,6 +7774,30 @@ fn format_command_preview(command: &[std::ffi::OsString]) -> String {
         .join(" ")
 }
 
+/// 창 닫기·종료 요청 시 즉시 닫을지, 확인 프롬프트를 띄울지, 이미 확인 중이라 무시할지 판정한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseDecision {
+    CloseNow,
+    Prompt,
+    IgnoreAlreadyConfirming,
+}
+
+fn close_decision(
+    allow_close_confirmed: bool,
+    confirming_close: bool,
+    dirty_count: usize,
+) -> CloseDecision {
+    if allow_close_confirmed {
+        CloseDecision::CloseNow
+    } else if confirming_close {
+        CloseDecision::IgnoreAlreadyConfirming
+    } else if dirty_count == 0 {
+        CloseDecision::CloseNow
+    } else {
+        CloseDecision::Prompt
+    }
+}
+
 /// 저장하지 않은 편집 종료 확인 대화 상자의 제목과 본문(파일 이름 최대 5개)을 만든다.
 fn format_unsaved_prompt(dirty_names: &[String]) -> (String, String) {
     const MAX_SHOWN: usize = 5;
@@ -7803,22 +7841,28 @@ fn build_macos_menus() -> Vec<Menu> {
 }
 
 /// macOS 앱 메뉴와 전역 `⌘Q` 종료 단축키를 등록한다 (`gpui_kit::init`·`keymap::init` 호출 뒤에 실행).
-/// `Quit` 실행 시 저장하지 않은 편집이 있으면 창 닫기와 같은 확인 프롬프트를 거친다.
+///
+/// 창 안에 포커스가 있을 때는 `Workbench::on_quit`이 먼저 받아 확인하고,
+/// 포커스가 창 밖이거나 창이 이미 빌려진 상태로 전역 처리기까지 넘어온 경우에도
+/// `cx.defer`로 창 빌림이 끝난 뒤 `window_handle.update`를 호출해 확인을 거친다.
 #[cfg(target_os = "macos")]
 fn install_macos_menus(window_handle: AnyWindowHandle, workbench: Entity<Workbench>, cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     let weak_wb = workbench.downgrade();
     cx.on_action(move |_: &Quit, cx| {
-        let handled = window_handle
-            .update(cx, |_, window, cx| {
-                weak_wb
-                    .update(cx, |wb, cx| wb.request_quit(window, cx))
-                    .is_ok()
-            })
-            .unwrap_or(false);
-        if !handled {
-            cx.quit();
-        }
+        let weak_wb = weak_wb.clone();
+        cx.defer(move |cx| {
+            let handled = window_handle
+                .update(cx, |_, window, cx| {
+                    weak_wb
+                        .update(cx, |wb, cx| wb.request_quit(window, cx))
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            if !handled {
+                cx.quit();
+            }
+        });
     });
     cx.set_menus(build_macos_menus());
 }
@@ -8376,6 +8420,27 @@ mod tests {
             detail7,
             "• File1.cpp\n• File2.cpp\n• File3.cpp\n• File4.cpp\n• File5.cpp\n외 2개"
         );
+    }
+
+    #[test]
+    fn close_decision_guards_dirty_and_reentrant_confirmations() {
+        use super::{CloseDecision, close_decision};
+
+        // 미저장 편집이 없으면 즉시 종료
+        assert_eq!(close_decision(false, false, 0), CloseDecision::CloseNow);
+        // 미저장 편집이 있으면 확인 프롬프트
+        assert_eq!(close_decision(false, false, 2), CloseDecision::Prompt);
+        // 이미 확인 대화 상자가 열려 있거나 저장 중이면 중복 프롬프트·즉시 종료 모두 차단
+        assert_eq!(
+            close_decision(false, true, 2),
+            CloseDecision::IgnoreAlreadyConfirming
+        );
+        assert_eq!(
+            close_decision(false, true, 0),
+            CloseDecision::IgnoreAlreadyConfirming
+        );
+        // 사용자가 종료를 확정했으면 즉시 종료
+        assert_eq!(close_decision(true, false, 2), CloseDecision::CloseNow);
     }
 
     #[cfg(target_os = "macos")]

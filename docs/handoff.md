@@ -4,6 +4,31 @@
 
 ---
 
+## 2026-12-02 · Antigravity · macOS `⌘Q`·메뉴 "종료" 창 재빌림 수정 (`sln-open-ui` 브랜치)
+
+### 한 일 (`crates/ide-app/src/main.rs`만 수정)
+- **원인**: `⌘Q`와 메뉴 막대 `"종료"`가 창 안에서 액션을 보낼 때 창이 이미 빌려진 상태라, 전역 `cx.on_action(Quit)`에서 곧바로 호출한 `window_handle.update(...)`가 빌림 충돌로 실패(`handled = false`)하고 `cx.quit()`로 빠지던 문제.
+- **수정 (`main.rs`)**:
+  - `Workbench` 루트(`workbench-root`)에 `#[cfg(target_os = "macos")]` `.on_action(cx.listener(Self::on_quit))`을 직접 붙여, 창 안에 포커스가 있을 때는 재빌림 없이 즉시 `request_quit(window, cx)`를 실행하고 버블링을 멈춤.
+  - 전역 `cx.on_action(Quit)`(창 밖 포커스·패널·창 없음 대비)에서도 `window_handle.update(...)`를 `cx.defer(move |cx| { ... })`로 미뤄 창 빌림이 풀린 뒤 `request_quit`을 호출하고, 창이 실제로 닫혀 있을 때만 `cx.quit()`로 빠지게 수정.
+  - `handle_window_should_close`와 `request_quit`의 공통 상태 판정을 `CloseDecision`/`close_decision`으로 묶고 단위 테스트 추가(미저장 0/N건, 확인 중 중복 호출 차단, 확정 후 즉시 종료).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 84개 — 신규 `close_decision_guards_dirty_and_reentrant_confirmations` 포함, `ide-core` 102개 + ignored 6개, `herdr-client` 14개 + live 2개)
+- `cargo build -p ide-app` 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-app/src/main.rs` 외 코드 미수정 확인.
+
+### 확인 못 한 것
+- macOS 실제 창에서 `⌘Q`·메뉴 막대 `"종료"`의 미저장 확인 대화 상자 동작 (요청대로 Claude/사용자 쪽에서 확인).
+
+### 다음 할 일
+- Claude: 실제 창에서 `⌘Q`·메뉴 막대 `"종료"` 미저장 확인(취소 / 저장하지 않고 종료 / 모두 저장하고 종료) 재확인 후 `main` 합치기.
+
+---
+
 ## 2026-12-02 · Antigravity · 저장하지 않은 편집 종료 확인 (`sln-open-ui` 브랜치)
 
 ### 한 일 (`crates/ide-app`만 수정: `editor.rs`, `main.rs`)
