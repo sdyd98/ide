@@ -2419,6 +2419,182 @@ mod tests {
         assert!(!live.clangd.status().running);
     }
 
+    /// 실제 프로젝트: 화면과 같은 길(컴파일 명령 만들기 → clangd → 참조 찾기)로 clangd 시험 답과 견준다.
+    /// 처음 열기와 다시 열기(디스크 색인) 시간도 잰다. 이름은 출력하지 않는다.
+    /// `IDE_PERF_ROOT=<폴더> IDE_CLANGD_ANSWERS=<clangd-answers.json> cargo test -p ide-core --release clangd_live_compare -- --ignored --nocapture`
+    /// 답 파일은 `tools/spike/lsp_bench.py`가 만든다 (0부터 센 줄·열, 루트 기준 경로).
+    #[test]
+    #[ignore]
+    fn clangd_live_compare_from_env() {
+        use std::collections::HashSet;
+        let (Ok(root), Ok(answers)) = (
+            std::env::var("IDE_PERF_ROOT"),
+            std::env::var("IDE_CLANGD_ANSWERS"),
+        ) else {
+            println!("IDE_PERF_ROOT / IDE_CLANGD_ANSWERS 없음");
+            return;
+        };
+        let answers: Value = serde_json::from_slice(&std::fs::read(answers).unwrap()).unwrap();
+        let binary = find(&ClangdSettings::load()).expect("clangd가 없어요");
+        let project = Project::open(Path::new(&root)).unwrap();
+        let root = project.root().to_path_buf();
+        let (rules, _) = MacroRules::load(&project).unwrap();
+        let index = SymbolIndex::new(&project, rules);
+        let sln = crate::solution::find_solutions(&root)
+            .first()
+            .map(|s| crate::solution::load(&root, s).unwrap());
+        index.set_solution(sln.as_ref());
+        index.build(|_, _| {});
+        let vs = crate::build::find_visual_studio().into_iter().next();
+        let work = tempfile::tempdir().unwrap();
+        let t = Instant::now();
+        let cdb = generate_into(
+            &CdbRequest {
+                root: &root,
+                solution: sln.as_ref(),
+                vs: vs.as_ref(),
+                settings: &BuildSettings::default(),
+            },
+            work.path().join("cdb"),
+        )
+        .unwrap();
+        println!(
+            "clangd {}, 컴파일 명령 {:?} 파일 {}개 (못 뽑은 프로젝트 {}), {:.1}초",
+            binary.version,
+            cdb.source,
+            cdb.file_count,
+            cdb.failed_projects.len(),
+            t.elapsed().as_secs_f64()
+        );
+
+        let start = || {
+            let (tx, events) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let clangd = Clangd::start(
+                ClangdConfig {
+                    binary: binary.clone(),
+                    root: root.clone(),
+                    cdb: cdb.clone(),
+                },
+                move |e| {
+                    let _ = lock(&tx).send(e);
+                },
+            )
+            .unwrap();
+            (clangd, events)
+        };
+        let open = |label: &str| {
+            let t = Instant::now();
+            let (clangd, events) = start();
+            wait_for(&events, |e| *e == ClangdEvent::Ready);
+            let ready = t.elapsed();
+            let deadline = Instant::now() + Duration::from_secs(600);
+            while !clangd.status().indexed {
+                assert!(Instant::now() < deadline, "색인이 끝나지 않음");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            println!(
+                "{label}: 질문 받을 준비 {:.2}초, 색인 끝 {:.2}초",
+                ready.as_secs_f64(),
+                t.elapsed().as_secs_f64()
+            );
+            (clangd, events)
+        };
+        let (first, _events) = open("처음 열기");
+        first.stop();
+        let (clangd, _events) = open("다시 열기 (디스크 색인)");
+
+        let rel = |s: &str| -> PathBuf { s.split(['\\', '/']).collect() };
+        let key = |p: &Path, line: u32| -> (String, u32) {
+            (p.to_string_lossy().replace('\\', "/").to_lowercase(), line)
+        };
+        let (mut same, mut missed, mut extra, mut unsure, mut failed) = (0, 0, 0, 0, 0);
+        let (mut engine_missed, mut engine_missed_found) = (0, 0);
+        let mut times = Vec::new();
+        for m in answers["methods"].as_array().unwrap() {
+            let path = rel(m["file"].as_str().unwrap());
+            let line = m["line"].as_u64().unwrap() as u32 + 1;
+            let col = m["col"].as_u64().unwrap() as u32;
+            let text = crate::text::load(&root.join(&path)).unwrap().text;
+            let target = index
+                .lookup(&path, &text, line, col)
+                .and_then(|l| l.here.or_else(|| l.targets.first().cloned()))
+                .or_else(|| {
+                    clangd
+                        .lookup(&index, &path, &text, line, col, Duration::from_secs(30))
+                        .ok()
+                        .flatten()
+                        .and_then(|l| l.targets.first().cloned())
+                });
+            let Some(target) = target else {
+                failed += 1;
+                continue;
+            };
+            let truth: HashSet<(String, u32)> = m["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    key(
+                        &rel(r[0].as_str().unwrap()),
+                        r[1].as_u64().unwrap() as u32 + 1,
+                    )
+                })
+                .filter(|(p, _)| !index.is_library(Path::new(p)))
+                .collect();
+            let is_ref =
+                |u: &&Usage| !matches!(u.kind, UsageKind::Definition | UsageKind::Declaration);
+            // 4단계 엔진(화면 기본: 내 코드, 확실한 것)이 놓치는 줄.
+            let engine: HashSet<(String, u32)> = index
+                .usages_in(&target, UsageScope::Project)
+                .items
+                .iter()
+                .filter(|u| u.sure)
+                .filter(is_ref)
+                .map(|u| key(&u.path, u.line))
+                .collect();
+            let t = Instant::now();
+            let Ok(usages) = clangd.usages(
+                &index,
+                &target,
+                &path,
+                line,
+                col,
+                UsageScope::Project,
+                Duration::from_secs(30),
+            ) else {
+                failed += 1;
+                continue;
+            };
+            times.push(t.elapsed());
+            unsure += usages.items.iter().filter(|u| !u.sure).count();
+            let ours: HashSet<(String, u32)> = usages
+                .items
+                .iter()
+                .filter(is_ref)
+                .map(|u| key(&u.path, u.line))
+                .collect();
+            same += ours.intersection(&truth).count();
+            missed += truth.difference(&ours).count();
+            extra += ours.difference(&truth).count();
+            let gap: HashSet<_> = truth.difference(&engine).collect();
+            engine_missed += gap.len();
+            engine_missed_found += gap.iter().filter(|k| ours.contains(**k)).count();
+        }
+        clangd.stop();
+        times.sort();
+        let ms = |d: Option<&Duration>| d.map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        println!(
+            "참조 찾기(clangd 연결, 내 코드): 대상 {}개 (못 물은 대상 {failed}), clangd 시험 답과 같은 줄 {same}, 놓친 줄 {missed}, 더 나온 줄 {extra}, 확실하지 않음 {unsure}",
+            times.len()
+        );
+        println!(
+            "4단계 엔진이 놓치던 줄 {engine_missed}개 중 {engine_missed_found}개가 나옴. 응답 중간 {:.1}ms, 최대 {:.1}ms",
+            ms(times.get(times.len() / 2)),
+            ms(times.last())
+        );
+    }
+
     /// Windows: 공식 배포본 받기 (약 30MB, 인터넷 필요). 따로 돌린다:
     /// `cargo test -p ide-core -- --ignored clangd_download --test-threads=1`
     #[test]
