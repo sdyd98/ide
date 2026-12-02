@@ -4,6 +4,42 @@
 
 ---
 
+## 2026-12-02 · Claude · Windows 실제 창 확인 결과, 6단계 엔진 완료 (`stage6-engine`)
+
+### Windows 실제 창 확인 (winbox, `main` `e452319`, 저장소 밖 샘플 복사본)
+- 검사: fmt·clippy·전체 테스트·`ide-app` 빌드 통과.
+- **통과**
+  - 5단계 빌드: 빌드 → Visual Studio 자동 인식 → "v143 없음, v145만" 안내 → [v145로 빌드] → 문제·출력 창에 한글 오류·경고 → 항목 누르면 그 줄로 이동(거터·줄 강조·물결 밑줄·툴팁) → 고친 뒤 빌드 성공.
+  - 멈춤: 0.5초 안에 MSBuild·cl.exe 모두 사라지고 "빌드 취소됨".
+  - 오류를 지시로 보내기: 전송됨 → 에이전트 화면에 지시 파일 도착 → 파일이 바뀌면 "바뀜" → 다시 빌드 성공.
+  - 솔루션으로 열기: Ctrl+O로 하위 폴더 `.sln` 고르기(바깥 `Libs/` 프로젝트까지 트리에), 솔루션 바꾸기, "폴더 열기…", 인자 없이 켜면 최근 목록 맨 위.
+  - 종료 확인: 저장 안 한 편집이 있을 때 Alt+F4 → 확인 창, 취소 / 저장하지 않고 종료 / 모두 저장하고 종료(줄바꿈 유지) 모두 정상. 편집이 없으면 바로 종료.
+- **못 한 것:** 에이전트가 직접 고치는 단계. winbox 기본 herdr 서버가 관리자 권한이라 IDE가 붙지 못했고(별도 시험 세션으로 붙여 보내기까지는 확인), 시험용 claude는 로그인 만료로 고치지 못함.
+- **찾은 문제 (화면, Antigravity)**
+  1. 제목 줄 솔루션 메뉴(▾)에서 트리 패널과 겹치는 부분을 누르면 클릭이 아래 트리로 샌다 → 솔루션이 안 바뀜. 메뉴 위에 아래 트리 줄의 경로 말풍선이 뜬다 (지난번 "경로 말풍선이 남음"과 같은 원인일 수 있음). 재현: 하위 폴더 솔루션을 열고 트리에서 프로젝트를 펼친 뒤 "솔루션 ▾" → 왼쪽 부분에서 다른 솔루션 누르기.
+  2. 빌드 중 [멈춤] 뒤 머리글·상태 줄은 "빌드 취소됨"인데 빌드 창의 "빌드를 멈추는 중…" 띠가 남는다.
+  3. 종료 확인 창 제목이 영어 "Warning" (본문·버튼은 한국어).
+  4. herdr 연결 실패가 날것 그대로 보인다: `Error: Custom { kind: PermissionDenied, error: "For an elevated server…" }`. "관리자 권한으로 뜬 herdr라 연결하지 못했어요" 같은 안내로.
+- **작은 것 (엔진, Claude):** 지시 파일 이름 시각이 UTC (`.ide/reviews/20261202-103439.md`, 한국 19:34). 샘플 큰 파일 만들기가 닫는 줄을 자르던 것(C1075)은 `stage6-engine`에서 고침. 샘플이 `/utf-8` 없이 실패하는 건 일부러 넣은 시험 거리 그대로.
+- 시험 뒤 정리: 시험 복사본, 최근 목록(`%APPDATA%\ide\recent.json`, 시험 폴더만 들어 있었음), 화면 조작용 예약 작업을 지움. 시험 중 홈 폴더에 잘못 만든 빈 `.git`(커밋 없음)은 바로 지움.
+
+### 6단계 엔진 (`stage6-engine`, 약속 `docs/stage6-contract.md` 3장)
+- `ide-core::compdb`: compile_commands 만들기. 이미 있는 파일 → Visual Studio `_PrintIntellisenseInfo` → `.vcxproj` 대략. 결과는 프로젝트 밖 `<앱 로컬 데이터>/clangd/<이름>-<해시>/`.
+- `ide-core::clangd`: 찾기(설정 → 받아 둔 것 → PATH), Windows "clangd 받기"(공식 23.1.0, 30MB, SHA-256 확인), 실행·LSP·파일 동기화·미리 열기(8개), 죽으면 2초 뒤 다시 띄우기(1분에 3번 넘으면 포기), `lookup`·`usages`·`calls(부르는 곳/부르는 대상)`.
+- 확인 (실제 clangd, 샘플 복사본): macOS(Apple clangd 21, 대략 명령)와 Windows(clangd 23.1.0, Visual Studio 명령) 둘 다
+  - `player->Update(..)`(auto*)에서 F12 → `Player::Update` 정의, 참조에 그 호출이 확실한 호출로(지금 엔진은 "확실하지 않음")
+  - 정의 위 F12 → 헤더 선언, 부르는 곳 `PacketHandler::Update`, 부르는 대상(`OnLogin`)에 `Send`·`AttachPlayer`, 라이브러리(`std::`) 빠짐
+  - 없는 생성 헤더 include → `MissingIncludes`, 고치면 빈 목록 / 프로세스를 죽이면 다시 떠서 열린 파일 다시 분석 / 멈추면 프로세스 안 남음
+  - Windows "clangd 받기" 실제로 받아 풀고 실행까지
+- 검사: macOS fmt·clippy·전체 테스트 통과 (ide-core 122 + ignored 9). winbox fmt·clippy·전체 테스트·실제 clangd 시험 통과.
+- 약속에서 바뀐 곳: 배경 색인 전엔 clangd가 선언만 줄 수 있어, 지금 엔진이 같은 이름의 정의를 알면 `lookup`이 `Ok(None)`(지금 엔진 답 쓰기). `on_event` 안에서 `Clangd` 메서드를 부르지 않기. `stop`·`restart`는 백그라운드.
+
+### 다음 할 일
+- Antigravity: `main`에서 `stage6-ui`를 만들고 `stage6-engine`을 합쳐 약속 4장 화면. 위 Windows 화면 문제 1~4도 같이.
+- Claude: 화면이 붙으면 맥·Windows 실제 창 확인. 사용자 프로젝트(winbox)에서 정밀 탐색 확인은 사용자 확인 뒤.
+
+---
+
 ## 2026-12-02 · Claude · 6단계 약속 (`main`), Windows 실제 창 확인 시작
 
 - 사용자 결정 "1, 2 둘다 진행해": Windows 실제 창 확인과 6단계(정밀 탐색, clangd)를 같이 진행.
