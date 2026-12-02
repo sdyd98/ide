@@ -37,6 +37,7 @@ pub enum ProjectViewMode {
 pub enum ProjectPanelEvent {
     OpenFile(PathBuf),
     RequestOpenProject,
+    RequestOpenFolder,
     RequestLocateCurrentFile,
     RequestReloadSolution,
     Notice(String),
@@ -687,27 +688,50 @@ impl ProjectPanel {
                     .text_size(px(FONT_SMALL))
                     .text_color(rgb(SUBTLE))
                     .child(format!(
-                        "상단 프로젝트 위젯이나 {}로 폴더를 열어 주세요",
+                        "{}로 솔루션(.sln)이나 폴더를 열거나 창에 끌어 놓아 주세요",
                         keymap::display(ShortcutId::OpenProject)
                     )),
             )
             .child(
                 div()
-                    .id("project-empty-open")
                     .mt_1()
-                    .self_start()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(CONTROL_RADIUS))
-                    .bg(rgb(ACCENT))
-                    .text_color(rgb(0xffffff))
-                    .text_size(px(FONT_SMALL))
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.9))
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(ProjectPanelEvent::RequestOpenProject);
-                    }))
-                    .child("폴더 열기…"),
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("project-empty-open")
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(CONTROL_RADIUS))
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(0xffffff))
+                            .text_size(px(FONT_SMALL))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(ProjectPanelEvent::RequestOpenProject);
+                            }))
+                            .child("열기…"),
+                    )
+                    .child(
+                        div()
+                            .id("project-empty-open-folder")
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(CONTROL_RADIUS))
+                            .bg(rgb(SURFACE_BG))
+                            .border_1()
+                            .border_color(rgb(SEAM))
+                            .text_color(rgb(TEXT))
+                            .text_size(px(FONT_SMALL))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER_BG)))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(ProjectPanelEvent::RequestOpenFolder);
+                            }))
+                            .child("폴더 열기…"),
+                    ),
             )
     }
 

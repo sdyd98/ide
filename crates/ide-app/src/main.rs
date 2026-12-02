@@ -45,8 +45,9 @@ use ide_core::build::{
 use ide_core::buildfiles::{self, BuildFileIssue};
 use ide_core::notes::{Note, NoteStatus, NoteStore, PreparedSend};
 use ide_core::project::{FileIndex, Project};
+use ide_core::recent::{RecentEntry, RecentList};
 use ide_core::review::{ChangeSet, DiffOptions, FileChange, ReviewRepo};
-use ide_core::solution::{self, Solution, SolutionProject};
+use ide_core::solution::{self, OpenPlan, Solution, SolutionProject};
 use ide_core::symbols::{
     self, MacroRules, OutlineItem, Symbol, SymbolIndex, SymbolKind, UsageScope,
 };
@@ -62,8 +63,8 @@ use keymap::{
     AddNote, BuildCurrentProject, BuildSolution, CancelBuild, CleanSolution, CloseTab,
     DoubleShiftTracker, FileStructurePopup, FindUsages, FocusEditor, GoToClass, GoToDefinition,
     GoToFile, GoToSymbol, LocateCurrentFile, NavigateBack, NavigateForward, NextBuildError,
-    OpenMacroRules, OpenProject, PrevBuildError, RebuildSolution, RecentFiles, SaveFile,
-    SearchEverywhere, ShortcutId, ShowIncomingCalls, ShowUsages, SwitchHeaderSource,
+    OpenFolder, OpenMacroRules, OpenProject, PrevBuildError, RebuildSolution, RecentFiles,
+    SaveFile, SearchEverywhere, ShortcutId, ShowIncomingCalls, ShowUsages, SwitchHeaderSource,
     ToggleBuildPanel, ToggleFindPanel, ToggleProblemsPanel, ToggleProjectPanel,
     ToggleStructurePanel,
 };
@@ -168,12 +169,25 @@ enum RightTool {
     Notes,
 }
 
-/// 제목 줄 오른쪽 드롭다운 선택기 열림 상태.
+/// 제목 줄 드롭다운 선택기 열림 상태.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolbarDropdown {
+    ProjectMenu,
+    SolutionPicker,
     BuildConfig,
     RunTarget,
     BuildActions,
+}
+
+/// 최근 목록 항목 열기 백그라운드 결과.
+enum RecentOpenOutcome {
+    Opened {
+        project: Project,
+        plan: OpenPlan,
+        recent_items: Vec<(RecentEntry, bool)>,
+    },
+    Missing(Vec<(RecentEntry, bool)>),
+    Failed(std::io::Error),
 }
 
 /// Visual Studio 확인이나 도구 집합 선택을 마친 뒤 바로 이어서 실행할 빌드 요청.
@@ -240,10 +254,18 @@ struct Workbench {
     _symbol_popup_sub: Option<Subscription>,
     project: Option<Project>,
     project_generation: u64,
-    /// 현재 프로젝트 루트의 솔루션(`.sln`). 없으면 `None`.
+    /// 열기 요청(`plan_open`) 세대. 실패한 열기 시도가 이미 열린 프로젝트 작업을 끊지 않게 분리한다.
+    open_request_generation: u64,
+    /// 현재 프로젝트에서 열린 솔루션(`.sln`). 없으면 `None`.
     solution: Option<Solution>,
+    /// 프로젝트 루트 아래에서 찾은 모든 솔루션 목록 (루트 기준 상대 경로).
+    available_solutions: Vec<PathBuf>,
+    /// 현재 선택된 솔루션 (루트 기준 상대 경로). 파일 감시로 다시 읽을 때도 유지한다.
+    selected_solution_path: Option<PathBuf>,
     solution_generation: u64,
     solution_reload_pending: bool,
+    /// 앱 전체 최근 프로젝트·솔루션 목록과 각 루트 폴더의 존재 여부(백그라운드에서 확인).
+    recent_items: Vec<(RecentEntry, bool)>,
     /// 현재 git 브랜치(또는 분리된 HEAD 짧은 해시). 없으면 제목 줄에서 숨긴다.
     git_branch: Option<String>,
     /// 제목 줄에서 선택한 빌드 구성 (예: `"Release|x64"`). `.ide/build.json`에도 저장된다.
@@ -542,6 +564,9 @@ impl Workbench {
                 ProjectPanelEvent::RequestOpenProject => {
                     this.on_open_project(&OpenProject, window, cx);
                 }
+                ProjectPanelEvent::RequestOpenFolder => {
+                    this.on_open_folder(&OpenFolder, window, cx);
+                }
                 ProjectPanelEvent::RequestLocateCurrentFile => {
                     this.on_locate_current_file(&LocateCurrentFile, window, cx);
                 }
@@ -649,9 +674,13 @@ impl Workbench {
             _symbol_popup_sub: None,
             project: None,
             project_generation: 0,
+            open_request_generation: 0,
             solution: None,
+            available_solutions: Vec::new(),
+            selected_solution_path: None,
             solution_generation: 0,
             solution_reload_pending: false,
+            recent_items: Vec::new(),
             git_branch: None,
             selected_configuration: None,
             selected_run_target: None,
@@ -704,8 +733,11 @@ impl Workbench {
         };
 
         wb.start_vs_discovery(false, cx);
-        if let Some(dir) = initial_dir {
-            wb.open_project_path(dir, window, cx);
+        if let Some(path) = initial_dir {
+            wb.load_recent_list_on_startup(false, window, cx);
+            wb.open_path_with_plan(path, window, cx);
+        } else {
+            wb.load_recent_list_on_startup(true, window, cx);
         }
 
         wb
@@ -719,26 +751,100 @@ impl Workbench {
             || self.notes_panel.read(cx).is_composing(cx)
     }
 
-    fn open_project_path(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_generation = self.project_generation.wrapping_add(1);
-        let generation = self.project_generation;
-        self.status_notice = Some("프로젝트 여는 중…".into());
+    /// 앱 시작 시 최근 목록을 백그라운드에서 읽는다. 인자 없이 켰으면 존재하는 첫 항목을 바로 연다.
+    fn load_recent_list_on_startup(
+        &mut self,
+        auto_open_last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let items = cx
+                .background_executor()
+                .spawn(async move {
+                    RecentList::load()
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            let exists = e.exists();
+                            (e, exists)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update_in(cx, |wb, window, cx| {
+                wb.recent_items = items;
+                if auto_open_last
+                    && wb.project.is_none()
+                    && wb.open_request_generation == 0
+                    && let Some((entry, _)) =
+                        wb.recent_items.iter().find(|(_, exists)| *exists).cloned()
+                {
+                    wb.open_recent_entry(entry, window, cx);
+                    return;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 폴더 또는 `.sln` 경로를 백그라운드 `solution::plan_open`으로 해석해 연다.
+    /// `.sln`을 직접 골랐으면(`.ide/build.json`의 `solution`) 기억하고, 최근 목록을 갱신한다.
+    fn open_path_with_plan(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_request_generation = self.open_request_generation.wrapping_add(1);
+        let req_gen = self.open_request_generation;
+        self.toolbar_dropdown = None;
+        self.status_notice = Some("여는 중…".into());
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let opened = cx
                 .background_executor()
-                .spawn(async move { Project::open(dir) })
+                .spawn(async move {
+                    let plan = solution::plan_open(&path)?;
+                    let project = Project::open(plan.root.clone())?;
+                    if plan.chosen_by_user
+                        && let Some(sln_rel) = &plan.solution
+                    {
+                        let mut settings = BuildSettings::load(&plan.root).unwrap_or_default();
+                        if settings.solution.as_deref() != Some(sln_rel.as_path()) {
+                            settings.solution = Some(sln_rel.clone());
+                            if let Err(err) = settings.save(&plan.root) {
+                                eprintln!("[ide] .ide/build.json 솔루션 저장 실패: {err}");
+                            }
+                        }
+                    }
+                    let mut recent = RecentList::load();
+                    recent.touch(&plan.root, plan.solution.as_deref());
+                    if let Err(err) = recent.save() {
+                        eprintln!("[ide] recent.json 저장 실패: {err}");
+                    }
+                    let recent_items = recent
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            let exists = e.exists();
+                            (e, exists)
+                        })
+                        .collect::<Vec<_>>();
+                    Ok::<_, std::io::Error>((project, plan, recent_items))
+                })
                 .await;
+
             let _ = this.update_in(cx, |wb, window, cx| {
-                if wb.project_generation != generation {
+                if wb.open_request_generation != req_gen {
                     return;
                 }
                 match opened {
-                    Ok(project) => wb.install_project(project, generation, window, cx),
-                    Err(e) => {
-                        wb.status_notice = Some(format!("프로젝트 열기 실패: {e}"));
-                        cx.notify();
+                    Ok((project, plan, recent_items)) => {
+                        wb.recent_items = recent_items;
+                        wb.project_generation = wb.project_generation.wrapping_add(1);
+                        let project_gen = wb.project_generation;
+                        wb.install_project(project, plan, project_gen, window, cx);
+                    }
+                    Err(err) => {
+                        wb.set_transient_notice(format_open_error(&err), cx);
                     }
                 }
             });
@@ -746,17 +852,193 @@ impl Workbench {
         .detach();
     }
 
+    /// 최근 목록 항목을 연다. 폴더가 이미 없어졌으면 안내 후 목록에서 뺀다.
+    fn open_recent_entry(
+        &mut self,
+        entry: RecentEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_request_generation = self.open_request_generation.wrapping_add(1);
+        let req_gen = self.open_request_generation;
+        self.toolbar_dropdown = None;
+        self.status_notice = Some("여는 중…".into());
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if !entry.root.is_dir() {
+                        let mut recent = RecentList::load();
+                        recent.remove(&entry.root);
+                        let _ = recent.save();
+                        let recent_items = recent
+                            .entries
+                            .into_iter()
+                            .map(|e| {
+                                let exists = e.exists();
+                                (e, exists)
+                            })
+                            .collect::<Vec<_>>();
+                        return RecentOpenOutcome::Missing(recent_items);
+                    }
+                    match plan_open_recent_entry(&entry).and_then(|plan| {
+                        let project = Project::open(plan.root.clone())?;
+                        let mut recent = RecentList::load();
+                        recent.touch(&plan.root, plan.solution.as_deref());
+                        let _ = recent.save();
+                        let recent_items = recent
+                            .entries
+                            .into_iter()
+                            .map(|e| {
+                                let exists = e.exists();
+                                (e, exists)
+                            })
+                            .collect::<Vec<_>>();
+                        Ok((project, plan, recent_items))
+                    }) {
+                        Ok((project, plan, recent_items)) => RecentOpenOutcome::Opened {
+                            project,
+                            plan,
+                            recent_items,
+                        },
+                        Err(err) => RecentOpenOutcome::Failed(err),
+                    }
+                })
+                .await;
+
+            let _ = this.update_in(cx, |wb, window, cx| {
+                if wb.open_request_generation != req_gen {
+                    return;
+                }
+                match outcome {
+                    RecentOpenOutcome::Opened {
+                        project,
+                        plan,
+                        recent_items,
+                    } => {
+                        wb.recent_items = recent_items;
+                        wb.project_generation = wb.project_generation.wrapping_add(1);
+                        let project_gen = wb.project_generation;
+                        wb.install_project(project, plan, project_gen, window, cx);
+                    }
+                    RecentOpenOutcome::Missing(recent_items) => {
+                        wb.recent_items = recent_items;
+                        wb.set_transient_notice("폴더가 없어요", cx);
+                    }
+                    RecentOpenOutcome::Failed(err) => {
+                        wb.set_transient_notice(format_open_error(&err), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 최근 목록에서 항목 하나를 제거하고 저장한다.
+    fn remove_recent_entry(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let items = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut recent = RecentList::load();
+                    recent.remove(&root);
+                    let _ = recent.save();
+                    recent
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            let exists = e.exists();
+                            (e, exists)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.recent_items = items;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 같은 루트 안의 다른 솔루션으로 바꾼다 (프로젝트·열린 탭은 유지하고 `.ide/build.json`과 솔루션만 갱신).
+    fn switch_solution_in_current_project(
+        &mut self,
+        rel_solution: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        if self.selected_solution_path.as_deref() == Some(rel_solution.as_path()) {
+            return;
+        }
+        // 진행 중인 빌드가 있으면 이전 솔루션 빌드를 멈춘다.
+        if let Some(handle) = self.active_build.take() {
+            cx.background_executor()
+                .spawn(async move { handle.cancel() })
+                .detach();
+        }
+        self.build_generation = self.build_generation.wrapping_add(1);
+        self.pending_build = None;
+        self.build_diagnostics.clear();
+        self._build_task = None;
+        self._build_tick_task = None;
+        self.selected_solution_path = Some(rel_solution.clone());
+        self.build_settings.solution = Some(rel_solution.clone());
+        window.set_window_title(&window_title_for(&project, Some(&rel_solution)));
+
+        let root = project.root().to_path_buf();
+        let settings = self.build_settings.clone();
+        let sln_for_recent = rel_solution.clone();
+        let project_gen = self.project_generation;
+        cx.spawn(async move |this, cx| {
+            let recent_items = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Err(err) = settings.save(&root) {
+                        eprintln!("[ide] .ide/build.json 솔루션 저장 실패: {err}");
+                    }
+                    let mut recent = RecentList::load();
+                    recent.touch(&root, Some(&sln_for_recent));
+                    let _ = recent.save();
+                    recent
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            let exists = e.exists();
+                            (e, exists)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.recent_items = recent_items;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        self.start_solution_and_branch_load(project, project_gen, true, cx);
+        cx.notify();
+    }
+
     fn install_project(
         &mut self,
         project: Project,
+        plan: OpenPlan,
         generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = project.name();
-        window.set_window_title(&format!("{name} — IDE (가칭)"));
+        window.set_window_title(&window_title_for(&project, plan.solution.as_deref()));
         self.project = Some(project.clone());
         self.solution = None;
+        self.available_solutions = plan.solutions;
+        self.selected_solution_path = plan.solution;
         self.solution_generation = self.solution_generation.wrapping_add(1);
         self.solution_reload_pending = false;
         self.git_branch = None;
@@ -803,7 +1085,13 @@ impl Workbench {
         self.send_queue.clear();
         self.pending_relocate_paths.clear();
         self.relocate_pending = false;
-        self.status_notice = None;
+        self.status_notice_generation = self.status_notice_generation.wrapping_add(1);
+        self.status_notice = (plan.outside_files > 0).then(|| {
+            format!(
+                "솔루션 파일 {}개가 열린 폴더 밖에 있어 탐색·변경 보기에서 빠져요",
+                plan.outside_files
+            )
+        });
         self.close_quick_open(window, cx);
         self.close_symbol_popup(window, cx);
         self.left = Some(LeftTool::Project);
@@ -844,8 +1132,8 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 백그라운드에서 프로젝트 루트의 `.sln` 솔루션·트리와 git 브랜치를 읽고,
-    /// `SymbolIndex::set_solution`에 내 코드 범위를 반영한다 (docs/rider-ui-contract.md 3장 F-4).
+    /// 백그라운드에서 선택된 `.sln` 솔루션·트리와 git 브랜치를 읽고,
+    /// `SymbolIndex::set_solution`에 내 코드 범위를 반영한다 (docs/rider-ui-contract.md 3장 F-4, docs/sln-open-contract.md 3-4).
     fn start_solution_and_branch_load(
         &mut self,
         project: Project,
@@ -857,6 +1145,8 @@ impl Workbench {
         let sln_gen = self.solution_generation;
         let root = project.root().to_path_buf();
         let symbol_index = self.symbol_index.clone();
+        let selected_solution = self.selected_solution_path.clone();
+        let known_solutions = self.available_solutions.clone();
 
         cx.spawn(async move |this, cx| {
             let loaded = cx
@@ -864,19 +1154,26 @@ impl Workbench {
                 .spawn(async move {
                     let branch = solution::current_branch(&root);
                     let settings = BuildSettings::load(&root).unwrap_or_default();
-                    let sln_bundle = (|| {
-                        let slns = solution::find_solutions(&root);
-                        let first = slns.into_iter().next()?;
-                        let sln = solution::load(&root, &first).ok()?;
+                    let (solutions, target_sln) = if initial_load && !known_solutions.is_empty() {
+                        (known_solutions, selected_solution)
+                    } else {
+                        resolve_solution_for_reload(
+                            &root,
+                            selected_solution.as_deref(),
+                            settings.solution.as_deref(),
+                        )
+                    };
+                    let sln_bundle = target_sln.as_deref().and_then(|rel| {
+                        let sln = solution::load(&root, rel).ok()?;
                         let nodes = sln.tree();
                         let missing = project_tree::collect_missing_solution_files(&root, &sln);
                         let req_toolsets = build::required_toolsets(&root, &sln);
                         Some((sln, nodes, missing, req_toolsets))
-                    })();
+                    });
                     if let Some(index) = &symbol_index {
                         index.set_solution(sln_bundle.as_ref().map(|(sln, _, _, _)| sln));
                     }
-                    (branch, settings, sln_bundle)
+                    (branch, settings, solutions, target_sln, sln_bundle)
                 })
                 .await;
 
@@ -884,8 +1181,10 @@ impl Workbench {
                 if wb.project_generation != project_gen || wb.solution_generation != sln_gen {
                     return;
                 }
-                let (branch, settings, sln_bundle) = loaded;
+                let (branch, settings, solutions, target_sln, sln_bundle) = loaded;
                 wb.git_branch = branch;
+                wb.available_solutions = solutions;
+                wb.selected_solution_path = target_sln;
                 let saved_config = settings.configuration.clone();
                 let saved_toolset = settings.toolset_override.clone();
                 wb.build_settings = settings;
@@ -2808,6 +3107,8 @@ impl Workbench {
                 }
                 match loaded {
                     Ok(settings) => {
+                        let solution_changed = settings.solution != wb.selected_solution_path
+                            && settings.solution.is_some();
                         if let Some(cfg) = &settings.configuration
                             && wb
                                 .solution
@@ -2817,10 +3118,16 @@ impl Workbench {
                             wb.selected_configuration = Some(cfg.clone());
                         }
                         let toolset = settings.toolset_override.clone();
+                        if solution_changed {
+                            wb.selected_solution_path = settings.solution.clone();
+                        }
                         wb.build_settings = settings;
                         wb.build_panel.update(cx, |p, cx| {
                             p.set_toolset_override(toolset, cx);
                         });
+                        if solution_changed && let Some(project) = wb.project.clone() {
+                            wb.start_solution_and_branch_load(project, project_gen, false, cx);
+                        }
                         wb.set_transient_notice("빌드 설정(.ide/build.json)을 다시 읽었어요", cx);
                         cx.notify();
                     }
@@ -3060,7 +3367,8 @@ impl Workbench {
         if self.bottom == Some(BottomTool::Build) {
             let handle = self.build_panel.read(cx).focus_handle();
             window.focus(&handle, cx);
-        } else if let Some(handle) = self.editor.read(cx).active_focus_handle(cx) {
+        } else {
+            let handle = self.default_focus_handle(cx);
             window.focus(&handle, cx);
         }
         cx.notify();
@@ -4013,6 +4321,12 @@ impl Workbench {
                     let cmd = *cmd;
                     this.close_quick_open(window, cx);
                     match cmd {
+                        QuickCommand::OpenProject => {
+                            this.on_open_project(&OpenProject, window, cx);
+                        }
+                        QuickCommand::OpenFolder => {
+                            this.on_open_folder(&OpenFolder, window, cx);
+                        }
                         QuickCommand::BuildSolution => {
                             this.trigger_build(BuildAction::Build, false, cx);
                         }
@@ -4085,14 +4399,21 @@ impl Workbench {
         cx.notify();
     }
 
+    fn default_focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.project.is_some() {
+            self.editor
+                .read(cx)
+                .active_focus_handle(cx)
+                .unwrap_or_else(|| self.focus_handle.clone())
+        } else {
+            self.focus_handle.clone()
+        }
+    }
+
     fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.quick_open.take().is_some() {
             self._quick_open_sub = None;
-            let target = self
-                .editor
-                .read(cx)
-                .active_focus_handle(cx)
-                .unwrap_or_else(|| self.focus_handle.clone());
+            let target = self.default_focus_handle(cx);
             window.focus(&target, cx);
             cx.notify();
         }
@@ -4126,12 +4447,25 @@ impl Workbench {
     }
 
     fn on_open_project(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("프로젝트 폴더 열기".into()),
-        });
+        self.toolbar_dropdown = None;
+        let prompt = cx.prompt_for_paths(open_dialog_options_for_os(cfg!(target_os = "macos")));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(picked) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |wb, window, cx| {
+                wb.open_path_with_plan(picked, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn on_open_folder(&mut self, _: &OpenFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.toolbar_dropdown = None;
+        let prompt = cx.prompt_for_paths(folder_dialog_options());
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = prompt.await else {
                 return;
@@ -4140,7 +4474,7 @@ impl Workbench {
                 return;
             };
             let _ = this.update_in(cx, |wb, window, cx| {
-                wb.open_project_path(dir, window, cx);
+                wb.open_path_with_plan(dir, window, cx);
             });
         })
         .detach();
@@ -4202,11 +4536,7 @@ impl Workbench {
         if closed_note {
             return;
         }
-        let target = self
-            .editor
-            .read(cx)
-            .active_focus_handle(cx)
-            .unwrap_or_else(|| self.focus_handle.clone());
+        let target = self.default_focus_handle(cx);
         window.focus(&target, cx);
     }
 
@@ -4394,6 +4724,16 @@ impl Workbench {
         let config_open = self.toolbar_dropdown == Some(ToolbarDropdown::BuildConfig);
         let target_open = self.toolbar_dropdown == Some(ToolbarDropdown::RunTarget);
         let build_menu_open = self.toolbar_dropdown == Some(ToolbarDropdown::BuildActions);
+        let project_menu_open = self.toolbar_dropdown == Some(ToolbarDropdown::ProjectMenu);
+        let solution_menu_open = self.toolbar_dropdown == Some(ToolbarDropdown::SolutionPicker);
+        let solution_chip = self.solution.as_ref().map(|s| {
+            let rel = self
+                .selected_solution_path
+                .as_deref()
+                .map(changes_panel::normalize_rel_path)
+                .unwrap_or_else(|| changes_panel::normalize_rel_path(&s.path));
+            (s.name.clone(), rel, self.available_solutions.len() >= 2)
+        });
         let build_running = self.active_build.is_some() || self.build_panel.read(cx).is_running();
         let can_build = self.project.is_some() && self.solution.is_some();
 
@@ -4518,21 +4858,23 @@ impl Workbench {
                                     .py_0p5()
                                     .rounded(px(CONTROL_RADIUS))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(hover_overlay()))
+                                    .when(project_menu_open, |b| b.bg(rgb(SELECTED_INACTIVE_BG)))
+                                    .when(!project_menu_open, |b| {
+                                        b.hover(|s| s.bg(hover_overlay()))
+                                    })
                                     .tooltip(|window, cx| {
-                                        Tooltip::new(keymap::tooltip_with_shortcut(
-                                            "프로젝트 열기",
-                                            ShortcutId::OpenProject,
-                                        ))
-                                        .build(window, cx)
+                                        Tooltip::new("최근 프로젝트 및 열기 메뉴").build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                         window.prevent_default();
                                         cx.stop_propagation();
                                     })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toolbar_dropdown = None;
-                                        this.on_open_project(&OpenProject, window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toolbar_dropdown = toggle(
+                                            this.toolbar_dropdown,
+                                            ToolbarDropdown::ProjectMenu,
+                                        );
+                                        cx.notify();
                                     }))
                                     .child(
                                         div()
@@ -4563,6 +4905,64 @@ impl Workbench {
                                             .text_color(rgb(MUTED)),
                                     ),
                             )
+                            .when_some(solution_chip, |d, (sln_name, sln_rel, multi_sln)| {
+                                d.child(
+                                    div()
+                                        .id("toolbar-solution")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(TEXT))
+                                        .when(multi_sln, |b| {
+                                            b.cursor_pointer()
+                                                .when(solution_menu_open, |s| {
+                                                    s.bg(rgb(SELECTED_INACTIVE_BG))
+                                                })
+                                                .when(!solution_menu_open, |s| {
+                                                    s.hover(|h| h.bg(hover_overlay()))
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    |_, window, cx| {
+                                                        window.prevent_default();
+                                                        cx.stop_propagation();
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toolbar_dropdown = toggle(
+                                                        this.toolbar_dropdown,
+                                                        ToolbarDropdown::SolutionPicker,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            let tip = if multi_sln {
+                                                format!("솔루션 바꾸기 ({sln_rel})")
+                                            } else {
+                                                format!("현재 솔루션: {sln_rel}")
+                                            };
+                                            Tooltip::new(tip).build(window, cx)
+                                        })
+                                        .child(
+                                            Icon::new(IconName::Layers)
+                                                .size_3p5()
+                                                .text_color(rgb(ACCENT)),
+                                        )
+                                        .child(sln_name)
+                                        .when(multi_sln, |b| {
+                                            b.child(
+                                                Icon::new(IconName::ChevronDown)
+                                                    .size_3()
+                                                    .text_color(rgb(MUTED)),
+                                            )
+                                        }),
+                                )
+                            })
                             .when_some(git_branch, |d, branch| {
                                 d.child(
                                     div()
@@ -4922,9 +5322,402 @@ impl Workbench {
             )
     }
 
-    /// 제목 줄의 빌드 구성·실행 대상·빌드 작업 드롭다운 오버레이.
+    /// 제목 줄의 프로젝트(최근 목록)·솔루션 바꾸기·빌드 구성·실행 대상·빌드 작업 드롭다운 오버레이.
     fn toolbar_dropdown_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let kind = self.toolbar_dropdown?;
+        if kind == ToolbarDropdown::ProjectMenu {
+            let current_root = self.project.as_ref().map(|p| p.root().to_path_buf());
+            let recent_items = self.recent_items.clone();
+            let left_offset = if cfg!(target_os = "macos") {
+                px(132.)
+            } else {
+                px(68.)
+            };
+            return Some(
+                div()
+                    .id("toolbar-dropdown-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.toolbar_dropdown = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-project-menu")
+                            .absolute()
+                            .top(px(TITLE_BAR_H + 2.))
+                            .left(left_offset)
+                            .w(px(340.))
+                            .max_h(px(440.))
+                            .overflow_y_scroll()
+                            .p_1p5()
+                            .rounded(px(CONTROL_RADIUS))
+                            .bg(rgb(SURFACE_BG))
+                            .border_1()
+                            .border_color(rgb(SEAM))
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("project-menu-open")
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_SMALL))
+                                    .text_color(rgb(TEXT))
+                                    .hover(|s| s.bg(hover_overlay()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toolbar_dropdown = None;
+                                        this.on_open_project(&OpenProject, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::FolderOpen)
+                                                    .size_3p5()
+                                                    .text_color(rgb(MUTED)),
+                                            )
+                                            .child("열기…"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(MUTED))
+                                            .child(keymap::display(ShortcutId::OpenProject)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("project-menu-open-folder")
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_SMALL))
+                                    .text_color(rgb(TEXT))
+                                    .hover(|s| s.bg(hover_overlay()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toolbar_dropdown = None;
+                                        this.on_open_folder(&OpenFolder, window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Folder)
+                                            .size_3p5()
+                                            .text_color(rgb(MUTED)),
+                                    )
+                                    .child("폴더 열기…"),
+                            )
+                            .child(div().my_1().h(px(1.)).bg(rgb(SEAM)))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child("최근 프로젝트"),
+                            )
+                            .when(recent_items.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(SUBTLE))
+                                        .child("최근에 연 프로젝트가 없어요"),
+                                )
+                            })
+                            .children(recent_items.into_iter().enumerate().map(
+                                |(ix, (entry, exists))| {
+                                    let display_name = entry.display_name();
+                                    let badge = project_initials(&display_name);
+                                    let root_text = entry.root.display().to_string();
+                                    let is_current = current_root
+                                        .as_deref()
+                                        .is_some_and(|r| paths_match(r, &entry.root));
+                                    let entry_click = entry.clone();
+                                    let root_remove = entry.root.clone();
+                                    div()
+                                        .id(("project-menu-recent", ix))
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .when(is_current, |d| d.bg(rgb(SELECTED_INACTIVE_BG)))
+                                        .hover(|s| s.bg(hover_overlay()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.toolbar_dropdown = None;
+                                            this.open_recent_entry(entry_click.clone(), window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .size(px(22.))
+                                                .rounded(px(5.))
+                                                .bg(rgb(if exists {
+                                                    ACCENT
+                                                } else {
+                                                    SELECTED_INACTIVE_BG
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(if exists {
+                                                    0xffffff
+                                                } else {
+                                                    MUTED
+                                                }))
+                                                .child(badge),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(FONT_SMALL))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(if exists {
+                                                                    TEXT
+                                                                } else {
+                                                                    SUBTLE
+                                                                }))
+                                                                .child(display_name),
+                                                        )
+                                                        .when(!exists, |b| {
+                                                            b.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px_1()
+                                                                    .rounded(px(3.))
+                                                                    .bg(rgb(HOVER_BG))
+                                                                    .text_size(px(10.))
+                                                                    .text_color(rgb(SUBTLE))
+                                                                    .child("없음"),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(if exists {
+                                                            MUTED
+                                                        } else {
+                                                            SUBTLE
+                                                        }))
+                                                        .child(root_text),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("project-menu-recent-rm", ix))
+                                                .flex_shrink_0()
+                                                .size(px(18.))
+                                                .rounded(px(4.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(rgb(SUBTLE))
+                                                .hover(|s| {
+                                                    s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT))
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.remove_recent_entry(
+                                                        root_remove.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(Icon::new(IconName::Close).size_3()),
+                                        )
+                                },
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if kind == ToolbarDropdown::SolutionPicker {
+            let solutions = self.available_solutions.clone();
+            let current_sln = self.selected_solution_path.clone();
+            let left_offset = if cfg!(target_os = "macos") {
+                px(230.)
+            } else {
+                px(166.)
+            };
+            return Some(
+                div()
+                    .id("toolbar-dropdown-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.toolbar_dropdown = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-solution-menu")
+                            .absolute()
+                            .top(px(TITLE_BAR_H + 2.))
+                            .left(left_offset)
+                            .min_w(px(240.))
+                            .max_w(px(360.))
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .p_1p5()
+                            .rounded(px(CONTROL_RADIUS))
+                            .bg(rgb(SURFACE_BG))
+                            .border_1()
+                            .border_color(rgb(SEAM))
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child("솔루션 바꾸기"),
+                            )
+                            .children(solutions.into_iter().enumerate().map(|(ix, rel)| {
+                                let active = current_sln
+                                    .as_deref()
+                                    .is_some_and(|cur| paths_match(cur, &rel));
+                                let stem = solution_stem_name(&rel);
+                                let rel_text = changes_panel::normalize_rel_path(&rel);
+                                let rel_click = rel.clone();
+                                div()
+                                    .id(("toolbar-solution-item", ix))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .when(active, |d| {
+                                        d.bg(rgb(SELECTED_BG)).text_color(rgb(0xffffff))
+                                    })
+                                    .when(!active, |d| {
+                                        d.text_color(rgb(TEXT)).hover(|s| s.bg(hover_overlay()))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toolbar_dropdown = None;
+                                        this.switch_solution_in_current_project(
+                                            rel_click.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(if active {
+                                        Icon::new(IconName::Check).size_3p5().into_any_element()
+                                    } else {
+                                        div().w(px(14.)).flex_shrink_0().into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(FONT_SMALL))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(stem),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(if active {
+                                                        0xdce8ff
+                                                    } else {
+                                                        MUTED
+                                                    }))
+                                                    .child(rel_text),
+                                            ),
+                                    )
+                            }))
+                            .child(div().my_1().h(px(1.)).bg(rgb(SEAM)))
+                            .child(
+                                div()
+                                    .id("toolbar-solution-open-other")
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_SMALL))
+                                    .text_color(rgb(TEXT))
+                                    .hover(|s| s.bg(hover_overlay()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toolbar_dropdown = None;
+                                        this.on_open_project(&OpenProject, window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::FolderOpen)
+                                            .size_3p5()
+                                            .text_color(rgb(MUTED)),
+                                    )
+                                    .child("다른 솔루션 열기…"),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         if kind == ToolbarDropdown::BuildActions {
             let mut items: Vec<(&'static str, String, Option<&'static str>)> = vec![
                 (
@@ -5086,7 +5879,9 @@ impl Workbench {
                         .collect();
                     ("실행 대상", px(112.), list)
                 }
-                ToolbarDropdown::BuildActions => unreachable!(),
+                ToolbarDropdown::ProjectMenu
+                | ToolbarDropdown::SolutionPicker
+                | ToolbarDropdown::BuildActions => unreachable!(),
             };
         if rows.is_empty() {
             return None;
@@ -5162,7 +5957,9 @@ impl Workbench {
                                             ToolbarDropdown::RunTarget => {
                                                 this.selected_run_target = Some(value.clone());
                                             }
-                                            ToolbarDropdown::BuildActions => {}
+                                            ToolbarDropdown::ProjectMenu
+                                            | ToolbarDropdown::SolutionPicker
+                                            | ToolbarDropdown::BuildActions => {}
                                         }
                                         this.toolbar_dropdown = None;
                                         cx.notify();
@@ -5706,6 +6503,330 @@ impl Workbench {
                     .child(herdr_text),
             )
     }
+    /// 열린 프로젝트가 없을 때 가운데 섬에 표시하는 빈 화면 (최근 목록 + "열기…", "폴더 열기…").
+    fn welcome_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let recent_items = self.recent_items.clone();
+        let open_key = keymap::display(ShortcutId::OpenProject);
+
+        div()
+            .id("welcome-screen")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(EDITOR_BG))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(540.))
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(IconName::Layers)
+                                            .size_5()
+                                            .text_color(rgb(ACCENT)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(18.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child("IDE (가칭)"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SMALL))
+                                    .text_color(rgb(MUTED))
+                                    .child("솔루션(.sln)이나 프로젝트 폴더를 열어 시작하세요. 창에 끌어 놓아도 열려요."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("welcome-open")
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded(px(CONTROL_RADIUS))
+                                    .bg(rgb(ACCENT))
+                                    .text_color(rgb(0xffffff))
+                                    .text_size(px(FONT))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.on_open_project(&OpenProject, window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::FolderOpen).size_4())
+                                    .child("열기…")
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(0xdce8ff))
+                                            .child(open_key),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("welcome-open-folder")
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded(px(CONTROL_RADIUS))
+                                    .bg(rgb(SURFACE_BG))
+                                    .border_1()
+                                    .border_color(rgb(SEAM))
+                                    .text_color(rgb(TEXT))
+                                    .text_size(px(FONT))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.on_open_folder(&OpenFolder, window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Folder)
+                                            .size_4()
+                                            .text_color(rgb(MUTED)),
+                                    )
+                                    .child("폴더 열기…"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SMALL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(MUTED))
+                                    .child("최근 프로젝트"),
+                            )
+                            .when(recent_items.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .p_4()
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .bg(rgb(ISLAND_BG))
+                                        .border_1()
+                                        .border_color(rgb(SEAM))
+                                        .text_size(px(FONT_SMALL))
+                                        .text_color(rgb(SUBTLE))
+                                        .child("최근에 연 프로젝트가 없어요."),
+                                )
+                            })
+                            .when(!recent_items.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .bg(rgb(ISLAND_BG))
+                                        .border_1()
+                                        .border_color(rgb(SEAM))
+                                        .p_1p5()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .children(recent_items.into_iter().enumerate().map(
+                                            |(ix, (entry, exists))| {
+                                                let display_name = entry.display_name();
+                                                let badge = project_initials(&display_name);
+                                                let root_text = entry.root.display().to_string();
+                                                let sln_badge = entry
+                                                    .solution
+                                                    .as_deref()
+                                                    .map(changes_panel::normalize_rel_path);
+                                                let entry_click = entry.clone();
+                                                let root_remove = entry.root.clone();
+                                                div()
+                                                    .id(("welcome-recent", ix))
+                                                    .px_2p5()
+                                                    .py_2()
+                                                    .rounded(px(6.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2p5()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(hover_overlay()))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_recent_entry(
+                                                                entry_click.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .size(px(28.))
+                                                            .rounded(px(6.))
+                                                            .bg(rgb(if exists {
+                                                                ACCENT
+                                                            } else {
+                                                                SELECTED_INACTIVE_BG
+                                                            }))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(12.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(if exists {
+                                                                0xffffff
+                                                            } else {
+                                                                MUTED
+                                                            }))
+                                                            .child(badge),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .text_size(px(FONT))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(rgb(
+                                                                                if exists {
+                                                                                    TEXT
+                                                                                } else {
+                                                                                    SUBTLE
+                                                                                },
+                                                                            ))
+                                                                            .child(display_name),
+                                                                    )
+                                                                    .when_some(
+                                                                        sln_badge,
+                                                                        |b, sln| {
+                                                                            b.child(
+                                                                                div()
+                                                                                    .flex_shrink_0()
+                                                                                    .px_1p5()
+                                                                                    .rounded(px(4.))
+                                                                                    .bg(rgb(
+                                                                                        SURFACE_BG,
+                                                                                    ))
+                                                                                    .text_size(px(
+                                                                                        10.,
+                                                                                    ))
+                                                                                    .text_color(rgb(
+                                                                                        if exists {
+                                                                                            MUTED
+                                                                                        } else {
+                                                                                            SUBTLE
+                                                                                        },
+                                                                                    ))
+                                                                                    .child(sln),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when(!exists, |b| {
+                                                                        b.child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .px_1p5()
+                                                                                .rounded(px(4.))
+                                                                                .bg(rgb(HOVER_BG))
+                                                                                .text_size(px(10.))
+                                                                                .text_color(rgb(
+                                                                                    SUBTLE,
+                                                                                ))
+                                                                                .child("없음"),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(px(11.))
+                                                                    .text_color(rgb(if exists {
+                                                                        MUTED
+                                                                    } else {
+                                                                        SUBTLE
+                                                                    }))
+                                                                    .child(root_text),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("welcome-recent-rm", ix))
+                                                            .flex_shrink_0()
+                                                            .size(px(22.))
+                                                            .rounded(px(4.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_color(rgb(SUBTLE))
+                                                            .hover(|s| {
+                                                                s.bg(rgb(HOVER_BG))
+                                                                    .text_color(rgb(TEXT))
+                                                            })
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.remove_recent_entry(
+                                                                        root_remove.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .tooltip(|window, cx| {
+                                                                Tooltip::new("최근 목록에서 빼기")
+                                                                    .build(window, cx)
+                                                            })
+                                                            .child(Icon::new(IconName::Close).size_3()),
+                                                    )
+                                            },
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for Workbench {
@@ -5738,7 +6859,14 @@ impl Render for Workbench {
             .child(
                 resizable_panel()
                     .size_range(px(320.)..Pixels::MAX)
-                    .child(island_panel(EDITOR_BG, self.editor.clone())),
+                    .child(island_panel(
+                        EDITOR_BG,
+                        if self.project.is_some() {
+                            self.editor.clone().into_any_element()
+                        } else {
+                            self.welcome_view(cx)
+                        },
+                    )),
             )
             .child(
                 resizable_panel()
@@ -5784,6 +6912,12 @@ impl Render for Workbench {
             .relative()
             .key_context(keymap::WORKBENCH_CONTEXT)
             .track_focus(&self.focus_handle)
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.border_2().border_color(rgb(ACCENT)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(first) = paths.paths().first().cloned() {
+                    this.open_path_with_plan(first, window, cx);
+                }
+            }))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -5802,6 +6936,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::on_go_to_file))
             .on_action(cx.listener(Self::on_recent_files))
             .on_action(cx.listener(Self::on_open_project))
+            .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_locate_current_file))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_close_tab))
@@ -6267,6 +7402,114 @@ fn find_enclosing_breadcrumbs(
         out.push((func.name.clone(), func.line, func.col));
     }
     out
+}
+
+/// OS별 기본 "열기…" 대화 상자 옵션 (`docs/sln-open-contract.md` 1-1, 3-1).
+/// macOS는 한 창에서 폴더와 `.sln`을 모두 고르고, Windows는 파일 창으로 `.sln`을 고른다.
+fn open_dialog_options_for_os(is_macos: bool) -> PathPromptOptions {
+    if is_macos {
+        PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("솔루션(.sln) 또는 폴더 열기".into()),
+        }
+    } else {
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("솔루션(.sln) 열기".into()),
+        }
+    }
+}
+
+/// "폴더 열기…" 대화 상자 옵션 (macOS·Windows 공통, 단축키 없음).
+fn folder_dialog_options() -> PathPromptOptions {
+    PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("폴더 열기".into()),
+    }
+}
+
+/// 솔루션 상대 경로에서 확장자를 뺀 표시 이름을 뽑는다.
+fn solution_stem_name(rel_path: &Path) -> String {
+    rel_path
+        .file_stem()
+        .or_else(|| rel_path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel_path.display().to_string())
+}
+
+/// 프로젝트와 선택 솔루션에 맞는 창 제목을 만든다.
+fn window_title_for(project: &Project, solution_path: Option<&Path>) -> String {
+    let title = solution_path
+        .map(solution_stem_name)
+        .unwrap_or_else(|| project.name());
+    format!("{title} — IDE (가칭)")
+}
+
+/// `plan_open` / `Project::open` 실패를 상태 줄에 보여 줄 한국어 안내로 바꾼다.
+fn format_open_error(err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::InvalidInput => "폴더나 솔루션(.sln)을 골라 주세요".to_string(),
+        std::io::ErrorKind::NotFound => "폴더나 파일을 찾지 못했어요".to_string(),
+        _ => format!("열기 실패: {err}"),
+    }
+}
+
+/// 상대 솔루션 경로가 프로젝트 루트 안의 실제 `.sln` 파일인지 검사한다.
+fn valid_relative_solution(root: &Path, rel: &Path) -> Option<PathBuf> {
+    let normalized = PathBuf::from(changes_panel::normalize_rel_path(rel));
+    if normalized
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && solution::is_solution_file(&normalized)
+        && root.join(&normalized).is_file()
+    {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+/// 파일 감시·수동 새로고침으로 솔루션을 다시 읽을 때, 이전에 고른 솔루션을 유지한 채
+/// 루트 아래 솔루션 목록을 갱신한다 (`docs/sln-open-contract.md` 3-4).
+fn resolve_solution_for_reload(
+    root: &Path,
+    selected: Option<&Path>,
+    saved: Option<&Path>,
+) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let mut solutions = solution::find_solutions_deep(root);
+    let valid_selected = selected.and_then(|s| valid_relative_solution(root, s));
+    let valid_saved = saved.and_then(|s| valid_relative_solution(root, s));
+    let preferred = valid_selected.or(valid_saved);
+    if let Some(ref pref) = preferred
+        && !solutions.iter().any(|s| paths_match(s, pref))
+    {
+        solutions.insert(0, pref.clone());
+    }
+    let chosen = solution::pick_solution(&solutions, preferred.as_deref());
+    (solutions, chosen)
+}
+
+/// 최근 목록 항목을 열 때 루트를 유지한 채 `plan_open`을 실행하고,
+/// 기억한 솔루션이 아직 있으면 그 솔루션을 우선 선택한다.
+fn plan_open_recent_entry(entry: &RecentEntry) -> std::io::Result<OpenPlan> {
+    let mut plan = solution::plan_open(&entry.root)?;
+    if let Some(saved) = entry
+        .solution
+        .as_deref()
+        .and_then(|s| valid_relative_solution(&plan.root, s))
+    {
+        if !plan.solutions.iter().any(|s| paths_match(s, &saved)) {
+            plan.solutions.insert(0, saved.clone());
+        }
+        plan.solution = Some(saved);
+    }
+    Ok(plan)
 }
 
 /// 빌드 설정 파일(`.ide/build.json`) 경로인지 판정한다.
@@ -6830,5 +8073,75 @@ mod tests {
             preview,
             "\"C:\\Program Files\\MSBuild.exe\" GameServer.sln /p:PlatformToolset=v145"
         );
+    }
+
+    #[test]
+    fn plans_solution_open_dialogs_reload_and_recent_preservation() {
+        use ide_core::recent::RecentEntry;
+        use ide_core::solution;
+
+        use super::{
+            folder_dialog_options, format_open_error, open_dialog_options_for_os,
+            plan_open_recent_entry, resolve_solution_for_reload, solution_stem_name,
+        };
+
+        // 1. OS별 열기 대화 상자 규칙
+        let mac = open_dialog_options_for_os(true);
+        assert!(mac.files && mac.directories && !mac.multiple);
+        let win = open_dialog_options_for_os(false);
+        assert!(win.files && !win.directories && !win.multiple);
+        let folder = folder_dialog_options();
+        assert!(!folder.files && folder.directories && !folder.multiple);
+
+        // 2. 오류 문구 규칙
+        assert_eq!(
+            format_open_error(&std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a sln"
+            )),
+            "폴더나 솔루션(.sln)을 골라 주세요"
+        );
+        assert_eq!(solution_stem_name(Path::new("Server/Game.sln")), "Game");
+
+        // 3. fixtures/solution-nested에서 plan_open, 재로드 시 선택 유지, 최근 항목 루트 유지
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("저장소 루트")
+            .to_path_buf();
+        let nested_root = repo_root.join("fixtures/solution-nested");
+
+        let plan_game = solution::plan_open(&nested_root.join("Server/Game.sln"))
+            .expect("Server/Game.sln plan_open");
+        assert!(plan_game.chosen_by_user);
+        assert_eq!(
+            plan_game.solution.as_deref(),
+            Some(Path::new("Server/Game.sln"))
+        );
+        assert_eq!(plan_game.solutions.len(), 2);
+
+        // Tools/Tools.sln을 고른 뒤 재로드해도 Server/Game.sln으로 돌아가지 않고 유지한다
+        let (reloaded_list, reloaded_chosen) =
+            resolve_solution_for_reload(&plan_game.root, Some(Path::new("Tools/Tools.sln")), None);
+        assert_eq!(reloaded_list.len(), 2);
+        assert_eq!(
+            reloaded_chosen.as_deref(),
+            Some(Path::new("Tools/Tools.sln"))
+        );
+
+        // 최근 항목에 (solution-nested, Tools/Tools.sln)이 저장돼 있으면
+        // 다시 열 때 루트를 Tools로 줄이지 않고 solution-nested + Tools/Tools.sln을 유지한다
+        let recent_entry = RecentEntry {
+            root: plan_game.root.clone(),
+            solution: Some(PathBuf::from("Tools/Tools.sln")),
+            opened_at: 1,
+        };
+        let recent_plan = plan_open_recent_entry(&recent_entry).expect("최근 항목 plan");
+        assert_eq!(recent_plan.root, plan_game.root);
+        assert_eq!(
+            recent_plan.solution.as_deref(),
+            Some(Path::new("Tools/Tools.sln"))
+        );
+        assert_eq!(recent_plan.solutions.len(), 2);
     }
 }

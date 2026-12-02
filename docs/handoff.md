@@ -4,6 +4,45 @@
 
 ---
 
+## 2026-12-02 · Antigravity · 솔루션으로 열기 화면 (`sln-open-ui` 브랜치)
+
+### 한 일 (`docs/sln-open-contract.md` 3장 전체 반영, `crates/ide-app`만 수정)
+- `sln-open-engine`에서 `sln-open-ui` 브랜치를 만들어 `ide_core::solution::plan_open`과 `ide_core::recent::RecentList`를 화면에 연결함.
+- **3-1 & 3-2. 열기 대화 상자·`"폴더 열기…"` 동작 (`main.rs`, `keymap.rs`, `quick_open.rs`, `project_tree.rs`)**:
+  - `⌘O` / `Ctrl+O`(`OpenProject`, 라벨 `"열기…"`)는 macOS에서 `files: true, directories: true`, Windows에서 `files: true, directories: false`로 열고 고른 경로를 백그라운드 `solution::plan_open`에 넘김.
+  - 단축키 없는 `OpenFolder` 액션(`"폴더 열기…"`, `directories: true`)을 추가하고, 어디서나 검색 명령 목록(`QuickCommand::OpenProject`·`QuickCommand::OpenFolder`), 제목 줄 프로젝트 메뉴, 빈 화면, 프로젝트 창 빈 상태에 배치.
+  - `.sln`도 폴더도 아닌 경로를 고르면 기존 프로젝트를 유지한 채 상태 줄에 `"폴더나 솔루션(.sln)을 골라 주세요"` 안내(`open_request_generation` 분리).
+- **3-3. 명령줄 인자·끌어 놓기 (`main.rs`)**:
+  - 명령줄 첫 번째 인자(폴더 또는 `.sln`)와 창 전체의 `ExternalPaths` 끌어 놓기(`.on_drop` + `.drag_over` 테두리 강조) 모두 `open_path_with_plan`으로 처리.
+- **3-4. `OpenPlan` 적용·재로드 유지·`outside_files` 안내 (`main.rs`)**:
+  - 백그라운드에서 `plan_open` → `Project::open(plan.root)` → `chosen_by_user`면 `.ide/build.json`의 `solution` 저장 → `RecentList::touch`·저장 및 항목별 `exists()` 확인을 한 번에 처리.
+  - `start_solution_and_branch_load`가 `find_solutions().first()` 대신 `plan.solution`을 읽고, 파일 감시·수동 새로고침으로 솔루션을 다시 읽을 때도 `resolve_solution_for_reload`로 고른 솔루션을 유지.
+  - `.ide/build.json`을 편집·저장해 `solution` 필드가 바뀌었을 때도 솔루션을 다시 읽음.
+  - `plan.outside_files > 0`이면 상태 줄에 `"솔루션 파일 N개가 열린 폴더 밖에 있어 탐색·변경 보기에서 빠져요"` 표시.
+- **3-5. 제목 줄 솔루션 `▾` 바꾸기·프로젝트 최근 메뉴 (`main.rs`)**:
+  - 제목 줄 프로젝트 위젯(`toolbar-project`)을 누르면 `ToolbarDropdown::ProjectMenu`가 열려 `"열기…"`, `"폴더 열기…"`, `"최근 프로젝트"` 목록(표시 이름 + 아래 흐린 루트 경로, 없어진 폴더는 흐리게 + `"없음"` 표시, 누르면 `"폴더가 없어요"` 안내 후 목록에서 제거, `×` 수동 제거)을 보여 줌.
+  - 솔루션이 열려 있으면 프로젝트 위젯 옆에 `toolbar-solution`을 표시하고, 루트 안에서 솔루션을 2개 이상 찾았으면 `▾`를 붙여 `ToolbarDropdown::SolutionPicker`(솔루션 목록 + `"다른 솔루션 열기…"`)를 엶. 같은 루트 안 솔루션으로 바꾸면 프로젝트·열린 탭은 유지한 채 `.ide/build.json`·`recent.json`을 갱신하고 솔루션만 다시 읽음.
+- **3-6 & 3-7. 빈 화면·인자 없이 켤 때 마지막 항목 열기 (`main.rs`)**:
+  - 열린 프로젝트가 없을 때 가운데 섬에 `welcome_view`(최근 프로젝트 목록 + `"열기…"`, `"폴더 열기…"` 버튼)를 표시하고, 빈 화면에서 `Esc`·빠른 열기 닫기 시 포커스가 `workbench-root`로 유지되게 `default_focus_handle` 보강.
+  - 인자 없이 켜면 백그라운드에서 `RecentList::load()`를 읽어 존재하는 첫 항목(`last_existing`)을 루트·솔루션 그대로 다시 열고(`plan_open_recent_entry`), 없으면 빈 화면을 유지.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 81개, `ide-core` 102개 + ignored 6개, `herdr-client` 14개 + live 2개)
+  - 신규 테스트: `plans_solution_open_dialogs_reload_and_recent_preservation` (macOS/Windows 대화 상자 옵션, 오류 문구, `fixtures/solution-nested` `plan_open`, 재로드 시 `Tools/Tools.sln` 유지, 최근 항목 열기 시 루트 유지), `quick_open` `"폴더 열기"` 명령 검색.
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- macOS 실제 창 확인(`docs/sln-open-contract.md` 5장 1~4번) 및 Windows 실제 파일 창(`Ctrl+O` / `"폴더 열기…"`) — 요청대로 사용자·Claude 쪽에서 진행.
+
+### 다음 할 일
+- Claude / 사용자: `sln-open-ui` 브랜치에서 `IDE_APP_DATA_DIR` 임시 폴더로 `docs/sln-open-contract.md` 5장 완료 기준(macOS 실제 창 4종 시나리오, 추후 winbox에서 Windows 파일 창) 확인.
+
+---
+
 ## 2026-12-02 · Claude · 솔루션으로 열기 — 약속과 엔진 (`sln-open-engine`)
 
 ### 한 일

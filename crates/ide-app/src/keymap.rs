@@ -23,8 +23,10 @@ actions!(
         ToggleProjectPanel,
         /// 탐색기에서 현재 열린 파일 위치 찾기 (⌥⇧L / Alt+Shift+L).
         LocateCurrentFile,
-        /// 프로젝트 폴더 열기 (⌘O / Ctrl+O).
+        /// 솔루션 또는 폴더 열기 (⌘O / Ctrl+O).
         OpenProject,
+        /// 폴더 열기 (단축키 없음).
+        OpenFolder,
         /// 현재 열린 파일 저장 (⌘S / Ctrl+S).
         SaveFile,
         /// 현재 탭 닫기 (⌥⌘W·⌘W / Ctrl+Alt+W).
@@ -182,7 +184,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     },
     ShortcutSpec {
         id: ShortcutId::OpenProject,
-        label: "프로젝트 열기",
+        label: "열기…",
         mac_display: "⌘O",
         win_display: "Ctrl+O",
         mac_binding: Some("cmd-o"),

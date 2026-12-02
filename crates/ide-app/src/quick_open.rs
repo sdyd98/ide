@@ -78,6 +78,8 @@ impl QuickOpenMode {
 /// 어디서나 검색에서 실행할 수 있는 IDE 명령.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickCommand {
+    OpenProject,
+    OpenFolder,
     OpenMacroRules,
     RebuildSymbols,
     SwitchHeaderSource,
@@ -99,6 +101,22 @@ struct CommandSpec {
 }
 
 const QUICK_COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        command: QuickCommand::OpenProject,
+        label: "열기…",
+        detail: "솔루션(.sln) 파일이나 프로젝트 폴더를 열어요",
+        keywords: "열기 솔루션 프로젝트 open solution sln project",
+        icon: IconName::FolderOpen,
+        shortcut: Some(ShortcutId::OpenProject),
+    },
+    CommandSpec {
+        command: QuickCommand::OpenFolder,
+        label: "폴더 열기…",
+        detail: "프로젝트 폴더를 직접 골라 열어요",
+        keywords: "폴더 열기 디렉토리 open folder directory",
+        icon: IconName::Folder,
+        shortcut: None,
+    },
     CommandSpec {
         command: QuickCommand::BuildSolution,
         label: "솔루션 빌드",
@@ -1170,6 +1188,13 @@ mod tests {
         let en = filter_commands("macro");
         assert_eq!(en.len(), 1);
         assert_eq!(en[0].0.command, QuickCommand::OpenMacroRules);
+
+        let folder = filter_commands("폴더 열기");
+        assert!(
+            folder
+                .iter()
+                .any(|(c, _)| c.command == QuickCommand::OpenFolder)
+        );
     }
 
     #[test]
