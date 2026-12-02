@@ -7612,6 +7612,40 @@ fn format_command_preview(command: &[std::ffi::OsString]) -> String {
         .join(" ")
 }
 
+// macOS 앱 메뉴 종료 액션 (`⌘Q`). Windows는 메뉴 막대가 없어 macOS 전용으로 둔다.
+#[cfg(target_os = "macos")]
+actions!(ide_app_menu, [Quit]);
+
+/// macOS 앱 메뉴("IDE (가칭)")와 "편집" 메뉴를 구성한다.
+///
+/// Cocoa는 기본 입력란(열기 창의 "폴더로 이동" 경로 칸 등)의 ⌘C/⌘V/⌘X/⌘A를
+/// 메뉴 막대의 `OsAction` 항목으로 전달하므로, Zed와 같은 방식으로 `MenuItem::os_action`을 등록한다.
+#[cfg(target_os = "macos")]
+fn build_macos_menus() -> Vec<Menu> {
+    use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+
+    vec![
+        Menu::new("IDE (가칭)").items(vec![MenuItem::action("종료", Quit)]),
+        Menu::new("편집").items(vec![
+            MenuItem::os_action("실행 취소", Undo, OsAction::Undo),
+            MenuItem::os_action("다시 실행", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("잘라내기", Cut, OsAction::Cut),
+            MenuItem::os_action("복사", Copy, OsAction::Copy),
+            MenuItem::os_action("붙여넣기", Paste, OsAction::Paste),
+            MenuItem::os_action("모두 선택", SelectAll, OsAction::SelectAll),
+        ]),
+    ]
+}
+
+/// macOS 앱 메뉴와 전역 `⌘Q` 종료 단축키를 등록한다 (`gpui_kit::init`·`keymap::init` 호출 뒤에 실행).
+#[cfg(target_os = "macos")]
+fn install_macos_menus(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.set_menus(build_macos_menus());
+}
+
 fn main() {
     let launched = Instant::now();
     let initial_dir = std::env::args_os().nth(1).map(PathBuf::from);
@@ -7620,6 +7654,8 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             keymap::init(cx);
+            #[cfg(target_os = "macos")]
+            install_macos_menus(cx);
             theme::load_embedded_fonts(cx);
             theme::apply(cx);
             syntax::register_cpp();
@@ -8143,5 +8179,54 @@ mod tests {
             Some(Path::new("Tools/Tools.sln"))
         );
         assert_eq!(recent_plan.solutions.len(), 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn builds_macos_app_and_edit_menus_with_os_actions() {
+        use gpui_kit::{Keystroke, MenuItem, OsAction};
+
+        use super::build_macos_menus;
+
+        assert!(Keystroke::parse("cmd-q").is_ok());
+
+        let menus = build_macos_menus();
+        assert_eq!(menus.len(), 2);
+        assert_eq!(menus[0].name.as_ref(), "IDE (가칭)");
+        assert_eq!(menus[0].items.len(), 1);
+        match &menus[0].items[0] {
+            MenuItem::Action {
+                name, os_action, ..
+            } => {
+                assert_eq!(name.as_ref(), "종료");
+                assert!(os_action.is_none());
+            }
+            _ => panic!("앱 메뉴 첫 항목은 종료 액션이어야 함"),
+        }
+
+        assert_eq!(menus[1].name.as_ref(), "편집");
+        let edit_items: Vec<Option<(&str, Option<OsAction>)>> = menus[1]
+            .items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Separator => None,
+                MenuItem::Action {
+                    name, os_action, ..
+                } => Some((name.as_ref(), *os_action)),
+                _ => panic!("편집 메뉴에 예상치 못한 항목이 있음"),
+            })
+            .collect();
+        assert!(
+            edit_items
+                == vec![
+                    Some(("실행 취소", Some(OsAction::Undo))),
+                    Some(("다시 실행", Some(OsAction::Redo))),
+                    None,
+                    Some(("잘라내기", Some(OsAction::Cut))),
+                    Some(("복사", Some(OsAction::Copy))),
+                    Some(("붙여넣기", Some(OsAction::Paste))),
+                    Some(("모두 선택", Some(OsAction::SelectAll))),
+                ]
+        );
     }
 }

@@ -4,6 +4,33 @@
 
 ---
 
+## 2026-12-02 · Antigravity · macOS 앱 메뉴·편집 메뉴 (`sln-open-ui` 브랜치)
+
+### 한 일 (`crates/ide-app/src/main.rs`만 수정, macOS 전용 `cfg`)
+- `sln-open-engine`(`d5075f7`)을 빨리감기로 합친 뒤 macOS 앱 메뉴와 편집 메뉴를 추가함.
+- **앱 메뉴 (`"IDE (가칭)"`)**:
+  - `actions!(ide_app_menu, [Quit])`와 전역 `KeyBinding::new("cmd-q", Quit, None)`, `cx.on_action(|_: &Quit, cx| cx.quit())`을 등록하고 `Menu::new("IDE (가칭)").items(vec![MenuItem::action("종료", Quit)])`를 `cx.set_menus(...)`로 설정.
+- **편집 메뉴 (`"편집"`)**:
+  - `gpui_kit::init(cx)`(입력기 `Undo`/`Redo`/`Cut`/`Copy`/`Paste`/`SelectAll` 키 바인딩 등록) 뒤에 `MenuItem::os_action` + `OsAction::Undo/Redo/Cut/Copy/Paste/SelectAll`(한국어: `실행 취소`, `다시 실행`, 구분선, `잘라내기`, `복사`, `붙여넣기`, `모두 선택`)을 등록.
+  - `NSOpenPanel` "폴더로 이동" 경로 칸 등 macOS 기본 입력란에서는 Cocoa First Responder로 `cut:`/`copy:`/`paste:`/`selectAll:`가 전달되고, 우리 편집기·빠른 열기·지시 입력·비교 화면에서는 기존 `gpui_kit::component::input` 액션이 한글 입력 상태 포함 그대로 동작하며(GPUI `performKeyEquivalent:` 선처리로 이중 실행 방지) 메뉴 클릭도 연결됨.
+- **Windows 무영향**: `Quit` 액션, `build_macos_menus`, `install_macos_menus`, 호출부, 단위 테스트 모두 `#[cfg(target_os = "macos")]`로 감싸 Windows에서는 미사용 경고나 동작 변화가 없음.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 82개 — 신규 `builds_macos_app_and_edit_menus_with_os_actions` 포함, `ide-core` 102개 + ignored 6개, `herdr-client` 14개 + live 2개)
+- `cargo build -p ide-app` 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-app/src/main.rs` 외 코드 미수정 확인.
+
+### 확인 못 한 것
+- macOS 실제 창에서 `⌘Q` 종료, 열기 창 "폴더로 이동" `⌘V`/`⌘A`, 편집기·빠른 열기·지시 입력의 영어/한글 입력 상태 `⌘C`/`⌘V`/`⌘Z`/`⌘A` 동작 — 요청대로 Claude/사용자 쪽에서 확인.
+
+### 다음 할 일
+- Claude: macOS 실제 창에서 위 3가지 확인 후 `main`에 합치기.
+
+---
+
 ## 2026-12-02 · Claude · 솔루션으로 열기 확인 (macOS 실제 창)
 
 ### 확인한 것 (`585edc9`, 시험 사본과 `IDE_APP_DATA_DIR` 임시 폴더로, 한글 입력 상태)
