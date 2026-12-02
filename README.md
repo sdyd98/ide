@@ -14,11 +14,11 @@ Rust와 GPUI(`gpui-kit`)로 만들고, macOS와 Windows를 똑같이 지원한�
 
 | 단계 | 내용 | 상태 |
 | :-- | :-- | :-- |
-| 1. 코드 보기 | 파일·솔루션 트리(`.sln`/`.vcxproj`/`.filters`), C++ 강조, 빠른 파일 열기, CP949·UTF-16 인코딩, 자동 다시 읽기 | 완료 |
+| 1. 코드 보기 | 솔루션(`.sln`)을 골라 열기(시작 폴더·솔루션 자동 결정, 최근 목록), 파일·솔루션 트리(`.sln`/`.vcxproj`/`.filters`), C++ 강조, 빠른 파일 열기, CP949·UTF-16 인코딩, 자동 다시 읽기 | 완료 |
 | 2. 변경 보기 | 변경 목록, diff, 검토 기준점, 빌드 파일 짝 검사(`.vcxproj`·`CMakeLists.txt` 누락 경고) | 완료 |
 | 3. 지휘 | herdr 에이전트 상태, 줄을 골라 지시 보내기, 지시 위치 추적, 대기열 | 완료 |
 | 4. 탐색 | 심볼 찾기, 정의로 이동, 참조·호출 찾기(기본은 내 코드만), 헤더↔소스 | 완료 |
-| 5. 빌드 | Windows MSBuild 빌드, 오류 목록과 줄 이동, 오류를 에이전트에게 보내기 | 진행 중 |
+| 5. 빌드 | Windows MSBuild 빌드(설치된 Visual Studio 자동 인식), 한글·영어 오류 목록과 줄 이동, 오류를 에이전트에게 보내기 | 구현 완료, Windows 실제 확인 중 |
 | 6. 정밀 탐색 | clangd 연결 (지금 엔진이 먼저 답하고 clangd가 정확한 답으로 교체) | 계획 |
 
 자세한 계획은 [`docs/plan.md`](docs/plan.md), 정한 것은 [`docs/decisions.md`](docs/decisions.md).
@@ -33,11 +33,11 @@ Rust와 GPUI(`gpui-kit`)로 만들고, macOS와 Windows를 똑같이 지원한�
 - (선택) herdr: 에이전트 창과 지시 보내기에 쓴다. 없어도 나머지는 동작한다.
 
 ```sh
-# 폴더를 열어 실행 (인자를 빼면 빈 창이 뜨고 ⌘O / Ctrl+O로 폴더를 연다)
-cargo run -p ide-app --release -- <프로젝트 폴더>
+# 솔루션 파일이나 폴더를 열어 실행 (인자를 빼면 마지막에 연 것을 다시 연다)
+cargo run -p ide-app --release -- <솔루션.sln 또는 폴더>
 
 # 시험용 샘플
-cargo run -p ide-app --release -- samples/game-server
+cargo run -p ide-app --release -- samples/game-server/GameServer.sln
 ```
 
 ## 구조
