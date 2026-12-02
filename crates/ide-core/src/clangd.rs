@@ -2107,16 +2107,22 @@ mod tests {
         let root = project.root().to_path_buf();
         let sln = crate::solution::load(&root, Path::new("GameServer.sln")).unwrap();
         let settings = BuildSettings::default();
+        // Windows는 Visual Studio가 있으면 MSBuild 명령, 아니면(macOS 등) .vcxproj 대략.
+        let vs = crate::build::find_visual_studio().into_iter().next();
         let cdb = generate_into(
             &CdbRequest {
                 root: &root,
                 solution: Some(&sln),
-                vs: None,
+                vs: vs.as_ref(),
                 settings: &settings,
             },
             tmp.path().join("work"),
         )
         .unwrap();
+        if cfg!(windows) && vs.is_some() {
+            assert_eq!(cdb.source, crate::compdb::CdbSource::MsBuild, "{cdb:?}");
+        }
+        assert_eq!(cdb.file_count, 5, "{cdb:?}");
         let index = SymbolIndex::new(&project, MacroRules::default());
         index.set_solution(Some(&sln));
         index.build(|_, _| {});
@@ -2404,5 +2410,30 @@ mod tests {
         live.clangd.stop();
         assert!(lock(&child).try_wait().unwrap().is_some());
         assert!(!live.clangd.status().running);
+    }
+
+    /// Windows: 공식 배포본 받기 (약 30MB, 인터넷 필요). 따로 돌린다:
+    /// `cargo test -p ide-core -- --ignored clangd_download --test-threads=1`
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn clangd_download_official_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        // SAFETY: 이 시험은 혼자 돌린다 (위 명령).
+        unsafe { std::env::set_var("IDE_APP_DATA_DIR", tmp.path()) };
+        let mut last = (0, 0);
+        let bin = download(|got, total| last = (got, total)).unwrap();
+        assert_eq!(last, (DOWNLOAD_BYTES, DOWNLOAD_BYTES));
+        assert_eq!(bin.version, DOWNLOAD_VERSION);
+        assert!(bin.path.starts_with(tmp.path()));
+        assert_eq!(find(&ClangdSettings::default()).unwrap().path, bin.path);
+        // 받은 압축 파일은 지운다.
+        assert!(
+            !tmp.path()
+                .join("clangd-bin")
+                .join(format!("clangd-windows-{DOWNLOAD_VERSION}.zip"))
+                .exists()
+        );
+        unsafe { std::env::remove_var("IDE_APP_DATA_DIR") };
     }
 }
