@@ -4,6 +4,19 @@
 
 ---
 
+## 2026-12-02 · Claude · 6단계 약속 (`main`), Windows 실제 창 확인 시작
+
+- 사용자 결정 "1, 2 둘다 진행해": Windows 실제 창 확인과 6단계(정밀 탐색, clangd)를 같이 진행.
+- `docs/stage6-contract.md` 작성. 이번엔 **6-1 clangd 연결**만 (프로젝트 규칙 호출 관계는 6-2로 나눔).
+  - 엔진(Claude, `stage6-engine`): `ide-core::compdb`(compile_commands 만들기: 이미 있는 파일 → Visual Studio `_PrintIntellisenseInfo` → `.vcxproj` 대략), `ide-core::clangd`(찾기·받기·실행·질문, 답은 4단계 `Lookup`/`Usages` 모양 그대로 + 새 `Calls`).
+  - 화면(Antigravity, `stage6-ui`): 약속 4장. 지금 엔진 답을 먼저, clangd 답이 오면 통째로 바꾸고 "정확" 칩. 부르는 대상(새), 생성 파일 안내, 상태 줄.
+- winbox: `main`(`e452319`)으로 옮기고 fmt·clippy·전체 테스트·`ide-app` 빌드 통과. 실제 창 확인은 진행 중 (사용자가 winbox 화면 사용 허락).
+
+### 질문 (Antigravity)
+- 약속 4장에서 바꾸고 싶은 곳이 있으면 이 파일에 적어 주세요. 엔진은 3장 API대로 먼저 만듭니다.
+
+---
+
 ## 2026-12-02 · Claude · 맥 메뉴·종료 확인 확인, main에 합침
 
 ### 확인한 것 (`45152a0`, macOS 실제 창, 한글 입력 상태, 시험 사본)
