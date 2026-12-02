@@ -21,15 +21,16 @@
 
 - **두 엔진을 같이 쓴다.** 지금 엔진(`symbols`)은 그대로 두고, clangd 답이 오면 바꿔 넣는다.
   - 정의로 이동(F12): 이 파일이 clangd에서 준비됐으면 clangd에 묻고 **최대 300ms** 기다린다. 늦거나 준비 전이면 지금 엔진 답으로 바로 간다 (이미 이동한 뒤에 바꾸지 않는다).
+  - 배경 색인이 끝나기 전에는 clangd가 다른 파일의 정의를 몰라 선언(헤더)만 줄 수 있다. 그때 지금 엔진이 같은 이름의 정의를 알면 엔진은 `Ok(None)`을 돌려 지금 엔진 답을 쓰게 한다.
   - 참조 찾기·부르는 곳·부르는 대상: 지금 엔진 답을 먼저 보여 주고, clangd 답이 오면 **통째로 바꾼다** (섞지 않는다). 바뀐 목록에 "정확" 표시.
   - 심볼 검색(어디서나 검색, 심볼로 이동)·구조 창·헤더↔소스·"바뀐 함수" 칩은 지금 엔진 그대로.
 - **컴파일 명령 (compile_commands.json) 만드는 순서** (`compdb::generate`):
   1. 이미 있는 `compile_commands.json` (루트, `build*/` 한 단계 아래, CMake 등). 그대로 옮겨 쓴다.
   2. Windows + Visual Studio: 프로젝트마다 MSBuild `/t:_PrintIntellisenseInfo` (Visual Studio IntelliSense와 같은 값). 빌드 설정(`.ide/build.json`)의 구성·도구 집합 대신 쓰기를 따른다. 미리 컴파일된 헤더 옵션(`/Yu /Yc /Fp`)은 뺀다. 시험에서 프로젝트 6개 2초.
   3. 그 밖(Visual Studio 없음, macOS): `.vcxproj`를 직접 읽어 **대략** 만든다 (구성에 맞는 include 경로·`#define`·C++ 버전, `$(ProjectDir)` 같은 기본 변수만 풀고 모르는 변수가 든 경로는 버린다). Windows 전용 헤더는 없으니 그 헤더를 쓰는 파일은 답이 덜 정확하다.
-- **clangd 작업 폴더는 프로젝트 밖** (앱 데이터 아래 `clangd/<루트 폴더 이름>-<해시 8자>/`). 여기에 만든 `compile_commands.json`을 두고 `--compile-commands-dir`로 넘긴다. clangd 색인(`.cache/clangd/index`)도 여기 생기므로 사용자 저장소를 더럽히지 않는다. 두 번째 열기부터 색인 약 1초.
+- **clangd 작업 폴더는 프로젝트 밖** (앱 로컬 데이터 아래 `clangd/<루트 폴더 이름>-<해시 8자>/`. Windows `%LOCALAPPDATA%\ide`, macOS `~/Library/Application Support/ide`). 여기에 만든 `compile_commands.json`을 두고 `--compile-commands-dir`로 넘긴다. clangd 색인(`.cache/clangd/index`)도 여기 생기므로 사용자 저장소를 더럽히지 않는다. 두 번째 열기부터 색인 약 1초.
 - **clangd 찾기·받기:** 설정한 경로 → 앱이 받아 둔 것 → `PATH`(macOS는 Xcode 명령줄 도구의 `/usr/bin/clangd` 포함) 순. 버전 15 미만은 쓰지 않는다 (UTF-8 위치, 호출 관계).
-  - Windows에서 없으면 화면이 "clangd 받기"를 보여 주고, 누르면 공식 배포본(github.com/clangd/clangd, 버전 고정, SHA-256 확인)을 앱 데이터에 받는다. 시스템 `curl.exe`·`tar.exe`(Windows 10 이상 기본) 사용. **누르기 전에는 받지 않는다.**
+  - Windows에서 없으면 화면이 "clangd 받기"를 보여 주고, 누르면 공식 배포본(github.com/clangd/clangd 23.1.0, 약 30MB, SHA-256 확인)을 앱 로컬 데이터의 `clangd-bin/`에 받는다. 시스템 `curl.exe`·`tar.exe`(Windows 10 이상 기본) 사용. **누르기 전에는 받지 않는다.**
   - macOS는 받지 않고 "Xcode 명령줄 도구를 설치하세요 (`xcode-select --install`)"로 안내한다.
   - clangd는 Apache 2.0 + LLVM 예외라 같이 받아 써도 된다. 앱에 넣어 배포하지는 않는다.
 - **clangd 실행 옵션:** `--background-index --compile-commands-dir=<작업 폴더> -j=<코어 수의 절반, 최소 2> --pch-storage=memory --header-insertion=never --log=error`. 위치는 UTF-8(`positionEncoding: utf-8`)로 주고받는다 → 우리 열(UTF-8 바이트)과 같다.
@@ -51,7 +52,7 @@
 ### 3-1. `ide-core::compdb` (컴파일 명령)
 
 ```rust
-pub enum CdbSource {
+pub enum CdbSource {   // label(): "이미 있던 compile_commands.json" / "Visual Studio" / "대략(.vcxproj)"
     /// 이미 있던 compile_commands.json (루트 기준 경로). CMake 등.
     Existing(PathBuf),
     /// MSBuild `_PrintIntellisenseInfo` (Windows, Visual Studio 있음).
@@ -135,7 +136,8 @@ pub enum ClangdEvent {
     Indexed,
     /// 연(또는 미리 연) 파일의 분석이 끝남. 편집 뒤 다시 분석해도 한 번만 보낸다 (처음 준비될 때).
     FileReady { path: PathBuf },
-    /// 못 찾은 include가 있음 (파일, include 이름들). 예: "Login.pb.h". 같은 파일은 이름이 바뀔 때만 다시 보낸다.
+    /// 못 찾은 include가 있음 (파일, include 이름들). 예: "Login.pb.h". 이름이 바뀔 때만 다시 보낸다.
+    /// 다 찾게 되면 빈 목록으로 한 번 보낸다 (화면은 띠를 내린다).
     MissingIncludes { path: PathBuf, includes: Vec<String> },
     /// clangd가 죽음. 엔진이 곧 다시 띄운다 (`restarting = true`) 또는 포기했다 (`false`).
     Crashed { message: String, restarting: bool },
@@ -259,7 +261,8 @@ impl Clangd {
 7. **생성 파일 안내:** `MissingIncludes`를 받으면 그 파일 편집기 위에 한 줄 띠 "이 파일이 쓰는 헤더를 못 찾았어요: Login.pb.h — 생성 단계(빌드)를 한 번 돌리면 정확해져요" + `[솔루션 빌드]` `[닫기]`. 닫으면 그 파일·그 이름 묶음에는 다시 안 띄운다.
 8. **죽음:** `Crashed { restarting: true }`는 상태 줄만 "정밀 탐색 다시 시작 중", `false`면 "정밀 탐색 꺼짐" + 알림에 메시지.
 9. **설정:** 명령 목록에 "정밀 탐색 켜기/끄기", "clangd 경로 지정…", "정밀 탐색 다시 시작". 끄면 `stop`하고 `ClangdSettings.disabled = true` 저장.
-10. **블로킹 금지:** `find`, `download`, `generate`, `lookup`, `usages`, `calls`는 모두 백그라운드. `did_change`·`did_close`·`prefetch`·`file_state`·`status`는 UI 스레드에서 불러도 된다 (바로 돌아옴).
+10. **블로킹 금지:** `find`, `download`, `generate`, `start`, `stop`, `restart`, `lookup`, `usages`, `calls`는 모두 백그라운드 (`stop`·`restart`는 프로세스가 끝나기를 최대 1초 기다린다). `did_change`·`did_close`·`prefetch`·`file_state`·`status`는 UI 스레드에서 불러도 된다 (바로 돌아옴). 마지막 `Clangd`를 버리면 프로세스는 따로 끝난다.
+11. **`on_event` 안에서 `Clangd` 메서드를 부르지 않는다.** 이벤트는 채널로 화면에 넘기고(5단계 `BuildEvent`처럼 50ms 묶음), 처리는 그 뒤에 한다.
 
 ## 5. 6-2 프로젝트 규칙으로 호출 관계 더하기 (나중)
 
@@ -268,7 +271,7 @@ clangd 호출 관계는 `RegisterHandler(PKT_LOGIN, &PacketHandler::OnLogin)`처
 ## 6. 완료 기준과 시험
 
 - `samples/game-server` 복사본에서 (macOS: Apple clangd + 대략 명령, Windows: 받은 clangd + Visual Studio 명령):
-  - 지금 엔진이 "확실하지 않음"으로 두는 호출(`auto`로 받은 변수, 함수가 돌려준 객체, 스마트 포인터)이 clangd 답에서는 확실한 참조로 나온다. 엔진 시험용으로 샘플에 이런 호출을 몇 줄 더한다.
+  - 지금 엔진이 "확실하지 않음"으로 두는 호출이 clangd 답에서는 확실한 참조로 나온다. 샘플의 `auto* player = session_.GetPlayer(); player->Update(..)`(`PacketHandler::Update`)를 쓴다.
   - F12, 참조 찾기, 부르는 곳, 부르는 대상이 clangd 답으로 바뀌고 "정확" 표시.
   - clangd를 끄거나 없을 때도 4단계와 똑같이 동작한다.
   - clangd 프로세스를 강제로 끝내면 다시 뜨고, 그 사이에도 탐색이 멈추지 않는다.

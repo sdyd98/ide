@@ -424,8 +424,9 @@ impl Drop for Inner {
             .unwrap_or_else(|e| e.into_inner())
             .proc
             .take();
+        // 화면 스레드에서 마지막 핸들을 버려도 멈추지 않게 따로 끝낸다.
         if let Some(p) = proc {
-            p.shutdown(Duration::from_millis(200));
+            std::thread::spawn(move || p.shutdown(Duration::from_millis(500)));
         }
     }
 }
@@ -750,6 +751,11 @@ impl Clangd {
     /// 루트 안이면 루트 기준, 밖이면 절대 경로.
     fn rel(&self, abs: &Path) -> PathBuf {
         relativize(&self.inner.root, abs)
+    }
+
+    /// clangd가 준 경로를 우리가 연 파일 키와 같은 꼴로 (Windows 드라이브 글자 대소문자 등).
+    fn key(&self, abs: &Path) -> PathBuf {
+        self.abs(&self.rel(abs))
     }
 
     fn spawn_process(&self) -> io::Result<()> {
@@ -1112,6 +1118,7 @@ impl Clangd {
             return;
         };
         let rel = self.rel(&abs);
+        let abs = self.key(&abs);
         let Some(doc) = st.docs.get_mut(&abs) else {
             return;
         };
@@ -1541,7 +1548,7 @@ impl Clangd {
         if let Some(found) = index.symbol_at(&rel, loc.line, loc.col) {
             return found;
         }
-        let text = texts.get(&loc.abs);
+        let text = texts.get(&self.key(&loc.abs));
         let line_text = text
             .as_deref()
             .and_then(|t| t.split('\n').nth(loc.line as usize - 1))
