@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-kit = { workspace = true, features = ["tree-sitter-cpp"] }
-herdr-client.workspace = true
 ide-core.workspace = true
 serde_json.workspace = true
 # C++ 강조 규칙을 C 규칙과 합쳐 다시 등록하려고 직접 쓴다 (gpui-component와 같은 버전대).

@@ -182,7 +182,7 @@ pub fn missing_toolsets(required: &[String], vs: &VsInstall) -> Vec<String> {
 }
 
 /// `<Name>값</Name>`의 값들 (조건 속성이 붙은 `<Name Condition="..">`도).
-fn element_values(xml: &str, name: &str) -> Vec<String> {
+pub(crate) fn element_values(xml: &str, name: &str) -> Vec<String> {
     let open = format!("<{name}");
     let close = format!("</{name}>");
     let mut out = Vec::new();
@@ -320,7 +320,7 @@ pub fn msbuild_command(vs: &VsInstall, root: &Path, req: &BuildRequest) -> Vec<O
     args
 }
 
-fn windows_path(path: &Path) -> String {
+pub(crate) fn windows_path(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\")
 }
 
@@ -650,14 +650,14 @@ fn kill_tree(pid: u32) {
 
 /// GUI 앱에서 콘솔 프로그램을 띄울 때 검은 창이 뜨지 않게 한다.
 #[cfg(windows)]
-fn hide_window(command: &mut Command) {
+pub(crate) fn hide_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn hide_window(_command: &mut Command) {}
+pub(crate) fn hide_window(_command: &mut Command) {}
 
 /// 명령을 `root`에서 백그라운드 스레드로 돌린다. 이벤트는 그 스레드에서 `on_event`로 온다 (마지막은 항상 Finished).
 pub fn start(
@@ -768,7 +768,7 @@ pub fn start(
 }
 
 /// UTF-8이면 그대로, 아니면 CP949로 읽는다.
-fn decode_bytes(bytes: &[u8]) -> String {
+pub(crate) fn decode_bytes(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.trim_start_matches('\u{feff}').to_string(),
         Err(_) => encoding_rs::EUC_KR

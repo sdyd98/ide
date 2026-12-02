@@ -4,6 +4,99 @@
 
 ---
 
+## 2026-12-02 · Claude · 에이전트 기능 제거 (`remove-agents`, `stage6-ui` 위)
+
+사용자 요청(범위 "전부 제거", `docs/decisions.md` 2026-12-02). 사용자가 원해서 화면(`ide-app`)도 Claude가 고쳤다.
+
+### 한 일
+- 지움: `crates/herdr-client`, `fixtures/herdr`, `ide-core::notes`, `ide-app`의 `agents.rs`·`notes_panel.rs`·`note_decorations.rs`.
+- 화면: 오른쪽 막대(에이전트·지시 기록 창)와 오른쪽 패널 자리, 상태 줄 herdr 표시, 편집 탭 지시 막대·지시 입력창·우클릭 "지시 추가", 비교 탭 줄 사이 지시 카드와 추가 버튼, "지시 추가" 단축키(⇧⌘M / Ctrl+Shift+M), 빌드 창 체크박스·"오류 전체 선택"·"에이전트에게 고치라고 보내기", 파일 감시의 지시 위치 추적.
+- 상태 줄 구분선 `|`는 뒤에 다른 묶음이 있을 때만 그린다 (끝에 남지 않게).
+- 쓰지 않게 된 아이콘을 등록 목록에서 뺌. `ide-core` 설명·주석, README, AGENTS.md(구조·넘기기 전 확인), plan(1·3-3·3-4·5·6장), decisions 고침.
+- 그대로 둔 것: 변경 보기와 검토 기준점(`.ide/shadow.git`), 탐색, 빌드, 정밀 탐색. 예전 약속 문서(`stage3-contract.md` 등)는 기록으로 남김.
+
+### 확인한 것
+- macOS: fmt·clippy·전체 테스트 통과(ide-app 76, ide-core 114 + ignored 8; 지운 기능의 테스트만 빠짐).
+- macOS 실제 창(샘플 복사본): 오른쪽 막대 없음, 상태 줄 끝 구분선 없음, 변경 → 비교 탭 정상(줄 사이 추가 버튼 없음), 편집기 우클릭에 "지시 추가" 없음, ⇧⌘M 눌러도 아무 일 없음, 종료 뒤 프로세스 안 남음.
+- winbox: fmt·clippy·전체 테스트(ide-app 75, ide-core 113 + ignored 9)·`ide-app` 빌드 통과.
+
+### 확인 못 한 것
+- Windows 실제 창에서 빌드 창 "문제" 탭 모양(체크박스를 뺀 뒤 줄 들여쓰기). 맥에서는 빌드 오류를 만들 수 없어 못 봄.
+
+### 다음 할 일
+- Antigravity: 화면 쪽 검토. 6단계 확인에서 찾은 작은 문제 A(부르는 대상이 준비 뒤 저절로 안 채워짐)·B(꺼짐 팝오버를 말풍선이 가림)는 그대로 남아 있음.
+- `stage6-ui`·`remove-agents`를 main에 합치는 것은 사용자 승인 뒤.
+
+## 2026-12-02 · Claude · 6단계 화면 실제 창 확인 (`stage6-ui` `3f2a7d2`)
+
+### 확인한 것 (샘플 복사본, 저장소 밖, 앱 데이터는 시험 폴더로 따로)
+- 검사: macOS·winbox 모두 fmt·clippy·전체 테스트·`ide-app` 빌드 통과. `ide-core`·`herdr-client` 변경 없음.
+- **macOS** (Apple clangd 21, 대략 명령)
+  - 열자마자 "정밀 탐색". `player->Update`에서 F12 → `Player::Update` 정의. ⇧F12 → 지금 엔진 답 뒤 0.2초 안에 "정확" 3건(그 호출이 확실한 호출로). 부르는 곳 `PacketHandler::Update`, 부르는 대상 `IsDead`(라이브러리 포함을 켜면 `std::min`도).
+  - clangd를 강제로 끝내면 "정밀 탐색 다시 시작 중" → 그 사이 ⇧F12는 지금 엔진 답("확실하지 않음 1", "clangd 확인 중…")이 바로 뜨고, 다시 뜬 clangd가 "정확"으로 바꿈.
+  - "정밀 탐색 켜기/끄기"로 끄면 clangd 프로세스 없음, 4단계와 같은 답. 꺼짐 팝오버의 [정밀 탐색 켜기]로 다시 켜짐.
+  - 없는 생성 헤더 include → 편집기 위 안내 띠, 되돌리면 사라짐.
+  - 저장 안 한 편집이 있을 때 ⌘Q → 한국어 "종료 확인" → 저장하지 않고 종료 → `ide`·`clangd` 프로세스 남지 않음.
+- **Windows** (winbox, 받은 clangd 23.1.0, Visual Studio 명령)
+  - "정밀 탐색 꺼짐: clangd 없음" + [clangd 받기 (약 30 MB)] → 받기·풀기·자동 시작까지 약 5초, 툴팁 "clangd: 23.1.0 / 컴파일 명령: Visual Studio (5개 파일)".
+  - F12, ⇧F12 "정확" 3건, 부르는 곳·부르는 대상, clangd 강제 종료 뒤 다시 뜨기와 그 사이 지금 엔진 답 — macOS와 같음.
+  - 안내 띠(없는 헤더)와 [닫기] 정상.
+  - Windows 화면 문제 1~4 고친 것 확인: (1) 솔루션 메뉴 왼쪽(트리 위)에 올려도 트리 말풍선이 안 뜨고, 눌러서 솔루션이 바뀜(바뀐 뒤 clangd 1개만) (2) 빌드 중 [멈춤] → "빌드 취소됨 · 1.0초", "멈추는 중" 띠 없음, MSBuild·cl.exe 안 남음 (3) Alt+F4 → 한국어 "종료 확인" (4) 관리자 권한 herdr → "관리자 권한으로 뜬 herdr라 연결하지 못했어요…" 안내.
+  - 종료 뒤 `ide.exe`·`clangd.exe` 안 남음.
+
+### 찾은 작은 문제 (화면)
+- A. 찾기 창 "부르는 대상"을 정밀 탐색이 꺼졌거나 준비 전일 때 열면 "정밀 탐색이 준비되면 보여요"가 뜨는데, 준비된 뒤에도 저절로 채워지지 않는다([다시 찾기]를 눌러야 함). 꺼 둔 상태라면 "꺼져 있어요"가 맞다.
+- B. (macOS) 꺼짐 팝오버를 열면 상태 줄 말풍선이 팝오버의 [clangd 경로 지정…] 버튼 위를 덮는다.
+
+### 확인 못 한 것
+- 사용자 프로젝트에서 정밀 탐색(완료 기준의 "2초 안", "27줄 참조"): 사용자 확인 뒤.
+
+### 시험 뒤 정리
+- macOS 시험 복사본은 scratchpad. winbox의 시험 폴더·받은 clangd(시험 앱 데이터 안)·화면 조작용 예약 작업·스크립트를 지움. 실제 최근 목록은 건드리지 않음(시험 앱 데이터 폴더를 따로 씀).
+
+---
+
+## 2026-12-02 · Antigravity · 6단계 정밀 탐색 화면 + Windows 화면 문제 4건 수정 (`stage6-ui`)
+
+### 한 일 (`main` → `stage6-ui`, `stage6-engine` 합병 뒤 `crates/ide-app`만 수정)
+1. **6단계 정밀 탐색 화면 (`docs/stage6-contract.md` 4장)**
+   - **시작·멈춤·재시작 흐름 (`main.rs`, `clangd_ui.rs`):** 솔루션 로드와 Visual Studio 탐색이 끝나면 백그라운드에서 `ClangdSettings::load` → `clangd::find` → `compdb::generate` → `Clangd::start` 실행. `on_event`는 채널 전송만 하고 50ms 묶음으로 UI 반영. `compdb::affects_commands` 파일 변경·솔루션 전환·빌드 구성/도구 집합/설정 변경 시 300ms 디바운스 후 `compdb::generate` → `Clangd::restart`. 프로젝트 전환·창 닫기/종료(`quit_gracefully`) 시 백그라운드에서 `Clangd::stop()`을 끝낸 뒤 종료해 프로세스가 남지 않게 함. `compdb::generate` 실패·`failed_projects`·`Crashed { restarting: false }`는 알림 영역에 표시하고 지금 엔진으로 계속 탐색.
+   - **상태 줄 & 꺼짐 팝오버 (`main.rs`, `clangd_ui.rs`):** `"정밀 탐색 준비 중"` → `"색인 중 N%"` → `"정밀 탐색"`(클릭 동작 없음) / `"정밀 탐색 다시 시작 중"` / `"정밀 탐색 꺼짐"` / `"정밀 탐색 꺼짐: clangd 없음"`. 툴팁에 clangd 버전·`CdbSource::label()`·파일 수·실패 프로젝트 표시. 꺼짐 상태 클릭 시 이유 + `[다시 시작]` / `[정밀 탐색 켜기]` / `[clangd 경로 지정…]` 팝오버, `clangd 없음`일 때 Windows는 상태 줄·팝오버에서 `[clangd 받기 (약 30 MB)]`(진행률 표시 후 자동 시작), macOS는 `xcode-select --install` 안내.
+   - **파일 동기화·미리 열기 (`editor.rs`, `main.rs`):** C/C++ 탭 열기·외부 리로드 시 즉시 `did_change`, 편집 뒤 300ms 디바운스 `did_change`(정의 이동·참조 질의 직전에는 즉시 flush), 탭 닫기 시 `did_close`, 활성 탭 열기·전환 시 헤더↔소스 짝 `prefetch`.
+   - **정의로 이동 (`main.rs`):** `file_state == Ready`이면 `Clangd::lookup(.., 300ms)` 우선 시도, `Ok(None)`/오류면 지금 엔진 `lookup`으로 즉시 폴백.
+   - **참조 찾기·사용처 팝업·부르는 곳·부르는 대상 (`find_panel.rs`, `symbol_popup.rs`, `main.rs`, `keymap.rs`):**
+     - `⇧F12`·`⇧⌥F`·`⌥⌘F`는 지금 엔진 답을 바로 띄우고 동시에 `Clangd::usages`/`calls(Incoming)`(15초)를 호출. 답이 오면 목록을 통째로 교체하고 `"정확"` 칩 표시(불확실·다른 클래스 제외 배너 숨김) 및 상위 4개 파일 `prefetch`. 그 사이는 `"clangd 확인 중…"` 표시, 실패·시간 초과면 표시만 제거. 세대 번호로 늦은 답 폐기, `"라이브러리 포함"` 토글 시 둘 다 재조회.
+     - 찾기 창 머리글에 `"참조 전체"` / `"부르는 곳"` / `"부르는 대상"` 전환 추가. `"부르는 대상"`은 clangd 전용(`Calls(Outgoing)`), 준비 전이면 `"정밀 탐색이 준비되면 보여요"`, 항목 = 불리는 함수, 펼치면 호출 줄들, 누르면 호출 줄 이동(오른쪽 위치 칩은 함수 정의 이동). 사용자 Rider 키맵(`docs/rider-keymap-check.md`)에 단축키가 없어 명령 목록(`QuickCommand::ShowOutgoingCalls`)과 C/C++ 편집기 우클릭 메뉴에 배치.
+   - **생성 파일 안내 (`editor.rs`, `clangd_ui.rs`, `main.rs`):** `MissingIncludes` 수신 시 해당 파일 편집기 위에 `"이 파일이 쓰는 헤더를 못 찾았어요: … — 생성 단계(빌드)를 한 번 돌리면 정확해져요"` + `[솔루션 빌드]` `[닫기]`. `[닫기]`는 해당 `(파일, 헤더 묶음)`을 기억해 다시 띄우지 않으며, 빈 목록 수신 시 띠·기억 모두 해제. 빌드 성공 시 활성 `MissingIncludes`가 남아 있으면 clangd를 재시작해 새로 생성된 헤더를 반영.
+   - **설정 명령 (`quick_open.rs`, `main.rs`):** `"정밀 탐색 켜기/끄기"`, `"clangd 경로 지정…"`, `"정밀 탐색 다시 시작"`, `"부르는 대상"` 추가.
+2. **Windows 실제 창 문제 1~4 수정**
+   - **1. 솔루션 메뉴 클릭 샘·아래 트리 툴팁 뜸 (`main.rs`, `quick_open.rs`, `symbol_popup.rs`, `project_tree.rs`):** 제목 줄 드롭다운 4종(프로젝트·솔루션·빌드 작업·빌드 구성/실행 대상)과 팝오버·모달의 backdrop 및 카드에 `.occlude()`를 추가해 뒤쪽 프로젝트 트리로 호버·툴팁·클릭이 새지 않게 차단.
+   - **2. 빌드 멈춤 뒤 `"빌드를 멈추는 중…"` 띠 잔류 (`build_panel.rs`):** `BuildPanel::finish_build`에서 `self.notice = None`으로 초기화(실패 직후 `set_notice`를 부르는 오류 안내는 그대로 유지).
+   - **3. 종료 확인 창 영어 `"Warning"` 제목 (`main.rs`):** Windows 기본 `TaskDialogIndirect`의 영어 제목을 피하기 위해 macOS·Windows 공통 한국어 GPUI 종료 확인 모달(`"종료 확인"`, `"저장하지 않은 편집이 N개 있어요"`, 파일 이름 최대 5개, `[모두 저장하고 종료]`/`[저장하지 않고 종료]`/`[취소]`, `Enter`/`Esc`/`Tab`/`←→` 지원)로 교체.
+   - **4. herdr 관리자 권한 연결 오류 원문 노출 (`agents.rs`, `main.rs`):** `format_herdr_error`로 `elevated`·`PermissionDenied`·`Access is denied`·`os error 5` 오류를 `"관리자 권한으로 뜬 herdr라 연결하지 못했어요. 같은 권한으로 IDE를 실행하거나 일반 권한 herdr를 써 주세요."` 등 한국어 안내로 변환(에이전트 창, 패인 이동, 지시 전송 모두 적용).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과
+- `cargo test -p ide-app` 89 passed (새 단위 테스트: `clangd_ui` 상태바/툴팁/배너/닫기 기억/prefetch, `find_panel` 호출 건수, `agents` herdr 권한 오류 문구, `quick_open` 6단계 명령 검색, `AppAssets` 새 아이콘 `Download`·`PhoneOutgoing` 포함)
+- `cargo test -p ide-core` 122 passed (8 ignored)
+- `cargo test -p herdr-client` 14 + 2 passed
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `cargo build -p ide-app` 통과
+- `crates/ide-core`, `crates/herdr-client`, `Cargo.toml`, `Cargo.lock`, `vendor/` 변경 없음 확인
+
+### 확인 못 한 것
+- macOS·Windows 실제 창 동작 확인 (Claude 담당)
+- Windows 대상 `ide-app` 컴파일, Windows `[clangd 받기 (약 30 MB)]` 실제 내려받기, Visual Studio `_PrintIntellisenseInfo` 기반 정밀 탐색, Windows 4건 실화면 재현 확인
+
+### 다음 할 일
+- Claude: `stage6-ui`에서 macOS·Windows 실제 창 확인 (`samples/game-server` 복사본의 6단계 완료 기준 + Windows 문제 1~4 수정 확인).
+
+### 질문
+- 없음 (엔진 API `docs/stage6-contract.md` 3장 그대로 문제없이 연결되었습니다).
+
+---
+
 ## 2026-12-02 · Claude · Windows 실제 창 확인 결과, 6단계 엔진 완료 (`stage6-engine`)
 
 ### Windows 실제 창 확인 (winbox, `main` `e452319`, 저장소 밖 샘플 복사본)

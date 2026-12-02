@@ -1,4 +1,4 @@
-//! 백그라운드 감시 스레드 콜백(`ProjectWatcher`, `AgentWatcher`)을 GPUI 비동기 태스크로 넘기는 경량 채널.
+//! 백그라운드 감시 스레드 콜백(`ProjectWatcher` 등)을 GPUI 비동기 태스크로 넘기는 경량 채널.
 //!
 //! 추가 크레이트나 별도 브리지 스레드 없이 `Waker` 기반으로 즉시 깨어난다.
 //! 감시 핸들이 drop되면 송신 측도 함께 drop되어 수신 루프가 깔끔하게 종료된다.
@@ -121,12 +121,6 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-    }
-
-    #[test]
-    fn sender_is_send_and_sync_for_agent_watcher() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<EventSender<Result<Vec<herdr_client::AgentInfo>, String>>>();
     }
 
     #[test]

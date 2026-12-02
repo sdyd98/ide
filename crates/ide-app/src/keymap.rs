@@ -31,8 +31,6 @@ actions!(
         SaveFile,
         /// 현재 탭 닫기 (⌥⌘W·⌘W / Ctrl+Alt+W).
         CloseTab,
-        /// 선택 줄에 지시 메모 추가 (⇧⌘M / Ctrl+Shift+M).
-        AddNote,
         /// 팝업 닫기 / 에디터로 포커스 복귀 (Esc).
         FocusEditor,
         /// 정의로 이동 (F12, ⌘/Ctrl+클릭, 마우스 가운데 클릭).
@@ -43,6 +41,8 @@ actions!(
         ShowUsages,
         /// 호출하는 곳 → 찾기 도구 창 (⌥⌘F / Ctrl+Alt+F).
         ShowIncomingCalls,
+        /// 부르는 대상 → 찾기 도구 창 (단축키 없음, 명령 목록·편집기 메뉴).
+        ShowOutgoingCalls,
         /// 파일 멤버로 이동 팝업 (⌥\ / Alt+\).
         FileStructurePopup,
         /// 구조 도구 창 열고 닫기 (⌥⌘T / Ctrl+Alt+T).
@@ -93,7 +93,6 @@ pub enum ShortcutId {
     OpenProject,
     SaveFile,
     CloseTab,
-    AddNote,
     FocusEditor,
     GoToDefinition,
     FindUsages,
@@ -211,16 +210,6 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_binding: Some("ctrl-alt-w"),
         // macOS는 관례인 ⌘W도 함께 유지하고, Windows의 Ctrl+F4는 제거한다.
         mac_alt_binding: Some("cmd-w"),
-        win_alt_binding: None,
-    },
-    ShortcutSpec {
-        id: ShortcutId::AddNote,
-        label: "지시 추가",
-        mac_display: "⇧⌘M",
-        win_display: "Ctrl+Shift+M",
-        mac_binding: Some("cmd-shift-m"),
-        win_binding: Some("ctrl-shift-m"),
-        mac_alt_binding: None,
         win_alt_binding: None,
     },
     ShortcutSpec {
@@ -490,7 +479,6 @@ fn make_binding(
         ShortcutId::OpenProject => KeyBinding::new(keys, OpenProject, ctx),
         ShortcutId::SaveFile => KeyBinding::new(keys, SaveFile, ctx),
         ShortcutId::CloseTab => KeyBinding::new(keys, CloseTab, ctx),
-        ShortcutId::AddNote => KeyBinding::new(keys, AddNote, ctx),
         ShortcutId::FocusEditor => KeyBinding::new(keys, FocusEditor, ctx),
         ShortcutId::GoToDefinition => KeyBinding::new(keys, GoToDefinition, ctx),
         ShortcutId::FindUsages => KeyBinding::new(keys, FindUsages, ctx),

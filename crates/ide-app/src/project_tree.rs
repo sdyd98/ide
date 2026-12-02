@@ -615,6 +615,7 @@ impl ProjectPanel {
                 .id("project-mode-menu-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {

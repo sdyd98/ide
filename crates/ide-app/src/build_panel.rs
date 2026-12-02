@@ -3,10 +3,9 @@
 //! - 위쪽에 빌드 결과 요약(진행 중 경과 시간 / 성공·실패·취소, 오류·경고 수, 걸린 시간)과
 //!   도구 집합 지정 해제·멈춤·다시 빌드 버튼을 둔다.
 //! - 아래쪽 두 탭:
-//!   - `"문제"`: 파일별로 묶은 오류·경고(오류 있는 파일·오류 항목 먼저), 체크박스로 여러 개를 골라
-//!     `"에이전트에게 고치라고 보내기"`로 3단계 지시 기록에 바로 보낼 수 있다.
+//!   - `"문제"`: 파일별로 묶은 오류·경고(오류 있는 파일·오류 항목 먼저).
 //!   - `"출력"`: MSBuild 원문을 `uniform_list`로 가상 렌더링해 수천 줄에서도 멈추지 않는다.
-//! - 항목 클릭 또는 `↑↓` + `Enter`로 해당 파일·줄·열로 이동하고, `Space`로 선택 체크박스를 토글한다.
+//! - 항목 클릭 또는 `↑↓` + `Enter`로 해당 파일·줄·열로 이동한다.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -85,8 +84,6 @@ pub enum BuildPanelEvent {
     TriggerBuild,
     /// 빌드 창 안의 `[멈춤]` 버튼 클릭.
     CancelBuild,
-    /// 선택한 오류들을 3단계 지시 기록에 넣어 에이전트에게 보내기 요청.
-    SendDiagnosticsToAgent(Vec<Diagnostic>),
     /// 빌드 설정 파일(`.ide/build.json`)을 편집기로 열기.
     OpenBuildSettings,
 }
@@ -180,30 +177,6 @@ pub fn navigable_diagnostic_indices(diagnostics: &[Diagnostic]) -> Vec<usize> {
     if !errors.is_empty() { errors } else { others }
 }
 
-/// 3단계 지시 기록에 넣을 빌드 오류/경고 메모 문구를 만든다.
-pub fn format_diagnostic_note_text(diag: &Diagnostic) -> String {
-    let kind = match diag.severity {
-        Severity::Error => "빌드 오류",
-        Severity::Warning => "빌드 경고",
-        Severity::Note => "빌드 참고",
-    };
-    let head = match &diag.code {
-        Some(code) => format!("[{kind} {code}]"),
-        None => format!("[{kind}]"),
-    };
-    let loc = match (diag.line, diag.col) {
-        (Some(l), Some(c)) => format!(" ({l}:{c})"),
-        (Some(l), None) => format!(" ({l}줄)"),
-        _ => String::new(),
-    };
-    let proj = diag
-        .project
-        .as_deref()
-        .map(|p| format!(" [{p}]"))
-        .unwrap_or_default();
-    format!("{head}{loc}{proj} {} — 고쳐 주세요", diag.message.trim())
-}
-
 /// 소요 시간을 한국어 요약(`"0.8초"`, `"12초"`, `"1분 15초"`)으로 바꾼다.
 pub fn format_duration_korean(dur: Duration) -> String {
     let secs = dur.as_secs();
@@ -283,8 +256,6 @@ pub struct BuildPanel {
     notice: Option<(bool, String)>,
     /// 접혀 있는 파일 그룹 키 집합.
     collapsed_files: HashSet<String>,
-    /// 에이전트에게 보낼 대상으로 체크한 `diagnostics` 인덱스 집합.
-    checked_indices: HashSet<usize>,
     /// 현재 키보드/클릭으로 선택(하이라이트)된 `diagnostics` 인덱스.
     selected_diag: Option<usize>,
 }
@@ -311,7 +282,6 @@ impl BuildPanel {
             show_install_guide: false,
             notice: None,
             collapsed_files: HashSet::new(),
-            checked_indices: HashSet::new(),
             selected_diag: None,
         }
     }
@@ -382,7 +352,6 @@ impl BuildPanel {
         self.show_install_guide = false;
         self.notice = None;
         self.collapsed_files.clear();
-        self.checked_indices.clear();
         self.selected_diag = None;
         cx.notify();
     }
@@ -433,7 +402,6 @@ impl BuildPanel {
         self.show_install_guide = false;
         self.notice = None;
         self.collapsed_files.clear();
-        self.checked_indices.clear();
         self.selected_diag = None;
         self.active_tab = BuildTab::Output;
         cx.notify();
@@ -478,6 +446,8 @@ impl BuildPanel {
         };
         self.live_errors = outcome.errors;
         self.live_warnings = outcome.warnings;
+        // "빌드를 멈추는 중…" 등 진행 중 안내 띠를 종료 시 비운다 (실패 직후 set_notice로 넣는 오류는 유지).
+        self.notice = None;
         let show_problems = !self.diagnostics.is_empty() || !outcome.success;
         self.run_state = BuildRunState::Finished { label, outcome };
         if show_problems && !self.diagnostics.is_empty() {
@@ -589,65 +559,6 @@ impl BuildPanel {
         // `Diagnostic::col`은 1-based, 에디터 이동은 0-based UTF-8 열.
         let col = diag.col.unwrap_or(1).saturating_sub(1);
         cx.emit(BuildPanelEvent::JumpTo { path, line, col });
-    }
-
-    fn toggle_check(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if !self.checked_indices.remove(&idx) {
-            self.checked_indices.insert(idx);
-        }
-        cx.notify();
-    }
-
-    fn toggle_file_checks(&mut self, indices: &[usize], cx: &mut Context<Self>) {
-        let all_checked =
-            !indices.is_empty() && indices.iter().all(|idx| self.checked_indices.contains(idx));
-        if all_checked {
-            for idx in indices {
-                self.checked_indices.remove(idx);
-            }
-        } else {
-            for &idx in indices {
-                self.checked_indices.insert(idx);
-            }
-        }
-        cx.notify();
-    }
-
-    fn check_all_errors(&mut self, cx: &mut Context<Self>) {
-        self.checked_indices.clear();
-        for (idx, d) in self.diagnostics.iter().enumerate() {
-            if d.severity == Severity::Error {
-                self.checked_indices.insert(idx);
-            }
-        }
-        // 오류가 하나도 없으면 경고까지 선택한다.
-        if self.checked_indices.is_empty() {
-            for idx in 0..self.diagnostics.len() {
-                self.checked_indices.insert(idx);
-            }
-        }
-        cx.notify();
-    }
-
-    fn send_selected_to_agent(&mut self, cx: &mut Context<Self>) {
-        let mut indices: Vec<usize> = if !self.checked_indices.is_empty() {
-            self.checked_indices.iter().copied().collect()
-        } else if let Some(sel) = self.selected_diag {
-            vec![sel]
-        } else {
-            return;
-        };
-        indices.sort_unstable();
-        let chosen: Vec<Diagnostic> = indices
-            .into_iter()
-            .filter_map(|i| self.diagnostics.get(i).cloned())
-            .collect();
-        if chosen.is_empty() {
-            return;
-        }
-        self.checked_indices.clear();
-        cx.emit(BuildPanelEvent::SendDiagnosticsToAgent(chosen));
-        cx.notify();
     }
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
@@ -1068,24 +979,11 @@ impl BuildPanel {
         }
 
         let groups = group_diagnostics_by_file(&self.diagnostics);
-        let checked_count = self.checked_indices.len();
-        let can_send = checked_count > 0 || self.selected_diag.is_some();
-        let send_label = if checked_count > 0 {
-            format!("에이전트에게 고치라고 보내기 ({checked_count}건)")
-        } else {
-            "에이전트에게 고치라고 보내기".to_string()
-        };
 
         let mut list_children: Vec<AnyElement> = Vec::new();
         for (g_ix, group) in groups.into_iter().enumerate() {
             let collapsed = self.collapsed_files.contains(&group.key);
             let group_key = group.key.clone();
-            let all_checked = !group.diag_indices.is_empty()
-                && group
-                    .diag_indices
-                    .iter()
-                    .all(|idx| self.checked_indices.contains(idx));
-            let group_indices_for_check = group.diag_indices.clone();
             let (file_icon, file_icon_color) = group
                 .path
                 .as_deref()
@@ -1111,30 +1009,6 @@ impl BuildPanel {
                         }
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .id(("build-file-check", g_ix))
-                            .size(px(18.))
-                            .rounded(px(3.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(hover_overlay()))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_file_checks(&group_indices_for_check, cx);
-                            }))
-                            .child(
-                                Icon::new(if all_checked {
-                                    IconName::SquareCheck
-                                } else {
-                                    IconName::Square
-                                })
-                                .size_3p5()
-                                .text_color(rgb(if all_checked { LINK } else { SUBTLE })),
-                            ),
-                    )
                     .child(
                         Icon::new(if collapsed {
                             IconName::ChevronRight
@@ -1201,7 +1075,6 @@ impl BuildPanel {
             for idx in group.diag_indices {
                 let diag = &self.diagnostics[idx];
                 let is_selected = self.selected_diag == Some(idx);
-                let is_checked = self.checked_indices.contains(&idx);
                 let (sev_icon, sev_color) = severity_visual(diag.severity);
                 let code = diag.code.clone();
                 let msg = diag.message.clone();
@@ -1239,30 +1112,6 @@ impl BuildPanel {
                             this.emit_jump_for_index(idx, cx);
                             cx.notify();
                         }))
-                        .child(
-                            div()
-                                .id(("build-diag-check", idx))
-                                .size(px(18.))
-                                .rounded(px(3.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(hover_overlay()))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_check(idx, cx);
-                                }))
-                                .child(
-                                    Icon::new(if is_checked {
-                                        IconName::SquareCheck
-                                    } else {
-                                        IconName::Square
-                                    })
-                                    .size_3p5()
-                                    .text_color(rgb(if is_checked { LINK } else { SUBTLE })),
-                                ),
-                        )
                         .child(
                             Icon::new(sev_icon)
                                 .size_3p5()
@@ -1312,106 +1161,19 @@ impl BuildPanel {
             }
         }
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            // 문제 탭 액션 막대: 오류 전체 선택 + 에이전트에게 고치라고 보내기
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(SEAM))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("build-select-all-errors")
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .bg(rgb(EDITOR_BG))
-                            .border_1()
-                            .border_color(rgb(SEAM))
-                            .cursor_pointer()
-                            .text_size(px(11.))
-                            .text_color(rgb(TEXT))
-                            .hover(|s| s.bg(hover_overlay()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.check_all_errors(cx);
-                            }))
-                            .child("오류 전체 선택"),
-                    )
-                    .when(checked_count > 0, |d| {
-                        d.child(
-                            div()
-                                .id("build-clear-selection")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .hover(|s| s.bg(hover_overlay()).text_color(rgb(TEXT)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.checked_indices.clear();
-                                    cx.notify();
-                                }))
-                                .child("선택 해제"),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("build-send-to-agent")
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_size(px(FONT_SMALL))
-                            .when(can_send, |d| {
-                                d.bg(rgb(ACCENT))
-                                    .text_color(rgb(0xffffff))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.send_selected_to_agent(cx);
-                                    }))
-                            })
-                            .when(!can_send, |d| {
-                                d.bg(rgb(EDITOR_BG))
-                                    .border_1()
-                                    .border_color(rgb(SEAM))
-                                    .text_color(rgb(SUBTLE))
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("고칠 오류를 체크하거나 고른 뒤 눌러 주세요")
-                                            .build(window, cx)
-                                    })
-                            })
-                            .child(Icon::new(IconName::Send).size_3())
-                            .child(send_label),
-                    ),
-            )
-            .child(
-                div()
-                    .id("build-problems-list")
-                    .track_scroll(&self.problems_scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .py_1()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .children(list_children),
-            )
+        div().flex_1().min_h_0().flex().flex_col().child(
+            div()
+                .id("build-problems-list")
+                .track_scroll(&self.problems_scroll)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(list_children),
+        )
     }
 
     fn render_output_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1593,12 +1355,6 @@ impl Render for BuildPanel {
                             cx.stop_propagation();
                         }
                     }
-                    "space" => {
-                        if let Some(idx) = this.selected_diag {
-                            this.toggle_check(idx, cx);
-                            cx.stop_propagation();
-                        }
-                    }
                     _ => {}
                 }
             }))
@@ -1676,10 +1432,7 @@ mod tests {
 
     use ide_core::build::{Diagnostic, OutputParser, Severity};
 
-    use super::{
-        format_diagnostic_note_text, format_duration_korean, group_diagnostics_by_file,
-        navigable_diagnostic_indices,
-    };
+    use super::{format_duration_korean, group_diagnostics_by_file, navigable_diagnostic_indices};
 
     #[test]
     fn groups_diagnostics_errors_first_and_orders_navigation() {
@@ -1732,12 +1485,6 @@ mod tests {
 
         // 다음/이전 오류 이동은 경로가 있는 오류만 먼저 순회한다.
         assert_eq!(navigable_diagnostic_indices(&diags), vec![1]);
-
-        let note = format_diagnostic_note_text(&diags[1]);
-        assert!(note.contains("[빌드 오류 C2065]"));
-        assert!(note.contains("(20:5)"));
-        assert!(note.contains("[GameServer]"));
-        assert!(note.contains("오류"));
 
         assert_eq!(format_duration_korean(Duration::from_millis(900)), "0.9초");
         assert_eq!(format_duration_korean(Duration::from_secs(12)), "12초");

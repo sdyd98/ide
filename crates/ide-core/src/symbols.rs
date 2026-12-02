@@ -467,6 +467,28 @@ impl SymbolIndex {
         }
     }
 
+    /// 지금 매크로 규칙 (6단계 clangd 답 채우기용).
+    pub(crate) fn rules(&self) -> MacroRules {
+        self.read().rules.clone()
+    }
+
+    /// 그 자리(이름 시작)에 색인된 심볼 (6단계: clangd가 준 위치를 이름·종류가 있는 심볼로).
+    pub(crate) fn symbol_at(&self, path: &Path, line: u32, col: u32) -> Option<Symbol> {
+        let st = self.read();
+        let entry = st.files.get(path)?;
+        entry
+            .symbols
+            .iter()
+            .find(|s| s.line == line && s.col == col)
+            .or_else(|| {
+                entry
+                    .symbols
+                    .iter()
+                    .find(|s| s.line == line && s.col <= col && col < s.col + s.name.len() as u32)
+            })
+            .cloned()
+    }
+
     fn read(&self) -> std::sync::RwLockReadGuard<'_, IndexState> {
         self.inner.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -2819,6 +2841,62 @@ fn push_usage(
             .unwrap_or_default(),
         container: container_name(node, src),
     });
+}
+
+/// 6단계: clangd가 준 위치들의 사용 종류와 속한 함수. `positions`는 (줄 1부터, 열 UTF-8 바이트).
+/// 결과는 `positions`와 같은 순서. 파싱하지 못하면 모두 (그 밖의 사용, 없음).
+pub(crate) fn describe_positions(
+    rel: &Path,
+    text: &str,
+    rules: &MacroRules,
+    positions: &[(u32, u32)],
+) -> Vec<(UsageKind, Option<String>)> {
+    let fallback = || positions.iter().map(|_| (UsageKind::Other, None)).collect();
+    let Some(mut parser) = new_parser() else {
+        return fallback();
+    };
+    let Some(parsed) = parse_text(&mut parser, rel, text, rules) else {
+        return fallback();
+    };
+    let src = parsed.text.as_bytes();
+    let decls: HashMap<(u32, u32), &Symbol> = parsed
+        .extracted
+        .symbols
+        .iter()
+        .map(|(s, _)| ((s.line, s.col), s))
+        .collect();
+    positions
+        .iter()
+        .map(|&(line, col)| {
+            let start = tree_sitter::Point {
+                row: line.saturating_sub(1) as usize,
+                column: col as usize,
+            };
+            let end = tree_sitter::Point {
+                row: start.row,
+                column: start.column + 1,
+            };
+            let node = parsed
+                .tree
+                .root_node()
+                .descendant_for_point_range(start, end);
+            let container = node.and_then(|n| container_name(n, src));
+            if let Some(sym) = decls.get(&(line, col)) {
+                let kind = if sym.is_definition {
+                    UsageKind::Definition
+                } else {
+                    UsageKind::Declaration
+                };
+                return (kind, container);
+            }
+            let kind = if node.is_some_and(is_call_site) {
+                UsageKind::Call
+            } else {
+                UsageKind::Other
+            };
+            (kind, container)
+        })
+        .collect()
 }
 
 // ───────────────────────────── 헤더↔소스 ─────────────────────────────
