@@ -4,6 +4,34 @@
 
 ---
 
+## 2026-12-02 · Antigravity · 저장하지 않은 편집 종료 확인 (`sln-open-ui` 브랜치)
+
+### 한 일 (`crates/ide-app`만 수정: `editor.rs`, `main.rs`)
+- **열린 탭 미저장 목록 (`editor.rs`)**: `EditorWorkspace::dirty_file_names()` 추가 (손실 없는 편집 탭 중 `dirty == true`인 파일 이름 목록을 탭 순서대로 반환).
+- **창 닫기·종료 공통 확인 (`main.rs`)**:
+  - 창 닫기(`window.on_window_should_close`: macOS 빨간 버튼, Windows 닫기/`Alt+F4`)와 macOS `⌘Q`·앱 메뉴 `"종료"`(`Quit` 액션) 모두 같은 확인 흐름(`prompt_close_with_unsaved`)을 거치도록 연결.
+  - 저장하지 않은 편집이 없으면 지금처럼 즉시 닫히고 종료됨.
+  - 저장하지 않은 편집이 있으면 `window.prompt(PromptLevel::Warning, ...)`로 `"저장하지 않은 편집이 N개 있어요"` + 본문에 파일 이름 최대 5개(`외 M개` 요약) + 버튼 3개(`PromptButton::ok("모두 저장하고 종료")`, `PromptButton::new("저장하지 않고 종료")`, `PromptButton::cancel("취소")`) 표시 (`confirming_close`로 재진입 방지).
+  - `"모두 저장하고 종료"`: 기존 `collect_dirty_save_jobs` → 백그라운드 `text::save` → `finish_dirty_save_jobs` 경로로 저장. 하나라도 실패하거나 미저장 편집이 남으면 종료하지 않고 상태 줄에 오류 안내(`"저장에 실패해 종료하지 않았어요: ..."`). 모두 성공하면 `cx.quit()`.
+  - `"저장하지 않고 종료"`: `allow_close_confirmed = true` 설정 후 `cx.quit()`.
+  - `"취소"` 또는 대화 상자 닫힘: `confirming_close`만 풀고 종료 취소.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 83개 — 신규 `formats_unsaved_close_prompt_with_max_five_filenames` 포함, `ide-core` 102개 + ignored 6개, `herdr-client` 14개 + live 2개)
+- `cargo build -p ide-app` 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-app/src/{editor.rs,main.rs}` 외 코드 미수정 확인.
+
+### 확인 못 한 것
+- macOS 실제 창(빨간 버튼·`⌘Q`·메뉴 `"종료"` + 저장 후 종료 / 저장 없이 종료 / 취소 / 저장 실패) 및 Windows 닫기/`Alt+F4` — Claude/사용자 쪽에서 확인 후 `main` 합침.
+
+### 다음 할 일
+- Claude: 실제 창에서 미저장 종료 확인 시나리오 검증 후 `sln-open-ui`를 `main`에 합치기.
+
+---
+
 ## 2026-12-02 · Antigravity · macOS 앱 메뉴·편집 메뉴 (`sln-open-ui` 브랜치)
 
 ### 한 일 (`crates/ide-app/src/main.rs`만 수정, macOS 전용 `cfg`)

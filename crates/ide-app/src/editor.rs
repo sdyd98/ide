@@ -1519,6 +1519,16 @@ impl EditorWorkspace {
         .detach();
     }
 
+    /// 저장하지 않은 편집이 있는 열린 파일 탭들의 파일 이름 목록을 탭 순서대로 돌려준다.
+    pub fn dirty_file_names(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter_map(WorkspaceTab::as_file)
+            .filter(|t| t.dirty && !t.format.is_lossy())
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
     /// 빌드 시작 전 자동 저장 대상(수정됐고 손실 없는 열린 편집 탭)의 스냅샷을 모은다.
     pub fn collect_dirty_save_jobs(&mut self, cx: &mut Context<Self>) -> Vec<DirtySaveJob> {
         let mut jobs = Vec::new();

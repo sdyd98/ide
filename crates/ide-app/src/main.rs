@@ -339,6 +339,10 @@ struct Workbench {
     /// 프로젝트 열기·감시 시작 실패·탐색 안내 등 짧은 상태 문구.
     status_notice: Option<String>,
     status_notice_generation: u64,
+    /// 저장하지 않은 편집 종료 확인 대화 상자가 열려 있거나 저장 중인지 여부 (재진입 방지).
+    confirming_close: bool,
+    /// 사용자가 종료를 확인한 뒤 창 닫기/종료를 바로 허용할지 여부.
+    allow_close_confirmed: bool,
     double_shift: DoubleShiftTracker,
     _subscriptions: Vec<Subscription>,
 }
@@ -728,9 +732,19 @@ impl Workbench {
             _watch_task: None,
             status_notice: None,
             status_notice_generation: 0,
+            confirming_close: false,
+            allow_close_confirmed: false,
             double_shift: DoubleShiftTracker::new(),
             _subscriptions: subscriptions,
         };
+
+        // 창 닫기(macOS 빨간 버튼, Windows 닫기/Alt+F4) 시 저장하지 않은 편집이 있으면 확인한다.
+        let weak_wb = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_wb
+                .update(cx, |wb, cx| wb.handle_window_should_close(window, cx))
+                .unwrap_or(true)
+        });
 
         wb.start_vs_discovery(false, cx);
         if let Some(path) = initial_dir {
@@ -749,6 +763,140 @@ impl Workbench {
             .is_some_and(|m| m.read(cx).is_composing(cx))
             || self.editor.read(cx).is_composing(cx)
             || self.notes_panel.read(cx).is_composing(cx)
+    }
+
+    /// 창 닫기(`on_window_should_close`) 시 저장하지 않은 편집이 있으면 확인 프롬프트를 띄운다.
+    fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.allow_close_confirmed {
+            return true;
+        }
+        let dirty_names = self.editor.read(cx).dirty_file_names();
+        if dirty_names.is_empty() {
+            return true;
+        }
+        self.prompt_close_with_unsaved(dirty_names, window, cx);
+        false
+    }
+
+    /// macOS `⌘Q` 및 앱 메뉴 "종료" 요청 처리. 저장하지 않은 편집이 있으면 같은 확인을 거친다.
+    #[cfg(target_os = "macos")]
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.allow_close_confirmed {
+            cx.quit();
+            return;
+        }
+        let dirty_names = self.editor.read(cx).dirty_file_names();
+        if dirty_names.is_empty() {
+            cx.quit();
+            return;
+        }
+        self.prompt_close_with_unsaved(dirty_names, window, cx);
+    }
+
+    /// 저장하지 않은 파일 목록을 보여 주고 저장 후 종료 / 저장 없이 종료 / 취소를 묻는다.
+    fn prompt_close_with_unsaved(
+        &mut self,
+        dirty_names: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 이미 확인 대화 상자가 떠 있거나 종료 전 저장 중이면 중복으로 띄우지 않는다.
+        if self.confirming_close {
+            return;
+        }
+        self.confirming_close = true;
+        let (message, detail) = format_unsaved_prompt(&dirty_names);
+        let answers = [
+            PromptButton::ok("모두 저장하고 종료"),
+            PromptButton::new("저장하지 않고 종료"),
+            PromptButton::cancel("취소"),
+        ];
+        let prompt_rx = window.prompt(PromptLevel::Warning, &message, Some(&detail), &answers, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let choice = prompt_rx.await;
+            match choice {
+                // 0: 모두 저장하고 종료
+                Ok(0) => {
+                    let save_jobs = this
+                        .update(cx, |wb, cx| {
+                            wb.status_notice_generation =
+                                wb.status_notice_generation.wrapping_add(1);
+                            wb.status_notice = Some("저장하는 중…".into());
+                            cx.notify();
+                            wb.editor
+                                .update(cx, |ed, cx| ed.collect_dirty_save_jobs(cx))
+                        })
+                        .unwrap_or_default();
+
+                    let results = if save_jobs.is_empty() {
+                        Vec::new()
+                    } else {
+                        cx.background_executor()
+                            .spawn(async move {
+                                save_jobs
+                                    .into_iter()
+                                    .map(|job| {
+                                        let res = text::save(&job.path, &job.content, &job.format)
+                                            .map_err(|e| e.to_string());
+                                        (job.path, res)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .await
+                    };
+
+                    let _ = this.update(cx, |wb, cx| {
+                        let errs = if results.is_empty() {
+                            Vec::new()
+                        } else {
+                            wb.editor
+                                .update(cx, |ed, cx| ed.finish_dirty_save_jobs(results, cx))
+                        };
+                        if !errs.is_empty() {
+                            wb.confirming_close = false;
+                            wb.status_notice_generation =
+                                wb.status_notice_generation.wrapping_add(1);
+                            wb.status_notice = Some(format!(
+                                "저장에 실패해 종료하지 않았어요: {}",
+                                errs.join(", ")
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                        if !wb.editor.read(cx).dirty_file_names().is_empty() {
+                            wb.confirming_close = false;
+                            wb.status_notice_generation =
+                                wb.status_notice_generation.wrapping_add(1);
+                            wb.status_notice = Some(
+                                "아직 저장되지 않은 편집이 남아 있어 종료하지 않았어요".into(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        wb.allow_close_confirmed = true;
+                        wb.confirming_close = false;
+                        cx.quit();
+                    });
+                }
+                // 1: 저장하지 않고 종료
+                Ok(1) => {
+                    let _ = this.update(cx, |wb, cx| {
+                        wb.allow_close_confirmed = true;
+                        wb.confirming_close = false;
+                        cx.quit();
+                    });
+                }
+                // 2: 취소 또는 대화 상자 닫힘
+                _ => {
+                    let _ = this.update(cx, |wb, cx| {
+                        wb.confirming_close = false;
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// 앱 시작 시 최근 목록을 백그라운드에서 읽는다. 인자 없이 켰으면 존재하는 첫 항목을 바로 연다.
@@ -7612,6 +7760,22 @@ fn format_command_preview(command: &[std::ffi::OsString]) -> String {
         .join(" ")
 }
 
+/// 저장하지 않은 편집 종료 확인 대화 상자의 제목과 본문(파일 이름 최대 5개)을 만든다.
+fn format_unsaved_prompt(dirty_names: &[String]) -> (String, String) {
+    const MAX_SHOWN: usize = 5;
+    let total = dirty_names.len();
+    let message = format!("저장하지 않은 편집이 {total}개 있어요");
+    let mut lines: Vec<String> = dirty_names
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|name| format!("• {name}"))
+        .collect();
+    if total > MAX_SHOWN {
+        lines.push(format!("외 {}개", total - MAX_SHOWN));
+    }
+    (message, lines.join("\n"))
+}
+
 // macOS 앱 메뉴 종료 액션 (`⌘Q`). Windows는 메뉴 막대가 없어 macOS 전용으로 둔다.
 #[cfg(target_os = "macos")]
 actions!(ide_app_menu, [Quit]);
@@ -7639,10 +7803,23 @@ fn build_macos_menus() -> Vec<Menu> {
 }
 
 /// macOS 앱 메뉴와 전역 `⌘Q` 종료 단축키를 등록한다 (`gpui_kit::init`·`keymap::init` 호출 뒤에 실행).
+/// `Quit` 실행 시 저장하지 않은 편집이 있으면 창 닫기와 같은 확인 프롬프트를 거친다.
 #[cfg(target_os = "macos")]
-fn install_macos_menus(cx: &mut App) {
+fn install_macos_menus(window_handle: AnyWindowHandle, workbench: Entity<Workbench>, cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    let weak_wb = workbench.downgrade();
+    cx.on_action(move |_: &Quit, cx| {
+        let handled = window_handle
+            .update(cx, |_, window, cx| {
+                weak_wb
+                    .update(cx, |wb, cx| wb.request_quit(window, cx))
+                    .is_ok()
+            })
+            .unwrap_or(false);
+        if !handled {
+            cx.quit();
+        }
+    });
     cx.set_menus(build_macos_menus());
 }
 
@@ -7654,8 +7831,6 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             keymap::init(cx);
-            #[cfg(target_os = "macos")]
-            install_macos_menus(cx);
             theme::load_embedded_fonts(cx);
             theme::apply(cx);
             syntax::register_cpp();
@@ -7682,11 +7857,15 @@ fn main() {
             if let Some(titlebar) = options.titlebar.as_mut() {
                 titlebar.traffic_light_position = Some(point(px(14.), px(15.)));
             }
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let (window_handle, workbench) = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("IDE (가칭)");
                 cx.new(|cx| Workbench::new(launched, initial_dir, window, cx))
             })
             .expect("창을 열지 못함");
+            #[cfg(target_os = "macos")]
+            install_macos_menus(window_handle, workbench, cx);
+            #[cfg(not(target_os = "macos"))]
+            let _ = (window_handle, workbench);
             cx.activate(true);
         });
 }
@@ -8179,6 +8358,24 @@ mod tests {
             Some(Path::new("Tools/Tools.sln"))
         );
         assert_eq!(recent_plan.solutions.len(), 2);
+    }
+
+    #[test]
+    fn formats_unsaved_close_prompt_with_max_five_filenames() {
+        use super::format_unsaved_prompt;
+
+        let one = vec!["Session.cpp".to_string()];
+        let (msg1, detail1) = format_unsaved_prompt(&one);
+        assert_eq!(msg1, "저장하지 않은 편집이 1개 있어요");
+        assert_eq!(detail1, "• Session.cpp");
+
+        let seven: Vec<String> = (1..=7).map(|i| format!("File{i}.cpp")).collect();
+        let (msg7, detail7) = format_unsaved_prompt(&seven);
+        assert_eq!(msg7, "저장하지 않은 편집이 7개 있어요");
+        assert_eq!(
+            detail7,
+            "• File1.cpp\n• File2.cpp\n• File3.cpp\n• File4.cpp\n• File5.cpp\n외 2개"
+        );
     }
 
     #[cfg(target_os = "macos")]
