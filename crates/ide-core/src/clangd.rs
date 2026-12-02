@@ -509,6 +509,18 @@ impl State {
     }
 }
 
+/// compile_commands.json에서 디스크에 있는 첫 파일 (절대 경로). 생성 파일(`*.pb.cc` 등)은
+/// 아직 없을 수 있어 건너뛴다. 블로킹 (작은 파일 읽기).
+fn first_cdb_file(cdb_dir: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(cdb_dir.join("compile_commands.json")).ok()?;
+    let entries: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    entries.iter().find_map(|entry| {
+        let dir = Path::new(entry.get("directory")?.as_str()?);
+        let file = dir.join(entry.get("file")?.as_str()?);
+        file.is_file().then_some(file)
+    })
+}
+
 fn clangd_args(cdb_dir: &Path) -> Vec<String> {
     let jobs = std::thread::available_parallelism()
         .map(|n| n.get() / 2)
@@ -920,6 +932,16 @@ impl Clangd {
         self.inner.cond.notify_all();
         self.emit(vec![ClangdEvent::Ready]);
 
+        // 열린 파일이 하나도 없으면 clangd가 컴파일 명령을 읽지 않아 배경 색인이 시작되지 않는다
+        // (실제 프로젝트에서 확인). 첫 파일을 미리 열어 바로 색인을 시작하게 한다. 이 스레드에서 읽는다.
+        let (nothing_open, cdb_dir) = {
+            let st = self.state();
+            (st.docs.is_empty(), st.cdb_dir.clone())
+        };
+        if nothing_open && let Some(abs) = first_cdb_file(&cdb_dir) {
+            self.open_from_disk(&self.key(&abs));
+        }
+
         let weak = Arc::downgrade(&self.inner);
         std::thread::spawn(move || {
             std::thread::sleep(INDEX_START_GRACE);
@@ -1085,7 +1107,9 @@ impl Clangd {
         let value = params.get("value").cloned().unwrap_or(Value::Null);
         match value.get("kind").and_then(Value::as_str) {
             Some("begin") => {
+                // 기다림이 지나 끝난 것으로 쳤더라도, 색인이 시작되면 다시 진행 중으로 본다.
                 st.index_began = true;
+                st.indexed = false;
                 st.progress = Some((0, 0));
                 events.push(ClangdEvent::Indexing { done: 0, total: 0 });
             }
@@ -2059,6 +2083,26 @@ mod tests {
     }
 
     #[test]
+    fn first_cdb_file_joins_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(first_cdb_file(dir.path()), None);
+        let base = dir.path().join("src");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("b.cpp"), "int b;").unwrap();
+        std::fs::write(base.join("c.cpp"), "int c;").unwrap();
+        // a.pb.cc는 아직 생성되지 않은 파일: 건너뛴다.
+        let cdb = json!([
+            {"directory": base.to_string_lossy(), "file": "a.pb.cc", "command": "cl a.pb.cc"},
+            {"directory": base.to_string_lossy(), "file": "b.cpp", "command": "cl b.cpp"},
+            {"directory": base.to_string_lossy(), "file": "c.cpp", "command": "cl c.cpp"},
+        ]);
+        std::fs::write(dir.path().join("compile_commands.json"), cdb.to_string()).unwrap();
+        assert_eq!(first_cdb_file(dir.path()), Some(base.join("b.cpp")));
+        std::fs::write(dir.path().join("compile_commands.json"), "[]").unwrap();
+        assert_eq!(first_cdb_file(dir.path()), None);
+    }
+
+    #[test]
     fn finds_identifiers_and_fixes_columns() {
         assert_eq!(
             identifier_in_line("  player->Update(dt);", 10).as_deref(),
@@ -2483,21 +2527,44 @@ mod tests {
             .unwrap();
             (clangd, events)
         };
+        // 이벤트 순서와 시간 (파일 이름은 출력하지 않음). 색인이 시작해 끝나거나, 90초 동안 시작하지 않을 때까지.
         let open = |label: &str| {
             let t = Instant::now();
             let (clangd, events) = start();
-            wait_for(&events, |e| *e == ClangdEvent::Ready);
-            let ready = t.elapsed();
-            let deadline = Instant::now() + Duration::from_secs(600);
-            while !clangd.status().indexed {
+            let mut timeline: Vec<String> = Vec::new();
+            let (mut began, mut last_progress) = (false, None);
+            let deadline = t + Duration::from_secs(600);
+            loop {
                 assert!(Instant::now() < deadline, "색인이 끝나지 않음");
-                std::thread::sleep(Duration::from_millis(20));
+                let e = match events.recv_timeout(Duration::from_millis(50)) {
+                    Ok(e) => e,
+                    Err(_) if !began && t.elapsed() > Duration::from_secs(90) => break,
+                    Err(_) => continue,
+                };
+                let at = t.elapsed().as_secs_f64();
+                match e {
+                    ClangdEvent::Indexing { done, total } => {
+                        if !began {
+                            timeline.push(format!("색인 시작 {at:.2}"));
+                        }
+                        began = true;
+                        last_progress = Some((done, total));
+                    }
+                    ClangdEvent::Indexed => {
+                        timeline.push(format!("색인 끝 {at:.2} {last_progress:?}"));
+                        if began {
+                            break;
+                        }
+                    }
+                    ClangdEvent::Ready => timeline.push(format!("준비 {at:.2}")),
+                    ClangdEvent::FileReady { .. } => timeline.push(format!("파일 준비 {at:.2}")),
+                    ClangdEvent::MissingIncludes { includes, .. } => {
+                        timeline.push(format!("없는 include {}개 {at:.2}", includes.len()))
+                    }
+                    ClangdEvent::Crashed { .. } => timeline.push(format!("죽음 {at:.2}")),
+                }
             }
-            println!(
-                "{label}: 질문 받을 준비 {:.2}초, 색인 끝 {:.2}초",
-                ready.as_secs_f64(),
-                t.elapsed().as_secs_f64()
-            );
+            println!("{label}: {}", timeline.join(", "));
             (clangd, events)
         };
         let (first, _events) = open("처음 열기");
@@ -2568,7 +2635,11 @@ mod tests {
             };
             times.push(t.elapsed());
             unsure += usages.items.iter().filter(|u| !u.sure).count();
-            let ours: HashSet<(String, u32)> = usages
+            // 시험 답의 줄은 종류와 상관없이 나오면 된다 (기반 클래스의 가상 함수 선언은 "선언"으로 나옴).
+            // 더 나온 줄은 대상 자신의 선언·정의를 빼고 센다.
+            let ours: HashSet<(String, u32)> =
+                usages.items.iter().map(|u| key(&u.path, u.line)).collect();
+            let ours_refs: HashSet<(String, u32)> = usages
                 .items
                 .iter()
                 .filter(is_ref)
@@ -2576,7 +2647,28 @@ mod tests {
                 .collect();
             same += ours.intersection(&truth).count();
             missed += truth.difference(&ours).count();
-            extra += ours.difference(&truth).count();
+            extra += ours_refs.difference(&truth).count();
+            // 자세히 (이름이 나옴, 로컬에서만): 놓친 줄이 clangd 날 답에는 있었는지.
+            if std::env::var("IDE_COMPARE_DETAIL").is_ok() && truth.difference(&ours).count() > 0 {
+                let raw: HashSet<(String, u32)> = clangd
+                    .ask_at(
+                        &path,
+                        "textDocument/references",
+                        line,
+                        col,
+                        json!({"context": {"includeDeclaration": true}}),
+                        Instant::now() + Duration::from_secs(30),
+                    )
+                    .map(|a| parse_locations(&a))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|l| key(&clangd.rel(&l.abs), l.line))
+                    .collect();
+                println!("  대상 {} 놓침:", target.qualified_name());
+                for k in truth.difference(&ours) {
+                    println!("    {}:{} 날 답에 {}", k.0, k.1, raw.contains(k));
+                }
+            }
             let gap: HashSet<_> = truth.difference(&engine).collect();
             engine_missed += gap.len();
             engine_missed_found += gap.iter().filter(|k| ours.contains(**k)).count();
