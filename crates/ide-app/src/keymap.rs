@@ -59,6 +59,24 @@ actions!(
         ToggleFindPanel,
         /// 매크로 무시 목록(`.ide/macros.txt`) 열기.
         OpenMacroRules,
+        /// 솔루션 빌드 (⇧⌘B / Ctrl+Shift+B).
+        BuildSolution,
+        /// 현재 프로젝트 빌드 (⌘B / Ctrl+B).
+        BuildCurrentProject,
+        /// 솔루션 다시 빌드.
+        RebuildSolution,
+        /// 솔루션 정리.
+        CleanSolution,
+        /// 진행 중인 빌드 멈춤.
+        CancelBuild,
+        /// 빌드 도구 창 열고 닫기 (⌥0 / Alt+0).
+        ToggleBuildPanel,
+        /// 문제 도구 창 열고 닫기 (⌥6 / Alt+6).
+        ToggleProblemsPanel,
+        /// 다음 빌드 오류로 이동 (⌥PageDown / Alt+PageDown).
+        NextBuildError,
+        /// 이전 빌드 오류로 이동 (⌥PageUp / Alt+PageUp).
+        PrevBuildError,
     ]
 );
 
@@ -87,6 +105,12 @@ pub enum ShortcutId {
     NavigateBack,
     NavigateForward,
     ToggleFindPanel,
+    BuildSolution,
+    BuildCurrentProject,
+    ToggleBuildPanel,
+    ToggleProblemsPanel,
+    NextBuildError,
+    PrevBuildError,
 }
 
 /// 단축키 하나의 정의(표시 이름, macOS/Windows 표기, GPUI 키 바인딩 문자열).
@@ -329,6 +353,67 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         mac_alt_binding: None,
         win_alt_binding: None,
     },
+    // 5단계 빌드 단축키 (docs/stage5-contract.md 4장: 사용자 Rider 구성 기준)
+    ShortcutSpec {
+        id: ShortcutId::BuildSolution,
+        label: "솔루션 빌드",
+        mac_display: "⇧⌘B",
+        win_display: "Ctrl+Shift+B",
+        mac_binding: Some("cmd-shift-b"),
+        win_binding: Some("ctrl-shift-b"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::BuildCurrentProject,
+        label: "현재 프로젝트 빌드",
+        mac_display: "⌘B",
+        win_display: "Ctrl+B",
+        mac_binding: Some("cmd-b"),
+        win_binding: Some("ctrl-b"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::ToggleBuildPanel,
+        label: "빌드 창",
+        mac_display: "⌥0",
+        win_display: "Alt+0",
+        mac_binding: Some("alt-0"),
+        win_binding: Some("alt-0"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::ToggleProblemsPanel,
+        label: "문제 창",
+        mac_display: "⌥6",
+        win_display: "Alt+6",
+        mac_binding: Some("alt-6"),
+        win_binding: Some("alt-6"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::NextBuildError,
+        label: "다음 오류",
+        mac_display: "⌥PageDown",
+        win_display: "Alt+PageDown",
+        mac_binding: Some("alt-pagedown"),
+        win_binding: Some("alt-pagedown"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
+    ShortcutSpec {
+        id: ShortcutId::PrevBuildError,
+        label: "이전 오류",
+        mac_display: "⌥PageUp",
+        win_display: "Alt+PageUp",
+        mac_binding: Some("alt-pageup"),
+        win_binding: Some("alt-pageup"),
+        mac_alt_binding: None,
+        win_alt_binding: None,
+    },
 ];
 
 /// 빈 에디터 중앙에 안내할 대표 단축키 순서 (Rider 빈 화면 스타일).
@@ -417,6 +502,12 @@ fn make_binding(
         ShortcutId::NavigateBack => KeyBinding::new(keys, NavigateBack, ctx),
         ShortcutId::NavigateForward => KeyBinding::new(keys, NavigateForward, ctx),
         ShortcutId::ToggleFindPanel => KeyBinding::new(keys, ToggleFindPanel, ctx),
+        ShortcutId::BuildSolution => KeyBinding::new(keys, BuildSolution, ctx),
+        ShortcutId::BuildCurrentProject => KeyBinding::new(keys, BuildCurrentProject, ctx),
+        ShortcutId::ToggleBuildPanel => KeyBinding::new(keys, ToggleBuildPanel, ctx),
+        ShortcutId::ToggleProblemsPanel => KeyBinding::new(keys, ToggleProblemsPanel, ctx),
+        ShortcutId::NextBuildError => KeyBinding::new(keys, NextBuildError, ctx),
+        ShortcutId::PrevBuildError => KeyBinding::new(keys, PrevBuildError, ctx),
     })
 }
 
@@ -634,6 +725,40 @@ mod tests {
         assert!(!mac_seen.contains("cmd-shift-t"));
         assert!(!win_seen.contains("ctrl-shift-t"));
         assert!(!win_seen.contains("ctrl-f4"));
+
+        // 5단계 빌드 단축키 확인.
+        assert_eq!(
+            spec(ShortcutId::BuildSolution).mac_binding,
+            Some("cmd-shift-b")
+        );
+        assert_eq!(
+            spec(ShortcutId::BuildSolution).win_binding,
+            Some("ctrl-shift-b")
+        );
+        assert_eq!(
+            spec(ShortcutId::BuildCurrentProject).mac_binding,
+            Some("cmd-b")
+        );
+        assert_eq!(
+            spec(ShortcutId::BuildCurrentProject).win_binding,
+            Some("ctrl-b")
+        );
+        assert_eq!(
+            spec(ShortcutId::ToggleBuildPanel).mac_binding,
+            Some("alt-0")
+        );
+        assert_eq!(
+            spec(ShortcutId::ToggleProblemsPanel).mac_binding,
+            Some("alt-6")
+        );
+        assert_eq!(
+            spec(ShortcutId::NextBuildError).mac_binding,
+            Some("alt-pagedown")
+        );
+        assert_eq!(
+            spec(ShortcutId::PrevBuildError).mac_binding,
+            Some("alt-pageup")
+        );
     }
 
     #[test]
