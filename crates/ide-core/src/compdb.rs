@@ -1071,7 +1071,7 @@ mod tests {
         ] {
             assert!(affects_commands(Path::new(p)), "{p}");
         }
-        for p in ["a.cpp", "a.vcxproj.filters", ".ide/notes.json", "b.h"] {
+        for p in ["a.cpp", "a.vcxproj.filters", ".ide/shadow.git/HEAD", "b.h"] {
             assert!(!affects_commands(Path::new(p)), "{p}");
         }
     }

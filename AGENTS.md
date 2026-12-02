@@ -8,7 +8,6 @@
 ## 구조
 - `crates/ide-app` — 화면 (GPUI). 바이너리 이름 `ide`.
 - `crates/ide-core` — 화면과 무관한 엔진. **GPUI 의존 금지.**
-- `crates/herdr-client` — herdr API 연결. **GPUI 의존 금지.**
 - `fixtures/` — 테스트 샘플. 개인 정보(실제 경로, 이메일, 세션 ID) 넣지 말 것.
 
 ## 규칙
@@ -25,9 +24,7 @@
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# herdr-client의 Windows 검사 (macOS에서; 처음 한 번 rustup target add x86_64-pc-windows-msvc)
-cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 # ide-core와 ide-app은 C 코드(tree-sitter)가 들어 있어 macOS에서 Windows용으로 미리 컴파일할 수 없다.
-# Windows PC나 CI(Windows)에서 확인한다.
+# Windows 검사는 Windows PC나 CI(Windows)에서 한다.
 ```
 화면을 바꿨으면 `cargo run -p ide-app`으로 직접 띄워 확인한다.

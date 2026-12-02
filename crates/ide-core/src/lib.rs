@@ -9,8 +9,6 @@
 //! - [`review`]: 검토 기준점과 바뀐 파일 목록 (2단계, `docs/stage2-contract.md`)
 //! - [`buildfiles`]: 빌드 파일 짝 검사 (2단계)
 //!
-//! - [`notes`]: 지시 기록, 위치 추적, 검토 지시 파일 (3단계, `docs/stage3-contract.md`)
-//!
 //! - [`symbols`]: 심볼 색인, 정의로 이동, 참조 찾기, 헤더↔소스 (4단계, `docs/stage4-contract.md`)
 //!
 //! - [`solution`]: 솔루션·프로젝트·필터 읽기, git 브랜치 (Rider 화면 맞추기, `docs/rider-ui-contract.md`)
@@ -25,7 +23,6 @@ pub mod build;
 pub mod buildfiles;
 pub mod clangd;
 pub mod compdb;
-pub mod notes;
 pub mod project;
 pub mod recent;
 pub mod review;

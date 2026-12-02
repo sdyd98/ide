@@ -20,18 +20,16 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{FoldRange, InputEditsEvent};
 use gpui_kit::component::Icon;
 use gpui_kit::component::diff::{
-    Diff, DiffAnnotation, DiffFile, DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode,
-    DiffSide, DiffState,
+    Diff, DiffFile, DiffHoverHighlight, DiffLinePosition, DiffMode, DiffSide, DiffState,
 };
 use gpui_kit::component::input::{
     Editor, EditorState, GutterStyle, InputEvent, InputHitArea, LineDecorationCollection, Position,
-    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, Textarea,
-    TextareaState, default_context_menu,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _,
+    default_context_menu,
 };
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
 use ide_core::build::Diagnostic as BuildDiagnostic;
-use ide_core::notes::{Note, NoteStatus};
 use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange, FilePatch};
 use ide_core::symbols::{self, OutlineItem, Symbol, SymbolKind};
 use ide_core::text::{self, Encoding, TextFormat};
@@ -45,11 +43,6 @@ use crate::clangd_ui::{format_missing_includes_banner, normalize_clangd_path_key
 use crate::editor_folding;
 use crate::keymap;
 use crate::nav_history::NavLocation;
-use crate::note_decorations::{
-    NoteLineDecorations, composer_annotation_id, diff_annotation_for_note, note_annotation_id,
-    resolve_diff_range_lines, selection_line_range,
-};
-use crate::notes_panel::{format_line_range, note_status_color};
 use crate::symbols_ui::{byte_col_to_char_col, extract_changed_line_ranges, symbol_kind_visual};
 use crate::theme::{self, *};
 
@@ -121,21 +114,6 @@ pub enum EditorWorkspaceEvent {
     JumpToSymbolFromDiff(Symbol),
     /// 비교 탭 상단 "바뀐 함수" 칩 우클릭 / 찾기 버튼 → 해당 함수 참조 찾기.
     FindUsagesForSymbol(Symbol),
-    /// 비교 탭 또는 편집 탭에서 새 지시 메모 추가.
-    AddNote {
-        relative_path: PathBuf,
-        start_line: u32,
-        end_line: u32,
-        text: String,
-        /// 열린 편집 탭 버퍼 내용(LF). 없으면 워크벤치가 디스크에서 읽는다.
-        file_text: Option<String>,
-    },
-    /// 기존 지시 내용 수정.
-    EditNote { id: u64, text: String },
-    /// 기존 지시 상태 변경 (확인 완료 등).
-    SetNoteStatus { id: u64, status: NoteStatus },
-    /// 기존 지시 삭제.
-    DeleteNote(u64),
     /// 파일 열기 실패 (예: 솔루션 트리의 아직 생성되지 않은 파일 클릭 시 상태바 안내).
     OpenFileFailed(String),
     /// C/C++ 편집 탭이 새로 열리거나 디스크에서 다시 읽혀 전체 텍스트를 정밀 탐색(clangd)에 동기화해야 함.
@@ -194,11 +172,9 @@ struct OpenTab {
     path: PathBuf,
     name: String,
     relative_path: String,
-    /// 프로젝트 기준 상대 경로 (`NoteStore` 키).
+    /// 프로젝트 기준 상대 경로.
     rel_path_buf: PathBuf,
     editor: Entity<EditorState>,
-    /// 지시가 달린 줄의 배경 강조·거터 아이콘 컬렉션.
-    note_decorations: LineDecorationCollection,
     /// 빌드 오류·경고 줄의 배경 강조·거터 아이콘 컬렉션.
     diag_decorations: LineDecorationCollection,
     /// 이 탭에서 줄 번호를 추적 중인 최근 빌드 진단 목록 (편집·저장 시에도 다음 빌드 전까지 유지).
@@ -219,46 +195,6 @@ struct OpenTab {
     saving: bool,
     notice: Option<String>,
     _subscriptions: Vec<Subscription>,
-}
-
-/// 비교 탭 줄 아래에 띄우는 새 지시 입력창 상태.
-struct DiffNoteComposer {
-    display_path: String,
-    relative_path: PathBuf,
-    anchor: DiffLinePosition,
-    start_line: u32,
-    end_line: u32,
-    input: Entity<TextareaState>,
-}
-
-/// 비교 탭 기존 지시 카드의 인라인 수정 상태.
-struct DiffNoteEditor {
-    note_id: u64,
-    input: Entity<TextareaState>,
-}
-
-/// 일반 편집 탭에 띄우는 지시 입력 팝업 상태.
-struct EditorNotePopup {
-    file_path: PathBuf,
-    relative_path: PathBuf,
-    display_path: String,
-    file_name: String,
-    start_line: u32,
-    end_line: u32,
-    input: Entity<TextareaState>,
-}
-
-/// 비교 탭 `render_annotation` 클로저가 빌림 없이 읽을 스냅샷 항목.
-enum DiffAnnotationEntry {
-    Note {
-        note: Box<Note>,
-        editing_input: Option<Entity<TextareaState>>,
-    },
-    Composer {
-        start_line: u32,
-        end_line: u32,
-        input: Entity<TextareaState>,
-    },
 }
 
 /// `@@` 변경 덩어리가 없는 패치의 사유.
@@ -372,18 +308,10 @@ pub struct EditorWorkspace {
     diff_mode: DiffMode,
     /// 공백·줄바꿈 무시 옵션 (워크벤치·변경 도구 창과 동기화).
     diff_options: DiffOptions,
-    /// 프로젝트의 모든 지시 메모 목록 (워크벤치 `NoteStore`와 동기화).
-    notes: Vec<Note>,
     /// 최근 빌드의 모든 진단 목록 (새 탭을 열 때도 해당 파일의 오류·경고를 즉시 표시).
     build_diagnostics: Vec<BuildDiagnostic>,
     /// 6단계 정밀 탐색(clangd)에서 보고한 파일별 못 찾은 생성 헤더 목록 (정규화 경로 키 → 헤더 이름들).
     missing_includes: HashMap<String, Vec<String>>,
-    /// 비교 탭 줄 아래에서 작성 중인 새 지시 입력창.
-    diff_composer: Option<DiffNoteComposer>,
-    /// 비교 탭 기존 지시 카드의 인라인 수정 상태.
-    diff_editing: Option<DiffNoteEditor>,
-    /// 일반 편집 탭 위에 떠 있는 지시 입력창.
-    editor_popup: Option<EditorNotePopup>,
     /// 직전에 워크벤치로 알린 상태바 스냅샷(변화 없으면 notify 생략).
     last_status: Option<ActiveTabStatus>,
     /// 파일 열기 실패 등 탭 밖에서 띄울 안내.
@@ -406,12 +334,8 @@ impl EditorWorkspace {
             middle_click_down: None,
             diff_mode: DiffMode::Split,
             diff_options: default_diff_options(),
-            notes: Vec::new(),
             build_diagnostics: Vec::new(),
             missing_includes: HashMap::new(),
-            diff_composer: None,
-            diff_editing: None,
-            editor_popup: None,
             last_status: None,
             banner_error: None,
         }
@@ -605,52 +529,12 @@ impl EditorWorkspace {
         &self.recent_files
     }
 
-    /// 현재 열린 에디터나 지시 입력창이 한글 등 IME 조합 중인지 확인한다 (단독 Shift 두 번 오작동 방지).
+    /// 현재 열린 에디터가 한글 등 IME 조합 중인지 확인한다 (단독 Shift 두 번 오작동 방지).
     pub fn is_composing(&self, cx: &App) -> bool {
-        self.diff_composer
-            .as_ref()
-            .is_some_and(|c| c.input.read(cx).is_composing())
-            || self
-                .diff_editing
-                .as_ref()
-                .is_some_and(|e| e.input.read(cx).is_composing())
-            || self
-                .editor_popup
-                .as_ref()
-                .is_some_and(|p| p.input.read(cx).is_composing())
-            || self
-                .active
-                .and_then(|ix| self.tabs.get(ix))
-                .and_then(WorkspaceTab::as_file)
-                .is_some_and(|t| t.editor.read(cx).is_composing())
-    }
-
-    /// 열린 지시 입력창(비교 탭 인라인 입력·수정, 편집 탭 팝업)을 닫는다 (`Esc` 처리).
-    pub fn dismiss_note_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let dismissed = self.diff_composer.take().is_some()
-            | self.diff_editing.take().is_some()
-            | self.editor_popup.take().is_some();
-        if dismissed {
-            if let Some(handle) = self.active_focus_handle(cx) {
-                window.focus(&handle, cx);
-            }
-            cx.notify();
-        }
-        dismissed
-    }
-
-    /// 워크벤치 `NoteStore`가 바뀌었을 때 모든 열린 편집 탭 거터·줄 강조와 비교 탭 메모를 갱신한다.
-    pub fn set_notes(&mut self, notes: Vec<Note>, cx: &mut Context<Self>) {
-        if let Some(edit) = &self.diff_editing
-            && !notes.iter().any(|n| n.id == edit.note_id)
-        {
-            self.diff_editing = None;
-        }
-        self.notes = notes;
-        for tab in self.tabs.iter().filter_map(WorkspaceTab::as_file) {
-            refresh_file_tab_decorations(&self.notes, tab, cx);
-        }
-        cx.notify();
+        self.active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)
+            .is_some_and(|t| t.editor.read(cx).is_composing())
     }
 
     /// 빌드 진단 목록을 갱신해 모든 열린 편집 탭에 거터 아이콘·물결 밑줄·마우스 올림 메시지를 반영한다.
@@ -803,12 +687,8 @@ impl EditorWorkspace {
         self.recently_saved.clear();
         self.cmd_click_down = None;
         self.middle_click_down = None;
-        self.notes.clear();
         self.build_diagnostics.clear();
         self.missing_includes.clear();
-        self.diff_composer = None;
-        self.diff_editing = None;
-        self.editor_popup = None;
         self.banner_error = None;
         self.emit_status_if_changed(cx);
         cx.notify();
@@ -841,7 +721,6 @@ impl EditorWorkspace {
             .iter()
             .position(|t| t.as_file().is_some_and(|f| f.path == path))
         {
-            self.editor_popup = None;
             self.activate_tab(ix, window, cx);
             if let Some((target_line, target_col)) = target
                 && let Some(tab) = self.tabs[ix].as_file()
@@ -1223,28 +1102,22 @@ impl EditorWorkspace {
             });
         });
 
-        let provider = NoteLineDecorations::from_notes(&self.notes, &rel);
         let tracked_diagnostics = tracked_for_file(&self.build_diagnostics, &rel, &path);
         let diag_provider = BuildDiagLineDecorations::from_tracked(&tracked_diagnostics);
         let diag_empty = diag_provider.is_empty();
-        let (note_decorations, diag_decorations, occurrence_decorations) =
-            editor.update(cx, |state, cx| {
-                let notes_col = state.create_line_decorations_collection(Rc::new(provider), cx);
-                let diag_col = state.create_line_decorations_collection(Rc::new(diag_provider), cx);
-                let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
-                if !tracked_diagnostics.is_empty() {
-                    let rope = state.text().clone();
-                    let gpui_diags = build_gpui_diagnostics(&tracked_diagnostics, &rope);
-                    if let Some(set) = state.diagnostics_mut() {
-                        set.reset(&rope);
-                        set.extend(gpui_diags);
-                    }
+        let (diag_decorations, occurrence_decorations) = editor.update(cx, |state, cx| {
+            let diag_col = state.create_line_decorations_collection(Rc::new(diag_provider), cx);
+            let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
+            if !tracked_diagnostics.is_empty() {
+                let rope = state.text().clone();
+                let gpui_diags = build_gpui_diagnostics(&tracked_diagnostics, &rope);
+                if let Some(set) = state.diagnostics_mut() {
+                    set.reset(&rope);
+                    set.extend(gpui_diags);
                 }
-                (notes_col, diag_col, occ_col)
-            });
-        if NoteLineDecorations::from_notes(&self.notes, &rel).is_empty() {
-            note_decorations.clear(cx);
-        }
+            }
+            (diag_col, occ_col)
+        });
         if diag_empty {
             diag_decorations.clear(cx);
         }
@@ -1256,7 +1129,6 @@ impl EditorWorkspace {
             rel_path_buf,
             path: path.clone(),
             editor: editor.clone(),
-            note_decorations,
             diag_decorations,
             tracked_diagnostics,
             occurrence_decorations,
@@ -1439,10 +1311,6 @@ impl EditorWorkspace {
             return;
         }
         if self.active != Some(ix) {
-            // 다른 탭으로 옮길 때 이전 탭의 떠 있는 지시 입력·수정 상태가 남지 않게 닫는다.
-            self.diff_composer = None;
-            self.diff_editing = None;
-            self.editor_popup = None;
             self.cmd_click_down = None;
             self.middle_click_down = None;
         }
@@ -1469,38 +1337,11 @@ impl EditorWorkspace {
         if ix >= self.tabs.len() {
             return;
         }
-        let closed_active = self.active == Some(ix);
         let removed = self.tabs.remove(ix);
         let closed_cpp_path = match &removed {
             WorkspaceTab::File(tab) if symbols::is_cpp_file(&tab.path) => Some(tab.path.clone()),
             _ => None,
         };
-        if closed_active {
-            self.diff_composer = None;
-            self.diff_editing = None;
-            self.editor_popup = None;
-        } else {
-            match removed {
-                WorkspaceTab::File(tab) => {
-                    if self
-                        .editor_popup
-                        .as_ref()
-                        .is_some_and(|p| p.file_path == tab.path)
-                    {
-                        self.editor_popup = None;
-                    }
-                }
-                WorkspaceTab::Diff(tab) => {
-                    if self
-                        .diff_composer
-                        .as_ref()
-                        .is_some_and(|c| c.display_path == tab.display_path)
-                    {
-                        self.diff_composer = None;
-                    }
-                }
-            }
-        }
         if self.tabs.is_empty() {
             self.active = None;
             // 마지막 탭을 닫으면 닫힌 에디터가 들고 있던 포커스가 사라지므로,
@@ -1805,40 +1646,32 @@ impl EditorWorkspace {
             state.set_scroll_offset(prev_scroll, cx);
         });
         let subscriptions = self.bind_editor_subscriptions(&path, &new_editor, cx);
-        let (rel_display, tracked_copy) = self
+        let tracked_copy = self
             .tabs
             .get(ix)
             .and_then(WorkspaceTab::as_file)
-            .map(|t| (t.relative_path.clone(), t.tracked_diagnostics.clone()))
+            .map(|t| t.tracked_diagnostics.clone())
             .unwrap_or_default();
-        let provider = NoteLineDecorations::from_notes(&self.notes, &rel_display);
-        let is_empty = provider.is_empty();
         let diag_provider = BuildDiagLineDecorations::from_tracked(&tracked_copy);
         let diag_empty = diag_provider.is_empty();
-        let (new_decorations, new_diag_decorations, new_occurrences) =
-            new_editor.update(cx, |state, cx| {
-                let notes_col = state.create_line_decorations_collection(Rc::new(provider), cx);
-                let diag_col = state.create_line_decorations_collection(Rc::new(diag_provider), cx);
-                let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
-                if !tracked_copy.is_empty() {
-                    let rope = state.text().clone();
-                    let gpui_diags = build_gpui_diagnostics(&tracked_copy, &rope);
-                    if let Some(set) = state.diagnostics_mut() {
-                        set.reset(&rope);
-                        set.extend(gpui_diags);
-                    }
+        let (new_diag_decorations, new_occurrences) = new_editor.update(cx, |state, cx| {
+            let diag_col = state.create_line_decorations_collection(Rc::new(diag_provider), cx);
+            let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
+            if !tracked_copy.is_empty() {
+                let rope = state.text().clone();
+                let gpui_diags = build_gpui_diagnostics(&tracked_copy, &rope);
+                if let Some(set) = state.diagnostics_mut() {
+                    set.reset(&rope);
+                    set.extend(gpui_diags);
                 }
-                (notes_col, diag_col, occ_col)
-            });
-        if is_empty {
-            new_decorations.clear(cx);
-        }
+            }
+            (diag_col, occ_col)
+        });
         if diag_empty {
             new_diag_decorations.clear(cx);
         }
         if let Some(tab) = self.tabs.get_mut(ix).and_then(WorkspaceTab::as_file_mut) {
             tab.editor = new_editor;
-            tab.note_decorations = new_decorations;
             tab.diag_decorations = new_diag_decorations;
             tab.occurrence_decorations = new_occurrences;
             tab.last_occurrence_key = None;
@@ -1898,243 +1731,6 @@ impl EditorWorkspace {
             relative_path,
             line: Some(line),
         });
-    }
-
-    /// 단축키(`⇧⌘M`/`Ctrl+Shift+M`)나 오른쪽 클릭 "지시 추가"로 현재 활성 탭에서 지시 입력창을 연다.
-    pub fn open_note_composer_on_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.active else {
-            return;
-        };
-        match self.tabs.get(ix) {
-            Some(WorkspaceTab::File(tab)) => {
-                let state = tab.editor.read(cx);
-                let sel = state.selected_range();
-                let (start_line, end_line) = if sel.start != sel.end {
-                    let rope = state.text();
-                    selection_line_range(
-                        rope.offset_to_position(sel.start),
-                        rope.offset_to_position(sel.end),
-                    )
-                } else if let Some(row) = tab.last_context_row.take() {
-                    let line = (row as u32).saturating_add(1);
-                    (line, line)
-                } else {
-                    let line = state.cursor_position().line.saturating_add(1);
-                    (line, line)
-                };
-                let file_path = tab.path.clone();
-                let relative_path = tab.rel_path_buf.clone();
-                let display_path = tab.relative_path.clone();
-                let file_name = tab.name.clone();
-                self.open_editor_note_popup(
-                    file_path,
-                    relative_path,
-                    display_path,
-                    file_name,
-                    start_line,
-                    end_line,
-                    window,
-                    cx,
-                );
-            }
-            Some(WorkspaceTab::Diff(tab)) => {
-                let display_path = tab.display_path.clone();
-                let range = tab.diff_state.read(cx).selected_lines().or_else(|| {
-                    tab.diff_state
-                        .read(cx)
-                        .files()
-                        .first()
-                        .and_then(|file| file.source_lines().next())
-                        .map(|(pos, _)| {
-                            DiffLineRange::new(
-                                pos.path().clone(),
-                                pos.side(),
-                                pos.line(),
-                                pos.line(),
-                            )
-                        })
-                });
-                if let Some(range) = range {
-                    self.open_diff_note_composer(&display_path, &range, window, cx);
-                }
-            }
-            None => {}
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_editor_note_popup(
-        &mut self,
-        file_path: PathBuf,
-        relative_path: PathBuf,
-        display_path: String,
-        file_name: String,
-        start_line: u32,
-        end_line: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let save_hint = if cfg!(target_os = "macos") {
-            "⌘↵ 저장"
-        } else {
-            "Ctrl+↵ 저장"
-        };
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder(format!("LLM에게 보낼 지시를 입력하세요… ({save_hint})"))
-                .soft_wrap(true)
-        });
-        let handle = input.focus_handle(cx);
-        window.focus(&handle, cx);
-        self.diff_composer = None;
-        self.diff_editing = None;
-        self.editor_popup = Some(EditorNotePopup {
-            file_path,
-            relative_path,
-            display_path,
-            file_name,
-            start_line,
-            end_line,
-            input,
-        });
-        cx.notify();
-    }
-
-    fn commit_editor_note_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(popup) = self.editor_popup.take() else {
-            return;
-        };
-        let text = popup.input.read(cx).value().trim().to_string();
-        if !text.is_empty() {
-            let file_text = self
-                .tabs
-                .iter()
-                .filter_map(WorkspaceTab::as_file)
-                .find(|t| t.path == popup.file_path)
-                .map(|t| t.editor.read(cx).value().to_string());
-            cx.emit(EditorWorkspaceEvent::AddNote {
-                relative_path: popup.relative_path,
-                start_line: popup.start_line,
-                end_line: popup.end_line,
-                text,
-                file_text,
-            });
-        }
-        if let Some(handle) = self.active_focus_handle(cx) {
-            window.focus(&handle, cx);
-        }
-        cx.notify();
-    }
-
-    fn open_diff_note_composer(
-        &mut self,
-        display_path: &str,
-        range: &DiffLineRange,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .filter_map(WorkspaceTab::as_diff_mut)
-            .find(|t| t.display_path == display_path)
-        else {
-            return;
-        };
-        if tab.change.status == ChangeStatus::Deleted {
-            tab.notice = Some("삭제된 파일에는 지시를 추가할 수 없어요.".into());
-            cx.notify();
-            return;
-        }
-        let (start_line, end_line) =
-            resolve_diff_range_lines(tab.diff_state.read(cx).files(), range);
-        let anchor = DiffLinePosition::new(range.path().clone(), range.end_side(), range.end());
-        let relative_path = tab.relative_path.clone();
-        let display = tab.display_path.clone();
-
-        let save_hint = if cfg!(target_os = "macos") {
-            "⌘↵ 저장"
-        } else {
-            "Ctrl+↵ 저장"
-        };
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder(format!("LLM에게 보낼 지시를 입력하세요… ({save_hint})"))
-                .soft_wrap(true)
-        });
-        let handle = input.focus_handle(cx);
-        window.focus(&handle, cx);
-        self.editor_popup = None;
-        self.diff_editing = None;
-        self.diff_composer = Some(DiffNoteComposer {
-            display_path: display,
-            relative_path,
-            anchor,
-            start_line,
-            end_line,
-            input,
-        });
-        cx.notify();
-    }
-
-    fn commit_diff_note_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composer) = self.diff_composer.take() else {
-            return;
-        };
-        let text = composer.input.read(cx).value().trim().to_string();
-        if !text.is_empty() {
-            let file_text = self.open_buffer_text(&composer.relative_path, cx);
-            cx.emit(EditorWorkspaceEvent::AddNote {
-                relative_path: composer.relative_path,
-                start_line: composer.start_line,
-                end_line: composer.end_line,
-                text,
-                file_text,
-            });
-        }
-        if let Some(handle) = self.active_focus_handle(cx) {
-            window.focus(&handle, cx);
-        }
-        cx.notify();
-    }
-
-    fn start_diff_note_edit(
-        &mut self,
-        note_id: u64,
-        current_text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let initial = current_text.to_string();
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("지시 내용을 입력하세요…")
-                .soft_wrap(true)
-                .default_value(initial)
-        });
-        let handle = input.focus_handle(cx);
-        window.focus(&handle, cx);
-        self.editor_popup = None;
-        self.diff_composer = None;
-        self.diff_editing = Some(DiffNoteEditor { note_id, input });
-        cx.notify();
-    }
-
-    fn commit_diff_note_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.diff_editing.take() else {
-            return;
-        };
-        let text = edit.input.read(cx).value().trim().to_string();
-        if !text.is_empty() {
-            cx.emit(EditorWorkspaceEvent::EditNote {
-                id: edit.note_id,
-                text,
-            });
-        }
-        if let Some(handle) = self.active_focus_handle(cx) {
-            window.focus(&handle, cx);
-        }
-        cx.notify();
     }
 
     fn record_recent(&mut self, path: PathBuf) {
@@ -2749,54 +2345,7 @@ impl EditorWorkspace {
             }
             DiffContentState::Ready { .. } => {
                 let weak_click = cx.weak_entity();
-                let weak_add = cx.weak_entity();
-                let weak_render = cx.weak_entity();
                 let display_path_click = tab.display_path.clone();
-                let display_path_add = tab.display_path.clone();
-
-                // 이 파일의 기존 지시 + 작성 중인 새 지시 입력창을 Diff 주석 목록으로 묶는다.
-                let mut annotations: Vec<DiffAnnotation> = Vec::new();
-                let mut entries: HashMap<ElementId, DiffAnnotationEntry> = HashMap::new();
-                {
-                    let diff_state_read = tab.diff_state.read(cx);
-                    for note in &self.notes {
-                        if normalize_rel_path(&note.path) != tab.display_path {
-                            continue;
-                        }
-                        let annotation =
-                            diff_annotation_for_note(diff_state_read, &tab.display_path, note);
-                        let editing_input = self
-                            .diff_editing
-                            .as_ref()
-                            .filter(|e| e.note_id == note.id)
-                            .map(|e| e.input.clone());
-                        entries.insert(
-                            note_annotation_id(note.id),
-                            DiffAnnotationEntry::Note {
-                                note: Box::new(note.clone()),
-                                editing_input,
-                            },
-                        );
-                        annotations.push(annotation);
-                    }
-                }
-                if let Some(composer) = self
-                    .diff_composer
-                    .as_ref()
-                    .filter(|c| c.display_path == tab.display_path)
-                {
-                    let id = composer_annotation_id();
-                    annotations.push(DiffAnnotation::line(id.clone(), composer.anchor.clone()));
-                    entries.insert(
-                        id,
-                        DiffAnnotationEntry::Composer {
-                            start_line: composer.start_line,
-                            end_line: composer.end_line,
-                            input: composer.input.clone(),
-                        },
-                    );
-                }
-                let entries = Rc::new(entries);
 
                 let mut wrapper = div().size_full().child(
                     Diff::new(&tab.diff_state)
@@ -2806,18 +2355,6 @@ impl EditorWorkspace {
                         .syntax_highlight(true)
                         .soft_wrap(false)
                         .hover_highlight(DiffHoverHighlight::Line)
-                        .annotations(annotations)
-                        .render_annotation(move |annotation, _window, _cx| {
-                            let Some(entry) = entries.get(annotation.id()) else {
-                                return div().into_any_element();
-                            };
-                            render_diff_annotation_card(entry, weak_render.clone())
-                        })
-                        .on_add_annotation(move |range, window, cx| {
-                            let _ = weak_add.update(cx, |ws, cx| {
-                                ws.open_diff_note_composer(&display_path_add, range, window, cx);
-                            });
-                        })
                         .on_line_click(move |position, _event, _window, cx| {
                             let _ = weak_click.update(cx, |ws, cx| {
                                 ws.handle_diff_line_click(&display_path_click, position, cx);
@@ -3047,376 +2584,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 열린 편집 탭에 지시가 하나 이상 있을 때 상단에 띄우는 얇은 지시 요약 막대.
-    fn file_notes_strip(&self, tab: &OpenTab, cx: &mut Context<Self>) -> Option<Div> {
-        let file_notes: Vec<&Note> = self
-            .notes
-            .iter()
-            .filter(|n| normalize_rel_path(&n.path) == tab.relative_path)
-            .collect();
-        if file_notes.is_empty() {
-            return None;
-        }
-        let editor = tab.editor.clone();
-
-        Some(
-            div()
-                .flex_shrink_0()
-                .h(px(28.))
-                .px_3()
-                .bg(rgb(PANEL_BG))
-                .border_b_1()
-                .border_color(rgb(SEAM))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_size(px(11.))
-                .child(
-                    Icon::new(IconName::MessageSquare)
-                        .size_3()
-                        .flex_shrink_0()
-                        .text_color(rgb(INFO)),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(MUTED))
-                        .child(format!("지시 {}건", file_notes.len())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .overflow_x_hidden()
-                        .children(file_notes.iter().take(6).map(|note| {
-                            let color = note_status_color(note.status);
-                            let line = note.start_line as usize;
-                            let range_label = format_line_range(note.start_line, note.end_line);
-                            let label = format!("{range_label} · {}", note.status.label());
-                            let tip = format!("{} (누르면 {range_label}로 이동)", note.text);
-                            let ed_for_jump = editor.clone();
-                            div()
-                                .id(("file-note-chip", note.id as usize))
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(4.))
-                                .bg(rgb(if note.status == NoteStatus::Changed {
-                                    WARNING_BG
-                                } else {
-                                    HOVER_BG
-                                }))
-                                .hover(|s| s.bg(rgb(SELECTED_BG)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_color(rgb(color))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.editor_popup.take().is_some() {
-                                        cx.notify();
-                                    }
-                                    let handle = ed_for_jump.focus_handle(cx);
-                                    window.focus(&handle, cx);
-                                    jump_to_location(&ed_for_jump, line, 0, false, window, cx);
-                                }))
-                                .child(div().size(px(5.)).rounded_full().bg(rgb(color)))
-                                .child(label)
-                        })),
-                )
-                .child(
-                    div()
-                        .id("file-note-add-btn")
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(4.))
-                        .bg(rgb(HOVER_BG))
-                        .hover(|s| s.bg(rgb(SELECTED_BG)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_color(rgb(TEXT))
-                        .tooltip(|window, cx| {
-                            Tooltip::new(keymap::tooltip_with_shortcut(
-                                "선택 줄에 지시 추가",
-                                keymap::ShortcutId::AddNote,
-                            ))
-                            .build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_note_composer_on_active(window, cx);
-                        }))
-                        .child(Icon::new(IconName::MessageSquarePlus).size_3())
-                        .child("지시 추가"),
-                ),
-        )
-    }
-
-    /// 일반 편집 탭 오른쪽 위에 띄우는 지시 입력·확인 카드.
-    fn editor_note_popup_overlay(
-        &self,
-        tab: &OpenTab,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let popup = self.editor_popup.as_ref()?;
-        if popup.file_path != tab.path {
-            return None;
-        }
-        let line_label = format_line_range(popup.start_line, popup.end_line);
-        let overlapping: Vec<&Note> = self
-            .notes
-            .iter()
-            .filter(|n| {
-                normalize_rel_path(&n.path) == popup.display_path
-                    && n.start_line <= popup.end_line
-                    && n.end_line >= popup.start_line
-            })
-            .collect();
-        let input = popup.input.clone();
-        let input_for_keys = input.clone();
-
-        Some(
-            div()
-                .id("editor-note-popup")
-                .absolute()
-                .top_3()
-                .right_4()
-                .w(px(380.))
-                .rounded(px(8.))
-                .bg(rgb(PANEL_BG))
-                .border_1()
-                .border_color(rgb(ACCENT))
-                .shadow_lg()
-                .occlude()
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_mouse_down(MouseButton::Middle, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_mouse_up(MouseButton::Middle, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    if this.editor_popup.take().is_some() {
-                        cx.notify();
-                    }
-                }))
-                .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    if input_for_keys.read(cx).is_composing() {
-                        return;
-                    }
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.dismiss_note_composer(window, cx);
-                    } else if event.keystroke.key == "enter"
-                        && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-                    {
-                        cx.stop_propagation();
-                        this.commit_editor_note_popup(window, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_size(px(FONT_SMALL))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
-                                .child(
-                                    Icon::new(IconName::MessageSquarePlus)
-                                        .size_3p5()
-                                        .text_color(rgb(INFO)),
-                                )
-                                .child(format!("{} · {line_label}", popup.file_name)),
-                        )
-                        .child(
-                            div()
-                                .id("editor-note-popup-close")
-                                .size(px(20.))
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_color(rgb(MUTED))
-                                .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dismiss_note_composer(window, cx);
-                                }))
-                                .child(Icon::new(IconName::Close).size_3()),
-                        ),
-                )
-                .when(!overlapping.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(overlapping.into_iter().map(|note| {
-                                let id = note.id;
-                                let color = note_status_color(note.status);
-                                div()
-                                    .p_2()
-                                    .rounded(px(4.))
-                                    .bg(rgb(EDITOR_BG))
-                                    .border_l_2()
-                                    .border_color(rgb(color))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .text_size(px(11.))
-                                            .child(
-                                                div()
-                                                    .text_color(rgb(color))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        format_line_range(
-                                                            note.start_line,
-                                                            note.end_line
-                                                        ),
-                                                        note.status.label()
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .when(
-                                                        matches!(
-                                                            note.status,
-                                                            NoteStatus::Sent | NoteStatus::Changed
-                                                        ),
-                                                        |b| {
-                                                            b.child(
-                                                                div()
-                                                                    .id((
-                                                                        "popup-note-resolve",
-                                                                        id as usize,
-                                                                    ))
-                                                                    .px_1p5()
-                                                                    .rounded(px(3.))
-                                                                    .bg(rgb(HOVER_BG))
-                                                                    .hover(|s| {
-                                                                        s.bg(rgb(SELECTED_BG))
-                                                                    })
-                                                                    .cursor_pointer()
-                                                                    .text_color(rgb(SUCCESS))
-                                                                    .on_click(cx.listener(
-                                                                        move |_, _, _, cx| {
-                                                                            cx.emit(EditorWorkspaceEvent::SetNoteStatus {
-                                                                                id,
-                                                                                status: NoteStatus::Resolved,
-                                                                            });
-                                                                        },
-                                                                    ))
-                                                                    .child("확인 완료"),
-                                                            )
-                                                        },
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(("popup-note-del", id as usize))
-                                                            .px_1()
-                                                            .rounded(px(3.))
-                                                            .cursor_pointer()
-                                                            .text_color(rgb(SUBTLE))
-                                                            .hover(|s| {
-                                                                s.bg(rgb(HOVER_BG))
-                                                                    .text_color(rgb(DELETED))
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |_, _, _, cx| {
-                                                                    cx.emit(
-                                                                        EditorWorkspaceEvent::DeleteNote(
-                                                                            id,
-                                                                        ),
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("지우기"),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SMALL))
-                                            .text_color(rgb(TEXT))
-                                            .child(note.text.clone()),
-                                    )
-                            })),
-                    )
-                })
-                .child(Textarea::new(&input).h(px(76.)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("editor-note-cancel")
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(4.))
-                                .bg(rgb(HOVER_BG))
-                                .hover(|s| s.bg(rgb(SELECTED_BG)))
-                                .cursor_pointer()
-                                .text_size(px(FONT_SMALL))
-                                .text_color(rgb(TEXT))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dismiss_note_composer(window, cx);
-                                }))
-                                .child("취소"),
-                        )
-                        .child(
-                            div()
-                                .id("editor-note-save")
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(4.))
-                                .bg(rgb(ACCENT))
-                                .hover(|s| s.bg(rgb(LINK)))
-                                .cursor_pointer()
-                                .text_size(px(FONT_SMALL))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit_editor_note_popup(window, cx);
-                                }))
-                                .child("지시 저장"),
-                        ),
-                ),
-        )
-    }
-
     fn empty_state(&self) -> Div {
         div()
             .flex_1()
@@ -3491,8 +2658,6 @@ impl Render for EditorWorkspace {
                 let editor_for_mid_up = editor_entity.clone();
                 let last_context_row = Rc::clone(&active_tab.last_context_row);
                 let banners = self.tab_banners(active_tab, cx);
-                let notes_strip = self.file_notes_strip(active_tab, cx);
-                let popup = self.editor_note_popup_overlay(active_tab, cx);
                 let fallbacks = theme::editor_font_fallbacks(cx);
 
                 div()
@@ -3503,7 +2668,6 @@ impl Render for EditorWorkspace {
                     .bg(rgb(EDITOR_BG))
                     .child(self.tab_bar(window_active, cx))
                     .when_some(banners, |d, b| d.child(b))
-                    .when_some(notes_strip, |d, strip| d.child(strip))
                     .child(
                         div()
                             .relative()
@@ -3603,26 +2767,7 @@ impl Render for EditorWorkspace {
                                         let hit_row =
                                             state.context_menu_hit().and_then(|hit| hit.row);
                                         last_context_row.set(hit_row);
-                                        let sel = state.selected_range();
-                                        let (start_line, end_line) = if sel.start != sel.end {
-                                            let rope = state.text();
-                                            selection_line_range(
-                                                rope.offset_to_position(sel.start),
-                                                rope.offset_to_position(sel.end),
-                                            )
-                                        } else if let Some(row) = hit_row {
-                                            let l = (row as u32).saturating_add(1);
-                                            (l, l)
-                                        } else {
-                                            let l = state.cursor_position().line.saturating_add(1);
-                                            (l, l)
-                                        };
-                                        let label = format!(
-                                            "{}에 지시 추가",
-                                            format_line_range(start_line, end_line)
-                                        );
-                                        let mut menu =
-                                            menu.menu(label, Box::new(keymap::AddNote)).separator();
+                                        let mut menu = menu;
                                         if is_cpp {
                                             menu = menu
                                                 .menu(
@@ -3667,8 +2812,7 @@ impl Render for EditorWorkspace {
                                 ed.style().text.font_fallbacks = Some(fallbacks);
                                 ed
                             })
-                            .child(editor_guides_overlay(editor_for_overlay, separator_rows))
-                            .when_some(popup, |d, card| d.child(card)),
+                            .child(editor_guides_overlay(editor_for_overlay, separator_rows)),
                     )
             }
             WorkspaceTab::Diff(active_diff) => {
@@ -4085,15 +3229,6 @@ pub fn find_substring_matches(
     out
 }
 
-fn refresh_file_tab_decorations(notes: &[Note], tab: &OpenTab, cx: &mut App) {
-    let provider = NoteLineDecorations::from_notes(notes, &tab.relative_path);
-    if provider.is_empty() {
-        tab.note_decorations.clear(cx);
-    } else {
-        tab.note_decorations.set_provider(Rc::new(provider), cx);
-    }
-}
-
 fn refresh_file_tab_build_diagnostics(tab: &OpenTab, cx: &mut App) {
     tab.editor.update(cx, |state, cx| {
         let rope = state.text().clone();
@@ -4109,362 +3244,6 @@ fn refresh_file_tab_build_diagnostics(tab: &OpenTab, cx: &mut App) {
         tab.diag_decorations.clear(cx);
     } else {
         tab.diag_decorations.set_provider(Rc::new(provider), cx);
-    }
-}
-
-/// 비교 탭 줄 아래에 끼워 넣는 인라인 지시 카드(기존 지시 / 새 지시 입력창).
-fn render_diff_annotation_card(
-    entry: &DiffAnnotationEntry,
-    weak: WeakEntity<EditorWorkspace>,
-) -> AnyElement {
-    match entry {
-        DiffAnnotationEntry::Composer {
-            start_line,
-            end_line,
-            input,
-        } => {
-            let line_label = format_line_range(*start_line, *end_line);
-            let input_for_keys = input.clone();
-            let weak_keys = weak.clone();
-            let weak_cancel = weak.clone();
-            let weak_save = weak;
-            div()
-                .max_w(px(640.))
-                .rounded(px(6.))
-                .bg(rgb(PANEL_BG))
-                .border_1()
-                .border_color(rgb(ACCENT))
-                .p_2p5()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if input_for_keys.read(cx).is_composing() {
-                        return;
-                    }
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        let _ = weak_keys.update(cx, |ws, cx| {
-                            ws.dismiss_note_composer(window, cx);
-                        });
-                    } else if event.keystroke.key == "enter"
-                        && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-                    {
-                        cx.stop_propagation();
-                        let _ = weak_keys.update(cx, |ws, cx| {
-                            ws.commit_diff_note_composer(window, cx);
-                        });
-                    }
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_size(px(FONT_SMALL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child(
-                            Icon::new(IconName::MessageSquarePlus)
-                                .size_3p5()
-                                .text_color(rgb(INFO)),
-                        )
-                        .child(format!("{line_label}에 지시 작성")),
-                )
-                .child(Textarea::new(input).h(px(72.)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("diff-note-composer-cancel")
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(4.))
-                                .bg(rgb(HOVER_BG))
-                                .hover(|s| s.bg(rgb(SELECTED_BG)))
-                                .cursor_pointer()
-                                .text_size(px(FONT_SMALL))
-                                .text_color(rgb(TEXT))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = weak_cancel.update(cx, |ws, cx| {
-                                        ws.dismiss_note_composer(window, cx);
-                                    });
-                                })
-                                .child("취소"),
-                        )
-                        .child(
-                            div()
-                                .id("diff-note-composer-save")
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(4.))
-                                .bg(rgb(ACCENT))
-                                .hover(|s| s.bg(rgb(LINK)))
-                                .cursor_pointer()
-                                .text_size(px(FONT_SMALL))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = weak_save.update(cx, |ws, cx| {
-                                        ws.commit_diff_note_composer(window, cx);
-                                    });
-                                })
-                                .child("지시 저장"),
-                        ),
-                )
-                .into_any_element()
-        }
-        DiffAnnotationEntry::Note {
-            note,
-            editing_input,
-        } => {
-            let id = note.id;
-            let color = note_status_color(note.status);
-            let line_label = format_line_range(note.start_line, note.end_line);
-            let is_changed = note.status == NoteStatus::Changed;
-            let is_resolved = note.status == NoteStatus::Resolved;
-            let current_text = note.text.clone();
-            let weak_edit = weak.clone();
-            let weak_resolve = weak.clone();
-            let weak_delete = weak.clone();
-
-            div()
-                .max_w(px(640.))
-                .rounded(px(6.))
-                .bg(rgb(if is_changed { WARNING_BG } else { PANEL_BG }))
-                .border_1()
-                .border_color(rgb(if is_changed { WARNING } else { SEAM }))
-                .border_l_2()
-                .border_color(rgb(color))
-                .p_2p5()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_size(px(11.))
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .bg(rgb(HOVER_BG))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(color))
-                                        .child(note.status.label()),
-                                )
-                                .child(div().text_color(rgb(LINK)).child(line_label))
-                                .when_some(note.anchor.symbol.clone(), |d, sym| {
-                                    d.child(div().text_color(rgb(MUTED)).child(sym))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_size(px(11.))
-                                .when(!is_resolved && editing_input.is_none(), |d| {
-                                    d.child(
-                                        div()
-                                            .id(("diff-note-edit-btn", id as usize))
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(px(4.))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_color(rgb(MUTED))
-                                            .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(TEXT)))
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                let _ = weak_edit.update(cx, |ws, cx| {
-                                                    ws.start_diff_note_edit(
-                                                        id,
-                                                        &current_text,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            })
-                                            .child(Icon::new(IconName::Pencil).size_3())
-                                            .child("고치기"),
-                                    )
-                                })
-                                .when(
-                                    matches!(note.status, NoteStatus::Sent | NoteStatus::Changed),
-                                    |d| {
-                                        d.child(
-                                            div()
-                                                .id(("diff-note-resolve-btn", id as usize))
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(4.))
-                                                .bg(rgb(if is_changed {
-                                                    SUCCESS
-                                                } else {
-                                                    HOVER_BG
-                                                }))
-                                                .text_color(rgb(if is_changed {
-                                                    0x1e1e1e
-                                                } else {
-                                                    SUCCESS
-                                                }))
-                                                .when(is_changed, |b| {
-                                                    b.font_weight(FontWeight::SEMIBOLD)
-                                                })
-                                                .hover(|s| {
-                                                    s.bg(rgb(SELECTED_BG)).text_color(rgb(TEXT))
-                                                })
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let _ = weak_resolve.update(cx, |_, cx| {
-                                                        cx.emit(
-                                                            EditorWorkspaceEvent::SetNoteStatus {
-                                                                id,
-                                                                status: NoteStatus::Resolved,
-                                                            },
-                                                        );
-                                                    });
-                                                })
-                                                .child(Icon::new(IconName::Check).size_3())
-                                                .child("확인 완료"),
-                                        )
-                                    },
-                                )
-                                .child(
-                                    div()
-                                        .id(("diff-note-del-btn", id as usize))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_color(rgb(SUBTLE))
-                                        .hover(|s| s.bg(rgb(HOVER_BG)).text_color(rgb(DELETED)))
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = weak_delete.update(cx, |_, cx| {
-                                                cx.emit(EditorWorkspaceEvent::DeleteNote(id));
-                                            });
-                                        })
-                                        .child(Icon::new(IconName::Trash).size_3())
-                                        .child("지우기"),
-                                ),
-                        ),
-                )
-                .child(if let Some(input) = editing_input {
-                    let input_for_keys = input.clone();
-                    let weak_keys = weak.clone();
-                    let weak_cancel = weak.clone();
-                    let weak_save = weak;
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                            if input_for_keys.read(cx).is_composing() {
-                                return;
-                            }
-                            if event.keystroke.key == "escape" {
-                                cx.stop_propagation();
-                                let _ = weak_keys.update(cx, |ws, cx| {
-                                    ws.dismiss_note_composer(window, cx);
-                                });
-                            } else if event.keystroke.key == "enter"
-                                && (event.keystroke.modifiers.platform
-                                    || event.keystroke.modifiers.control)
-                            {
-                                cx.stop_propagation();
-                                let _ = weak_keys.update(cx, |ws, cx| {
-                                    ws.commit_diff_note_edit(window, cx);
-                                });
-                            }
-                        })
-                        .child(Textarea::new(input).h(px(68.)))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id(("diff-note-edit-cancel", id as usize))
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .bg(rgb(HOVER_BG))
-                                        .hover(|s| s.bg(rgb(SELECTED_BG)))
-                                        .cursor_pointer()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(TEXT))
-                                        .on_click(move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            let _ = weak_cancel.update(cx, |ws, cx| {
-                                                ws.dismiss_note_composer(window, cx);
-                                            });
-                                        })
-                                        .child("취소"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("diff-note-edit-save", id as usize))
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .bg(rgb(ACCENT))
-                                        .hover(|s| s.bg(rgb(LINK)))
-                                        .cursor_pointer()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(0xffffff))
-                                        .on_click(move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            let _ = weak_save.update(cx, |ws, cx| {
-                                                ws.commit_diff_note_edit(window, cx);
-                                            });
-                                        })
-                                        .child("저장"),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_size(px(FONT_SMALL))
-                        .text_color(rgb(if is_resolved { MUTED } else { TEXT }))
-                        .child(note.text.clone())
-                        .into_any_element()
-                })
-                .into_any_element()
-        }
     }
 }
 
@@ -4729,13 +3508,11 @@ mod tests {
 
     use gpui_kit::component::diff::{DiffLinePosition, DiffSide};
     use ide_core::buildfiles::{self, IssueKind};
-    use ide_core::notes::{NoteStatus, NoteStore};
     use ide_core::project::Project;
     use ide_core::review::{ChangeStatus, DiffOptions, ReviewRepo};
     use ide_core::text::{self, Encoding, LineEnding};
 
     use crate::changes_panel::{default_diff_options, issues_for_change};
-    use crate::note_decorations::build_note_row_map;
 
     use super::{
         HunklessDiffReason, classify_hunkless_patch, language_for_path, parse_diff_files,
@@ -5051,105 +3828,6 @@ mod tests {
         let after = repo.changes().unwrap();
         assert!(after.files.is_empty());
         assert!(buildfiles::check(&project, &after).is_empty());
-    }
-
-    /// 3단계 엔진(`NoteStore`, tree-sitter 심볼 추출, `prepare_send`, `relocate`)과
-    /// 화면 거터 행 매핑(`build_note_row_map`)을 `samples/game-server` 임시 복사본으로 통합 확인한다.
-    #[test]
-    fn stage3_end_to_end_notes_relocate_send_and_decorations_on_temp_sample() {
-        let sample_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("samples")
-            .join("game-server");
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let tmp =
-            std::env::temp_dir().join(format!("ide-stage3-ui-test-{}-{nonce}", std::process::id()));
-        let _guard = TempDirGuard(tmp.clone());
-        copy_sample_tree(&sample_root, &tmp);
-
-        let project = Project::open(&tmp).expect("임시 샘플 프로젝트 열기 실패");
-        let mut store = NoteStore::load(&project).expect("NoteStore 열기 실패");
-        assert!(store.notes().is_empty());
-
-        // 1) PacketHandler::OnLogin 44~45행에 지시 추가 → 소속 심볼 자동 추출 확인
-        let handler_rel = PathBuf::from("src/net/PacketHandler.cpp");
-        let handler_abs = project.root().join(&handler_rel);
-        let handler_loaded = text::load(&handler_abs).unwrap();
-        let id1 = store.add(
-            &handler_rel,
-            44,
-            45,
-            &handler_loaded.text,
-            "계정 문자열 길이 검사도 함께 넣어 주세요",
-        );
-        let note1 = store.get(id1).unwrap();
-        assert_eq!(
-            note1.anchor.symbol.as_deref(),
-            Some("PacketHandler::OnLogin")
-        );
-        assert_eq!(note1.status, NoteStatus::Draft);
-
-        // 2) CP949 파일에도 지시 추가 → 거터 행 매핑 확인
-        let cp949_rel = PathBuf::from("src/legacy/OldItem.cpp");
-        let cp949_loaded = text::load(&project.root().join(&cp949_rel)).unwrap();
-        let id2 = store.add(&cp949_rel, 1, 2, &cp949_loaded.text, "한글 주석 정리");
-        let row_map = build_note_row_map(store.notes(), "src/legacy/OldItem.cpp");
-        assert_eq!(row_map.get(&0), Some(&NoteStatus::Draft));
-        assert_eq!(row_map.get(&1), Some(&NoteStatus::Draft));
-
-        // 3) `.ide/notes.json` 영속화 확인
-        store.save().unwrap();
-        let mut reloaded = NoteStore::load(&project).unwrap();
-        assert_eq!(reloaded.notes().len(), 2);
-
-        // 4) 보내기 준비 → `.ide/reviews/*.md` 생성, CP949 한글 인용, Sent 상태 전환
-        let prepared = reloaded.prepare_send(&[id1, id2], "w1:p1").unwrap();
-        reloaded.save().unwrap();
-        assert!(prepared.review_file.exists());
-        assert!(!prepared.prompt.contains('\n'));
-        let review_md = std::fs::read_to_string(&prepared.review_file).unwrap();
-        assert!(review_md.contains("PacketHandler::OnLogin"));
-        assert!(review_md.contains("계정 문자열 길이 검사도 함께 넣어 주세요"));
-        assert!(review_md.contains("오래된 아이템 코드"));
-        assert_eq!(reloaded.get(id1).unwrap().status, NoteStatus::Sent);
-        assert_eq!(reloaded.get(id2).unwrap().status, NoteStatus::Sent);
-
-        // 5) 전송 실패 시 Draft로 되돌리고 저장하는 복구 경로 확인
-        reloaded.set_status(id2, NoteStatus::Draft);
-        reloaded.save().unwrap();
-        assert_eq!(reloaded.get(id2).unwrap().status, NoteStatus::Draft);
-
-        // 6) LLM이 위쪽에 3줄을 추가하고 OnLogin의 44행을 수정 → relocate가 줄 이동 + Changed 감지
-        let edited_text = handler_loaded
-            .text
-            .replace(
-                "void PacketHandler::OnLogin",
-                "// line1\n// line2\n// line3\nvoid PacketHandler::OnLogin",
-            )
-            .replace(
-                "result.result = packet.account[0] != '\\0' ? 0 : 1;",
-                "result.result = (packet.account[0] != '\\0' && std::strlen(packet.account) < 32) ? 0 : 1;",
-            );
-        text::save(&handler_abs, &edited_text, &handler_loaded.format).unwrap();
-        let touched = reloaded.relocate(&handler_rel, &edited_text);
-        assert!(touched.contains(&id1));
-        let relocated = reloaded.get(id1).unwrap();
-        assert_eq!(relocated.status, NoteStatus::Changed);
-        assert_eq!(relocated.start_line, 47);
-
-        // 거터 행 매핑도 이동된 새 줄(0-based 46행)에 Changed 상태로 반영
-        let updated_rows = build_note_row_map(reloaded.notes(), "src/net/PacketHandler.cpp");
-        assert_eq!(updated_rows.get(&46), Some(&NoteStatus::Changed));
-        assert!(!updated_rows.contains_key(&43));
-
-        // 7) 확인 완료
-        reloaded.set_status(id1, NoteStatus::Resolved);
-        reloaded.save().unwrap();
-        assert_eq!(reloaded.get(id1).unwrap().status, NoteStatus::Resolved);
     }
 
     /// 4단계 엔진(`SymbolIndex`, `MacroRules`, `counterparts`)과 화면 판정·묶음 로직
