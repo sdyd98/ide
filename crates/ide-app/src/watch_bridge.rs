@@ -77,6 +77,12 @@ impl<T> EventReceiver<T> {
             inner: Arc::clone(&self.inner),
         }
     }
+
+    /// 큐에 이미 쌓여 있는 이벤트를 블로킹 없이 한 번에 모두 꺼낸다 (50ms 배치 갱신용).
+    pub fn drain(&self) -> Vec<T> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queue.drain(..).collect()
+    }
 }
 
 pub struct RecvFuture<T> {

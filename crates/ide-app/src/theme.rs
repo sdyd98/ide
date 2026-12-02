@@ -74,6 +74,10 @@ pub const ACCENT: u32 = 0x3871e1;
 pub const WARNING: u32 = 0xe08855;
 pub const WARNING_BG: u32 = 0x3d2e22;
 pub const WARNING_BG_HOVER: u32 = 0x4a3727;
+/// 빌드 오류(빨강)·경고(노랑) 표시 색 (빌드 창, 편집기 거터·밑줄, 상태바).
+pub const BUILD_ERROR: u32 = 0xf75464;
+pub const BUILD_ERROR_BG: u32 = 0x3b2328;
+pub const BUILD_WARNING: u32 = 0xe5b567;
 pub const SUCCESS: u32 = 0x5fb865;
 pub const INFO: u32 = 0x548af7;
 /// 변경 목록·비교 화면의 삭제/이름 바뀜 표시 색.

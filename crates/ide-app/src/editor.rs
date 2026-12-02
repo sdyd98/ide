@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::input::FoldRange;
+use gpui_kit::base::input::{FoldRange, InputEditsEvent};
 use gpui_kit::component::Icon;
 use gpui_kit::component::diff::{
     Diff, DiffAnnotation, DiffFile, DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode,
@@ -30,11 +30,16 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{prelude::*, *};
+use ide_core::build::Diagnostic as BuildDiagnostic;
 use ide_core::notes::{Note, NoteStatus};
 use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange, FilePatch};
 use ide_core::symbols::{self, OutlineItem, Symbol, SymbolKind};
 use ide_core::text::{self, Encoding, TextFormat};
 
+use crate::build_diagnostics::{
+    BuildDiagLineDecorations, TrackedDiagnostic, build_gpui_diagnostics, shift_tracked_for_edits,
+    tracked_for_file,
+};
 use crate::changes_panel::{default_diff_options, normalize_rel_path, status_visual};
 use crate::editor_folding;
 use crate::keymap;
@@ -166,6 +171,14 @@ pub enum ActiveTabStatus {
     Diff(ActiveDiffStatus),
 }
 
+/// 빌드 시작 전에 백그라운드로 저장할 수정 파일 작업 스냅샷.
+#[derive(Debug, Clone)]
+pub struct DirtySaveJob {
+    pub path: PathBuf,
+    pub content: String,
+    pub format: TextFormat,
+}
+
 struct OpenTab {
     path: PathBuf,
     name: String,
@@ -175,6 +188,10 @@ struct OpenTab {
     editor: Entity<EditorState>,
     /// 지시가 달린 줄의 배경 강조·거터 아이콘 컬렉션.
     note_decorations: LineDecorationCollection,
+    /// 빌드 오류·경고 줄의 배경 강조·거터 아이콘 컬렉션.
+    diag_decorations: LineDecorationCollection,
+    /// 이 탭에서 줄 번호를 추적 중인 최근 빌드 진단 목록 (편집·저장 시에도 다음 빌드 전까지 유지).
+    tracked_diagnostics: Vec<TrackedDiagnostic>,
     /// 커서 아래 같은 식별자 강조 컬렉션 (`#3C4248`, Visual Assist Dark).
     occurrence_decorations: RangeDecorationCollection,
     /// 직전에 같은 이름 강조를 계산한 단어와 버퍼 길이(변경 없을 때 재검색 생략).
@@ -346,6 +363,8 @@ pub struct EditorWorkspace {
     diff_options: DiffOptions,
     /// 프로젝트의 모든 지시 메모 목록 (워크벤치 `NoteStore`와 동기화).
     notes: Vec<Note>,
+    /// 최근 빌드의 모든 진단 목록 (새 탭을 열 때도 해당 파일의 오류·경고를 즉시 표시).
+    build_diagnostics: Vec<BuildDiagnostic>,
     /// 비교 탭 줄 아래에서 작성 중인 새 지시 입력창.
     diff_composer: Option<DiffNoteComposer>,
     /// 비교 탭 기존 지시 카드의 인라인 수정 상태.
@@ -375,6 +394,7 @@ impl EditorWorkspace {
             diff_mode: DiffMode::Split,
             diff_options: default_diff_options(),
             notes: Vec::new(),
+            build_diagnostics: Vec::new(),
             diff_composer: None,
             diff_editing: None,
             editor_popup: None,
@@ -619,6 +639,22 @@ impl EditorWorkspace {
         cx.notify();
     }
 
+    /// 빌드 진단 목록을 갱신해 모든 열린 편집 탭에 거터 아이콘·물결 밑줄·마우스 올림 메시지를 반영한다.
+    /// 다음 빌드가 시작돼 새로 덮어쓰기 전까지 편집·저장을 해도 표시가 유지된다.
+    pub fn set_build_diagnostics(
+        &mut self,
+        diagnostics: Vec<BuildDiagnostic>,
+        cx: &mut Context<Self>,
+    ) {
+        self.build_diagnostics = diagnostics;
+        for tab in self.tabs.iter_mut().filter_map(WorkspaceTab::as_file_mut) {
+            tab.tracked_diagnostics =
+                tracked_for_file(&self.build_diagnostics, &tab.relative_path, &tab.path);
+            refresh_file_tab_build_diagnostics(tab, cx);
+        }
+        cx.notify();
+    }
+
     /// 열린 편집 탭에 해당 상대 경로의 파일이 있으면 현재 버퍼 내용(LF)을 돌려준다.
     pub fn open_buffer_text(&self, relative_path: &Path, cx: &App) -> Option<String> {
         let target = normalize_rel_path(relative_path);
@@ -719,6 +755,7 @@ impl EditorWorkspace {
         self.cmd_click_down = None;
         self.middle_click_down = None;
         self.notes.clear();
+        self.build_diagnostics.clear();
         self.diff_composer = None;
         self.diff_editing = None;
         self.editor_popup = None;
@@ -1136,13 +1173,29 @@ impl EditorWorkspace {
         });
 
         let provider = NoteLineDecorations::from_notes(&self.notes, &rel);
-        let (note_decorations, occurrence_decorations) = editor.update(cx, |state, cx| {
-            let notes_col = state.create_line_decorations_collection(Rc::new(provider), cx);
-            let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
-            (notes_col, occ_col)
-        });
+        let tracked_diagnostics = tracked_for_file(&self.build_diagnostics, &rel, &path);
+        let diag_provider = BuildDiagLineDecorations::from_tracked(&tracked_diagnostics);
+        let diag_empty = diag_provider.is_empty();
+        let (note_decorations, diag_decorations, occurrence_decorations) =
+            editor.update(cx, |state, cx| {
+                let notes_col = state.create_line_decorations_collection(Rc::new(provider), cx);
+                let diag_col = state.create_line_decorations_collection(Rc::new(diag_provider), cx);
+                let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
+                if !tracked_diagnostics.is_empty() {
+                    let rope = state.text().clone();
+                    let gpui_diags = build_gpui_diagnostics(&tracked_diagnostics, &rope);
+                    if let Some(set) = state.diagnostics_mut() {
+                        set.reset(&rope);
+                        set.extend(gpui_diags);
+                    }
+                }
+                (notes_col, diag_col, occ_col)
+            });
         if NoteLineDecorations::from_notes(&self.notes, &rel).is_empty() {
             note_decorations.clear(cx);
+        }
+        if diag_empty {
+            diag_decorations.clear(cx);
         }
 
         let subscriptions = self.bind_editor_subscriptions(&path, &editor, cx);
@@ -1153,6 +1206,8 @@ impl EditorWorkspace {
             path: path.clone(),
             editor: editor.clone(),
             note_decorations,
+            diag_decorations,
+            tracked_diagnostics,
             occurrence_decorations,
             last_occurrence_key: None,
             function_separator_rows: Vec::new(),
@@ -1212,11 +1267,24 @@ impl EditorWorkspace {
                 }
             }
         });
+        let path_for_edits = path.to_path_buf();
+        let sub_edits = cx.subscribe(editor, move |this, _, event: &InputEditsEvent, cx| {
+            if let Some(tab) = this
+                .tabs
+                .iter_mut()
+                .filter_map(WorkspaceTab::as_file_mut)
+                .find(|t| t.path == path_for_edits)
+                && !tab.tracked_diagnostics.is_empty()
+            {
+                shift_tracked_for_edits(&mut tab.tracked_diagnostics, event.edits());
+                refresh_file_tab_build_diagnostics(tab, cx);
+            }
+        });
         let sub_observe = cx.observe(editor, |this, _, cx| {
             this.emit_status_if_changed(cx);
             this.refresh_active_occurrences(cx);
         });
-        vec![sub_change, sub_observe]
+        vec![sub_change, sub_edits, sub_observe]
     }
 
     /// 현재 활성 편집 탭의 커서 아래 식별자와 같은 단어들을 `#3C4248` 배경으로 강조한다.
@@ -1451,6 +1519,82 @@ impl EditorWorkspace {
         .detach();
     }
 
+    /// 저장하지 않은 편집이 있는 열린 파일 탭들의 파일 이름 목록을 탭 순서대로 돌려준다.
+    pub fn dirty_file_names(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter_map(WorkspaceTab::as_file)
+            .filter(|t| t.dirty && !t.format.is_lossy())
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
+    /// 빌드 시작 전 자동 저장 대상(수정됐고 손실 없는 열린 편집 탭)의 스냅샷을 모은다.
+    pub fn collect_dirty_save_jobs(&mut self, cx: &mut Context<Self>) -> Vec<DirtySaveJob> {
+        let mut jobs = Vec::new();
+        let now = Instant::now();
+        for tab in self.tabs.iter_mut().filter_map(WorkspaceTab::as_file_mut) {
+            if !tab.dirty || tab.saving || tab.format.is_lossy() {
+                continue;
+            }
+            let content = tab.editor.read(cx).value().to_string();
+            tab.saving = true;
+            tab.notice = None;
+            self.recently_saved.insert(tab.path.clone(), now);
+            jobs.push(DirtySaveJob {
+                path: tab.path.clone(),
+                content,
+                format: tab.format.clone(),
+            });
+        }
+        if !jobs.is_empty() {
+            cx.notify();
+        }
+        jobs
+    }
+
+    /// 백그라운드에서 마친 빌드 전 저장 결과를 각 탭에 반영하고 실패 메시지 목록을 돌려준다.
+    pub fn finish_dirty_save_jobs(
+        &mut self,
+        results: Vec<(PathBuf, Result<(), String>)>,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut saved_paths = Vec::new();
+        let now = Instant::now();
+        for (path, res) in results {
+            self.recently_saved.insert(path.clone(), now);
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .filter_map(WorkspaceTab::as_file_mut)
+                .find(|t| t.path == path)
+            {
+                tab.saving = false;
+                match res {
+                    Ok(()) => {
+                        tab.dirty = false;
+                        tab.externally_changed = false;
+                        tab.notice = None;
+                        saved_paths.push(path);
+                    }
+                    Err(err) => {
+                        tab.notice = Some(err.clone());
+                        errors.push(format!("{}: {err}", tab.relative_path));
+                    }
+                }
+            } else if let Err(err) = res {
+                errors.push(format!("{}: {err}", path.display()));
+            }
+        }
+        self.emit_status_if_changed(cx);
+        for path in saved_paths {
+            cx.emit(EditorWorkspaceEvent::FileSaved(path));
+        }
+        cx.notify();
+        errors
+    }
+
     /// 외부(LLM 등)에서 파일이 변경됐을 때 처리한다.
     /// 저장 안 한 편집이 없으면 스크롤·커서를 유지한 채 조용히 다시 읽고, 편집 중이면 알림만 띄운다.
     pub fn handle_external_change(
@@ -1538,6 +1682,9 @@ impl EditorWorkspace {
                         tab.dirty = false;
                         tab.externally_changed = false;
                         tab.notice = None;
+                        if !tab.tracked_diagnostics.is_empty() {
+                            refresh_file_tab_build_diagnostics(tab, cx);
+                        }
                         eprintln!(
                             "[ide] 자동 리로드: {} ({:.1}ms)",
                             tab.relative_path,
@@ -1581,25 +1728,41 @@ impl EditorWorkspace {
             state.set_scroll_offset(prev_scroll, cx);
         });
         let subscriptions = self.bind_editor_subscriptions(&path, &new_editor, cx);
-        let rel_display = self
+        let (rel_display, tracked_copy) = self
             .tabs
             .get(ix)
             .and_then(WorkspaceTab::as_file)
-            .map(|t| t.relative_path.clone())
+            .map(|t| (t.relative_path.clone(), t.tracked_diagnostics.clone()))
             .unwrap_or_default();
         let provider = NoteLineDecorations::from_notes(&self.notes, &rel_display);
         let is_empty = provider.is_empty();
-        let (new_decorations, new_occurrences) = new_editor.update(cx, |state, cx| {
-            let notes_col = state.create_line_decorations_collection(Rc::new(provider), cx);
-            let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
-            (notes_col, occ_col)
-        });
+        let diag_provider = BuildDiagLineDecorations::from_tracked(&tracked_copy);
+        let diag_empty = diag_provider.is_empty();
+        let (new_decorations, new_diag_decorations, new_occurrences) =
+            new_editor.update(cx, |state, cx| {
+                let notes_col = state.create_line_decorations_collection(Rc::new(provider), cx);
+                let diag_col = state.create_line_decorations_collection(Rc::new(diag_provider), cx);
+                let occ_col = state.create_range_decorations_collection(Vec::new(), cx);
+                if !tracked_copy.is_empty() {
+                    let rope = state.text().clone();
+                    let gpui_diags = build_gpui_diagnostics(&tracked_copy, &rope);
+                    if let Some(set) = state.diagnostics_mut() {
+                        set.reset(&rope);
+                        set.extend(gpui_diags);
+                    }
+                }
+                (notes_col, diag_col, occ_col)
+            });
         if is_empty {
             new_decorations.clear(cx);
+        }
+        if diag_empty {
+            new_diag_decorations.clear(cx);
         }
         if let Some(tab) = self.tabs.get_mut(ix).and_then(WorkspaceTab::as_file_mut) {
             tab.editor = new_editor;
             tab.note_decorations = new_decorations;
+            tab.diag_decorations = new_diag_decorations;
             tab.occurrence_decorations = new_occurrences;
             tab.last_occurrence_key = None;
             tab.large_file_degraded = false;
@@ -3768,6 +3931,24 @@ fn refresh_file_tab_decorations(notes: &[Note], tab: &OpenTab, cx: &mut App) {
         tab.note_decorations.clear(cx);
     } else {
         tab.note_decorations.set_provider(Rc::new(provider), cx);
+    }
+}
+
+fn refresh_file_tab_build_diagnostics(tab: &OpenTab, cx: &mut App) {
+    tab.editor.update(cx, |state, cx| {
+        let rope = state.text().clone();
+        let gpui_diags = build_gpui_diagnostics(&tab.tracked_diagnostics, &rope);
+        if let Some(set) = state.diagnostics_mut() {
+            set.reset(&rope);
+            set.extend(gpui_diags);
+        }
+        cx.notify();
+    });
+    let provider = BuildDiagLineDecorations::from_tracked(&tab.tracked_diagnostics);
+    if provider.is_empty() {
+        tab.diag_decorations.clear(cx);
+    } else {
+        tab.diag_decorations.set_provider(Rc::new(provider), cx);
     }
 }
 

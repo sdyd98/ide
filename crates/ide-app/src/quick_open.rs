@@ -78,9 +78,17 @@ impl QuickOpenMode {
 /// 어디서나 검색에서 실행할 수 있는 IDE 명령.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickCommand {
+    OpenProject,
+    OpenFolder,
     OpenMacroRules,
     RebuildSymbols,
     SwitchHeaderSource,
+    BuildSolution,
+    BuildCurrentProject,
+    RebuildSolution,
+    CleanSolution,
+    CancelBuild,
+    OpenBuildSettings,
 }
 
 struct CommandSpec {
@@ -93,6 +101,70 @@ struct CommandSpec {
 }
 
 const QUICK_COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        command: QuickCommand::OpenProject,
+        label: "열기…",
+        detail: "솔루션(.sln) 파일이나 프로젝트 폴더를 열어요",
+        keywords: "열기 솔루션 프로젝트 open solution sln project",
+        icon: IconName::FolderOpen,
+        shortcut: Some(ShortcutId::OpenProject),
+    },
+    CommandSpec {
+        command: QuickCommand::OpenFolder,
+        label: "폴더 열기…",
+        detail: "프로젝트 폴더를 직접 골라 열어요",
+        keywords: "폴더 열기 디렉토리 open folder directory",
+        icon: IconName::Folder,
+        shortcut: None,
+    },
+    CommandSpec {
+        command: QuickCommand::BuildSolution,
+        label: "솔루션 빌드",
+        detail: "저장 안 한 파일을 먼저 저장하고 현재 솔루션을 빌드해요",
+        keywords: "솔루션 빌드 build solution msbuild",
+        icon: IconName::Hammer,
+        shortcut: Some(ShortcutId::BuildSolution),
+    },
+    CommandSpec {
+        command: QuickCommand::BuildCurrentProject,
+        label: "현재 프로젝트 빌드",
+        detail: "열린 파일 또는 선택한 프로젝트만 빌드해요",
+        keywords: "현재 프로젝트 빌드 build project",
+        icon: IconName::Hammer,
+        shortcut: Some(ShortcutId::BuildCurrentProject),
+    },
+    CommandSpec {
+        command: QuickCommand::RebuildSolution,
+        label: "솔루션 다시 빌드",
+        detail: "솔루션 전체를 처음부터 다시 빌드해요 (Rebuild)",
+        keywords: "솔루션 다시 빌드 rebuild solution",
+        icon: IconName::RefreshCw,
+        shortcut: None,
+    },
+    CommandSpec {
+        command: QuickCommand::CleanSolution,
+        label: "솔루션 정리",
+        detail: "솔루션 빌드 중간 결과물을 지워요 (Clean)",
+        keywords: "솔루션 정리 clean solution",
+        icon: IconName::Trash,
+        shortcut: None,
+    },
+    CommandSpec {
+        command: QuickCommand::CancelBuild,
+        label: "빌드 멈춤",
+        detail: "실행 중인 MSBuild 빌드를 즉시 중단해요",
+        keywords: "빌드 멈춤 중지 취소 cancel stop build",
+        icon: IconName::Square,
+        shortcut: None,
+    },
+    CommandSpec {
+        command: QuickCommand::OpenBuildSettings,
+        label: "빌드 설정 열기",
+        detail: ".ide/build.json 열기 (도구 집합 지정·추가 인자 편집)",
+        keywords: "빌드 설정 열기 build.json toolset settings",
+        icon: IconName::SlidersHorizontal,
+        shortcut: None,
+    },
     CommandSpec {
         command: QuickCommand::OpenMacroRules,
         label: "매크로 목록 열기",
@@ -1116,6 +1188,13 @@ mod tests {
         let en = filter_commands("macro");
         assert_eq!(en.len(), 1);
         assert_eq!(en[0].0.command, QuickCommand::OpenMacroRules);
+
+        let folder = filter_commands("폴더 열기");
+        assert!(
+            folder
+                .iter()
+                .any(|(c, _)| c.command == QuickCommand::OpenFolder)
+        );
     }
 
     #[test]

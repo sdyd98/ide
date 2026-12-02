@@ -4,6 +4,245 @@
 
 ---
 
+## 2026-12-02 · Claude · 맥 메뉴·종료 확인 확인, main에 합침
+
+### 확인한 것 (`45152a0`, macOS 실제 창, 한글 입력 상태, 시험 사본)
+- 검사: fmt·clippy·전체 테스트 통과 (ide-app 84, ide-core 102 + 6 ignored, herdr-client 14 + 2).
+- 편집 메뉴: 열기 창 "폴더로 이동" 경로 칸에서 ⌘A·⌘V 동작. 우리 편집기 ⌘A·⌘C(복사 내용 = 파일), ⌘V·⌘Z 한 번씩만, 빠른 열기 ⌘V 한 번만.
+- 종료 확인: 저장 안 한 편집이 있으면 ⌘Q·메뉴 "종료"·빨간 버튼 모두 "저장하지 않은 편집이 1개 있어요" 확인 창. 취소 → 그대로, 모두 저장하고 종료 → 파일 저장 후 종료, 저장하지 않고 종료 → 파일 그대로 종료. 편집이 없으면 ⌘Q로 바로 종료.
+  - 처음(`25ab6de`)에는 ⌘Q·메뉴 "종료"가 묻지 않고 꺼졌다 (액션 처리기 안에서 창을 다시 빌리려다 실패 → 바로 종료). `45152a0`에서 고침.
+- 새 강제 종료 기록 없음.
+
+### 합침
+- 사용자 결정("맥 메뉴 고친 뒤 합치기")으로 5단계 빌드(`stage5-engine`, `stage5-ui`)와 솔루션으로 열기(`sln-open-engine`, `sln-open-ui`)를 `main`에 합치고 GitHub에 올린다.
+- 남은 확인: Windows 실제 창 (5단계 빌드 전체 흐름, Ctrl+O 파일 창, 폴더 열기, Alt+F4 종료 확인). winbox를 쓸 수 있을 때.
+- 작은 것: 솔루션을 바꾼 직후 이전 항목 경로 말풍선이 남음. 실행 취소로 원래대로 돌아와도 탭의 수정 표시(●)가 남음.
+
+---
+
+## 2026-12-02 · Antigravity · macOS `⌘Q`·메뉴 "종료" 창 재빌림 수정 (`sln-open-ui` 브랜치)
+
+### 한 일 (`crates/ide-app/src/main.rs`만 수정)
+- **원인**: `⌘Q`와 메뉴 막대 `"종료"`가 창 안에서 액션을 보낼 때 창이 이미 빌려진 상태라, 전역 `cx.on_action(Quit)`에서 곧바로 호출한 `window_handle.update(...)`가 빌림 충돌로 실패(`handled = false`)하고 `cx.quit()`로 빠지던 문제.
+- **수정 (`main.rs`)**:
+  - `Workbench` 루트(`workbench-root`)에 `#[cfg(target_os = "macos")]` `.on_action(cx.listener(Self::on_quit))`을 직접 붙여, 창 안에 포커스가 있을 때는 재빌림 없이 즉시 `request_quit(window, cx)`를 실행하고 버블링을 멈춤.
+  - 전역 `cx.on_action(Quit)`(창 밖 포커스·패널·창 없음 대비)에서도 `window_handle.update(...)`를 `cx.defer(move |cx| { ... })`로 미뤄 창 빌림이 풀린 뒤 `request_quit`을 호출하고, 창이 실제로 닫혀 있을 때만 `cx.quit()`로 빠지게 수정.
+  - `handle_window_should_close`와 `request_quit`의 공통 상태 판정을 `CloseDecision`/`close_decision`으로 묶고 단위 테스트 추가(미저장 0/N건, 확인 중 중복 호출 차단, 확정 후 즉시 종료).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 84개 — 신규 `close_decision_guards_dirty_and_reentrant_confirmations` 포함, `ide-core` 102개 + ignored 6개, `herdr-client` 14개 + live 2개)
+- `cargo build -p ide-app` 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-app/src/main.rs` 외 코드 미수정 확인.
+
+### 확인 못 한 것
+- macOS 실제 창에서 `⌘Q`·메뉴 막대 `"종료"`의 미저장 확인 대화 상자 동작 (요청대로 Claude/사용자 쪽에서 확인).
+
+### 다음 할 일
+- Claude: 실제 창에서 `⌘Q`·메뉴 막대 `"종료"` 미저장 확인(취소 / 저장하지 않고 종료 / 모두 저장하고 종료) 재확인 후 `main` 합치기.
+
+---
+
+## 2026-12-02 · Antigravity · 저장하지 않은 편집 종료 확인 (`sln-open-ui` 브랜치)
+
+### 한 일 (`crates/ide-app`만 수정: `editor.rs`, `main.rs`)
+- **열린 탭 미저장 목록 (`editor.rs`)**: `EditorWorkspace::dirty_file_names()` 추가 (손실 없는 편집 탭 중 `dirty == true`인 파일 이름 목록을 탭 순서대로 반환).
+- **창 닫기·종료 공통 확인 (`main.rs`)**:
+  - 창 닫기(`window.on_window_should_close`: macOS 빨간 버튼, Windows 닫기/`Alt+F4`)와 macOS `⌘Q`·앱 메뉴 `"종료"`(`Quit` 액션) 모두 같은 확인 흐름(`prompt_close_with_unsaved`)을 거치도록 연결.
+  - 저장하지 않은 편집이 없으면 지금처럼 즉시 닫히고 종료됨.
+  - 저장하지 않은 편집이 있으면 `window.prompt(PromptLevel::Warning, ...)`로 `"저장하지 않은 편집이 N개 있어요"` + 본문에 파일 이름 최대 5개(`외 M개` 요약) + 버튼 3개(`PromptButton::ok("모두 저장하고 종료")`, `PromptButton::new("저장하지 않고 종료")`, `PromptButton::cancel("취소")`) 표시 (`confirming_close`로 재진입 방지).
+  - `"모두 저장하고 종료"`: 기존 `collect_dirty_save_jobs` → 백그라운드 `text::save` → `finish_dirty_save_jobs` 경로로 저장. 하나라도 실패하거나 미저장 편집이 남으면 종료하지 않고 상태 줄에 오류 안내(`"저장에 실패해 종료하지 않았어요: ..."`). 모두 성공하면 `cx.quit()`.
+  - `"저장하지 않고 종료"`: `allow_close_confirmed = true` 설정 후 `cx.quit()`.
+  - `"취소"` 또는 대화 상자 닫힘: `confirming_close`만 풀고 종료 취소.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 83개 — 신규 `formats_unsaved_close_prompt_with_max_five_filenames` 포함, `ide-core` 102개 + ignored 6개, `herdr-client` 14개 + live 2개)
+- `cargo build -p ide-app` 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-app/src/{editor.rs,main.rs}` 외 코드 미수정 확인.
+
+### 확인 못 한 것
+- macOS 실제 창(빨간 버튼·`⌘Q`·메뉴 `"종료"` + 저장 후 종료 / 저장 없이 종료 / 취소 / 저장 실패) 및 Windows 닫기/`Alt+F4` — Claude/사용자 쪽에서 확인 후 `main` 합침.
+
+### 다음 할 일
+- Claude: 실제 창에서 미저장 종료 확인 시나리오 검증 후 `sln-open-ui`를 `main`에 합치기.
+
+---
+
+## 2026-12-02 · Antigravity · macOS 앱 메뉴·편집 메뉴 (`sln-open-ui` 브랜치)
+
+### 한 일 (`crates/ide-app/src/main.rs`만 수정, macOS 전용 `cfg`)
+- `sln-open-engine`(`d5075f7`)을 빨리감기로 합친 뒤 macOS 앱 메뉴와 편집 메뉴를 추가함.
+- **앱 메뉴 (`"IDE (가칭)"`)**:
+  - `actions!(ide_app_menu, [Quit])`와 전역 `KeyBinding::new("cmd-q", Quit, None)`, `cx.on_action(|_: &Quit, cx| cx.quit())`을 등록하고 `Menu::new("IDE (가칭)").items(vec![MenuItem::action("종료", Quit)])`를 `cx.set_menus(...)`로 설정.
+- **편집 메뉴 (`"편집"`)**:
+  - `gpui_kit::init(cx)`(입력기 `Undo`/`Redo`/`Cut`/`Copy`/`Paste`/`SelectAll` 키 바인딩 등록) 뒤에 `MenuItem::os_action` + `OsAction::Undo/Redo/Cut/Copy/Paste/SelectAll`(한국어: `실행 취소`, `다시 실행`, 구분선, `잘라내기`, `복사`, `붙여넣기`, `모두 선택`)을 등록.
+  - `NSOpenPanel` "폴더로 이동" 경로 칸 등 macOS 기본 입력란에서는 Cocoa First Responder로 `cut:`/`copy:`/`paste:`/`selectAll:`가 전달되고, 우리 편집기·빠른 열기·지시 입력·비교 화면에서는 기존 `gpui_kit::component::input` 액션이 한글 입력 상태 포함 그대로 동작하며(GPUI `performKeyEquivalent:` 선처리로 이중 실행 방지) 메뉴 클릭도 연결됨.
+- **Windows 무영향**: `Quit` 액션, `build_macos_menus`, `install_macos_menus`, 호출부, 단위 테스트 모두 `#[cfg(target_os = "macos")]`로 감싸 Windows에서는 미사용 경고나 동작 변화가 없음.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 82개 — 신규 `builds_macos_app_and_edit_menus_with_os_actions` 포함, `ide-core` 102개 + ignored 6개, `herdr-client` 14개 + live 2개)
+- `cargo build -p ide-app` 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `crates/ide-app/src/main.rs` 외 코드 미수정 확인.
+
+### 확인 못 한 것
+- macOS 실제 창에서 `⌘Q` 종료, 열기 창 "폴더로 이동" `⌘V`/`⌘A`, 편집기·빠른 열기·지시 입력의 영어/한글 입력 상태 `⌘C`/`⌘V`/`⌘Z`/`⌘A` 동작 — 요청대로 Claude/사용자 쪽에서 확인.
+
+### 다음 할 일
+- Claude: macOS 실제 창에서 위 3가지 확인 후 `main`에 합치기.
+
+---
+
+## 2026-12-02 · Claude · 솔루션으로 열기 확인 (macOS 실제 창)
+
+### 확인한 것 (`585edc9`, 시험 사본과 `IDE_APP_DATA_DIR` 임시 폴더로, 한글 입력 상태)
+- 검사: fmt·clippy·전체 테스트 통과 (ide-app 81, ide-core 102 + 6 ignored, herdr-client 14 + 2).
+- 완료 기준 1: ⌘O 열기 창에서 `game-server/GameServer.sln`을 고르면 트리·빌드 구성이 바로 잡히고 `.ide/build.json`·최근 목록에 저장됨.
+- 완료 기준 2: 명령줄로 `solution-nested/Server/Game.sln`을 열면 루트가 `solution-nested`, 솔루션 밖 `Net` 프로젝트가 트리에 들어오고 심볼 색인 파일 4개(`Libs/Net` 포함).
+- 완료 기준 3: 제목 줄 솔루션 ▾에 `Game`·`Tools`와 "다른 솔루션 열기…". `Tools`로 바꾸면 트리가 바뀌고 저장됨.
+- 완료 기준 4: 끄고 인자 없이 켜면 마지막 것(`Tools`)이 열림. 프로젝트 이름 메뉴의 최근 목록에서 고르면 그 루트·솔루션으로 열림. 최근 목록이 비어 있으면 빈 화면(열기·폴더 열기 버튼, 안내)이 나옴.
+- 새 강제 종료 기록 없음.
+
+### 찾은 것 (이번 변경 전부터 있던 것)
+- **macOS 앱 메뉴가 없다.** ⌘Q로 꺼지지 않고, macOS 기본 입력란(열기 창의 "폴더로 이동" 경로 칸 등)에서 ⌘V·⌘A가 안 된다 (Cocoa는 편집 단축키를 메뉴로 보냄). GPUI `cx.set_menus`로 앱 메뉴(종료)와 편집 메뉴(실행 취소·다시 실행·잘라내기·복사·붙여넣기·모두 선택, `OsAction`)를 넣으면 된다.
+- 작은 것: 솔루션을 바꾼 직후 마우스가 트리 위에 있으면 이전 항목의 경로 말풍선(`Libs/Net/Net.vcxproj`)이 마우스를 움직일 때까지 남는다.
+
+### 확인 못 한 것
+- 창에 끌어 놓기 (자동 조작으로 재현하기 어려움), `outside_files` 안내 문구 (엔진 시험으로만 확인).
+- Windows 전체 (winbox 꺼짐). GitHub에 main을 올리면 Windows 자동 검사(fmt·clippy·테스트)는 돈다.
+
+---
+
+## 2026-12-02 · Antigravity · 솔루션으로 열기 화면 (`sln-open-ui` 브랜치)
+
+### 한 일 (`docs/sln-open-contract.md` 3장 전체 반영, `crates/ide-app`만 수정)
+- `sln-open-engine`에서 `sln-open-ui` 브랜치를 만들어 `ide_core::solution::plan_open`과 `ide_core::recent::RecentList`를 화면에 연결함.
+- **3-1 & 3-2. 열기 대화 상자·`"폴더 열기…"` 동작 (`main.rs`, `keymap.rs`, `quick_open.rs`, `project_tree.rs`)**:
+  - `⌘O` / `Ctrl+O`(`OpenProject`, 라벨 `"열기…"`)는 macOS에서 `files: true, directories: true`, Windows에서 `files: true, directories: false`로 열고 고른 경로를 백그라운드 `solution::plan_open`에 넘김.
+  - 단축키 없는 `OpenFolder` 액션(`"폴더 열기…"`, `directories: true`)을 추가하고, 어디서나 검색 명령 목록(`QuickCommand::OpenProject`·`QuickCommand::OpenFolder`), 제목 줄 프로젝트 메뉴, 빈 화면, 프로젝트 창 빈 상태에 배치.
+  - `.sln`도 폴더도 아닌 경로를 고르면 기존 프로젝트를 유지한 채 상태 줄에 `"폴더나 솔루션(.sln)을 골라 주세요"` 안내(`open_request_generation` 분리).
+- **3-3. 명령줄 인자·끌어 놓기 (`main.rs`)**:
+  - 명령줄 첫 번째 인자(폴더 또는 `.sln`)와 창 전체의 `ExternalPaths` 끌어 놓기(`.on_drop` + `.drag_over` 테두리 강조) 모두 `open_path_with_plan`으로 처리.
+- **3-4. `OpenPlan` 적용·재로드 유지·`outside_files` 안내 (`main.rs`)**:
+  - 백그라운드에서 `plan_open` → `Project::open(plan.root)` → `chosen_by_user`면 `.ide/build.json`의 `solution` 저장 → `RecentList::touch`·저장 및 항목별 `exists()` 확인을 한 번에 처리.
+  - `start_solution_and_branch_load`가 `find_solutions().first()` 대신 `plan.solution`을 읽고, 파일 감시·수동 새로고침으로 솔루션을 다시 읽을 때도 `resolve_solution_for_reload`로 고른 솔루션을 유지.
+  - `.ide/build.json`을 편집·저장해 `solution` 필드가 바뀌었을 때도 솔루션을 다시 읽음.
+  - `plan.outside_files > 0`이면 상태 줄에 `"솔루션 파일 N개가 열린 폴더 밖에 있어 탐색·변경 보기에서 빠져요"` 표시.
+- **3-5. 제목 줄 솔루션 `▾` 바꾸기·프로젝트 최근 메뉴 (`main.rs`)**:
+  - 제목 줄 프로젝트 위젯(`toolbar-project`)을 누르면 `ToolbarDropdown::ProjectMenu`가 열려 `"열기…"`, `"폴더 열기…"`, `"최근 프로젝트"` 목록(표시 이름 + 아래 흐린 루트 경로, 없어진 폴더는 흐리게 + `"없음"` 표시, 누르면 `"폴더가 없어요"` 안내 후 목록에서 제거, `×` 수동 제거)을 보여 줌.
+  - 솔루션이 열려 있으면 프로젝트 위젯 옆에 `toolbar-solution`을 표시하고, 루트 안에서 솔루션을 2개 이상 찾았으면 `▾`를 붙여 `ToolbarDropdown::SolutionPicker`(솔루션 목록 + `"다른 솔루션 열기…"`)를 엶. 같은 루트 안 솔루션으로 바꾸면 프로젝트·열린 탭은 유지한 채 `.ide/build.json`·`recent.json`을 갱신하고 솔루션만 다시 읽음.
+- **3-6 & 3-7. 빈 화면·인자 없이 켤 때 마지막 항목 열기 (`main.rs`)**:
+  - 열린 프로젝트가 없을 때 가운데 섬에 `welcome_view`(최근 프로젝트 목록 + `"열기…"`, `"폴더 열기…"` 버튼)를 표시하고, 빈 화면에서 `Esc`·빠른 열기 닫기 시 포커스가 `workbench-root`로 유지되게 `default_focus_handle` 보강.
+  - 인자 없이 켜면 백그라운드에서 `RecentList::load()`를 읽어 존재하는 첫 항목(`last_existing`)을 루트·솔루션 그대로 다시 열고(`plan_open_recent_entry`), 없으면 빈 화면을 유지.
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 81개, `ide-core` 102개 + ignored 6개, `herdr-client` 14개 + live 2개)
+  - 신규 테스트: `plans_solution_open_dialogs_reload_and_recent_preservation` (macOS/Windows 대화 상자 옵션, 오류 문구, `fixtures/solution-nested` `plan_open`, 재로드 시 `Tools/Tools.sln` 유지, 최근 항목 열기 시 루트 유지), `quick_open` `"폴더 열기"` 명령 검색.
+- `cargo build -p ide-app` 링크 통과
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- macOS 실제 창 확인(`docs/sln-open-contract.md` 5장 1~4번) 및 Windows 실제 파일 창(`Ctrl+O` / `"폴더 열기…"`) — 요청대로 사용자·Claude 쪽에서 진행.
+
+### 다음 할 일
+- Claude / 사용자: `sln-open-ui` 브랜치에서 `IDE_APP_DATA_DIR` 임시 폴더로 `docs/sln-open-contract.md` 5장 완료 기준(macOS 실제 창 4종 시나리오, 추후 winbox에서 Windows 파일 창) 확인.
+
+---
+
+## 2026-12-02 · Claude · 솔루션으로 열기 — 약속과 엔진 (`sln-open-engine`)
+
+### 한 일
+- 약속: `docs/sln-open-contract.md` (동작, 엔진 API, 화면 할 일, 시험 자료, 완료 기준).
+- 브랜치: `sln-open-engine` = `stage5-engine` + `stage5-ui` 합침 + 이번 엔진. 화면은 이 브랜치에서 `sln-open-ui`를 만들어 시작하면 된다.
+- `ide-core::solution`: `is_solution_file`, `find_solutions_deep`(하위 3단계, .gitignore·숨김·빌드 출력·라이브러리 폴더 건너뜀), `pick_solution`, `OpenPlan`, `plan_open`(폴더 또는 `.sln` → 루트·솔루션 목록·열 솔루션·`chosen_by_user`·`outside_files`).
+  - `.sln`을 고르면 루트 = 참조하는 프로젝트 파일과 그 안 파일이 다 들어가는 가장 가까운 위 폴더. git 저장소 맨 위, 홈 폴더 바로 아래, 드라이브 맨 위 바로 아래에서 멈추고 남은 파일 수를 `outside_files`로.
+  - 폴더를 열면 `.ide/build.json`의 `solution`(기억한 것)이 먼저. 찾기 범위 밖이어도 파일이 있으면 목록 맨 앞에 넣는다.
+- `ide-core::recent` (새 모듈): `RecentList`(최대 10, 같은 루트는 하나, `recent.json`), `app_data_dir`(`IDE_APP_DATA_DIR` 먼저).
+- 시험 자료 `fixtures/solution-nested/` (솔루션 밖 프로젝트를 참조하는 솔루션, 자기 폴더만 쓰는 솔루션, 라이브러리 폴더·너무 깊은 곳의 솔루션).
+- `project::walker`, `project::strip_verbatim_prefix`, `symbols::LIBRARY_DIRS`를 크레이트 안에서 쓸 수 있게 `pub(crate)`로.
+
+### 확인한 것
+- macOS fmt·clippy·전체 테스트 통과 (ide-core 102 + 6 ignored, ide-app 80). 새 시험 15개: 깊은 찾기, 고르기 순서, 솔루션 밖 프로젝트를 포함하도록 루트 올리기, 자기 폴더 솔루션, 기억한 솔루션(찾기 범위 밖 포함, 없어진 것·루트 밖은 무시), 다른 파일·없는 경로 거절, git 경계, 홈 경계, 최근 목록 순서·최대·저장·깨진 파일, 앱 데이터 폴더.
+
+### 확인 못 한 것
+- Windows 검사 (winbox 꺼짐). `climb_limit`의 드라이브 맨 위(`C:\`) 판단과 `%APPDATA%`는 Windows에서 실제로 봐야 한다.
+
+### 다음 할 일
+- Antigravity: `sln-open-engine`에서 `sln-open-ui`를 만들어 약속 3장 (열기 창, 폴더 열기, 인자·끌어 놓기, `plan_open` 적용, 제목 줄 솔루션 ▾, 최근 목록·빈 화면, 인자 없이 켜면 마지막 것).
+- Claude: 화면이 끝나면 macOS 실제 창으로 5장 완료 기준 확인 (`IDE_APP_DATA_DIR`를 임시 폴더로).
+
+---
+
+## 2026-12-02 · Claude · 공개 준비: 커밋 메일 다시 씀, README·MIT
+
+- **커밋 기록을 다시 썼다 (커밋 번호가 모두 바뀜).** 만든 사람 메일을 GitHub 가림 주소로 바꿨을 뿐 내용은 같다. 앞으로의 커밋도 이 저장소 설정(`user.email`)으로 가림 주소를 쓴다.
+  - 바뀐 번호: `stage5-ui` `ec86e4e` → `b19c143`, `stage5-engine` `afc24cb` → `789f0fe`, `main` `d2352a1` → `aefdb8b`.
+  - 바꾸기 전 전체 백업: 저장소 바깥 `ide-backup-before-public-2026-12-02.bundle` (`git clone <bundle>`로 복원).
+  - winbox의 사본은 옛 번호다. 다음에 옮길 때는 새로 받아야 한다 (옛 사본에서 `git fetch`하면 다른 기록으로 보임).
+- `main`: `README.md`, `LICENSE`(MIT), 워크스페이스 `license = "MIT"`.
+- `stage5-engine`: clangd 시험 스크립트(`tools/spike/lsp_bench.py`)에 박혀 있던 사용자 프로젝트 폴더 이름을 인자로 뺐다. `docs/spike-clangd.md`의 사용자 코드 예시를 일반 예시로 바꿨다.
+- 공개 전 점검: 현재 파일과 전체 기록에서 실제 경로·메일·사용자 프로젝트 이름·토큰을 찾아봄. 지금 파일에는 위 두 곳 말고 없음 (예시는 `C:\work\gs`, `/home/dev` 같은 가짜 경로). 옛 기록의 시험 스크립트 커밋 하나에는 폴더 이름 4개(`GameServer` 같은 흔한 이름)가 남아 있지만 누구 것인지 알 수 없는 이름이라 그대로 뒀다.
+
+---
+
+## 2026-12-02 · Antigravity · 5단계 빌드 화면 (`stage5-ui` 브랜치, `stage5-engine` 합침)
+
+### 한 일 (`docs/stage5-contract.md` 4장 전체 반영, `crates/ide-app`만 수정)
+- `main`(`d2352a1`)에서 `stage5-ui` 브랜치를 만들고 `stage5-engine`(`afc24cb` = `317ac1c` 기반 충돌 정리 커밋)을 빨리감기로 합친 뒤 화면을 연결함.
+- **4-1. 빌드 실행·멈춤·명령 (`main.rs`, `quick_open.rs`, `keymap.rs`)**:
+  - 제목 줄 빌드 구성 고르기 옆 빌드(`Hammer`) 버튼을 활성화하고, 빌드 작업 드롭다운(`솔루션 빌드`, `현재 프로젝트 빌드`, `솔루션 다시 빌드`, `솔루션 정리`, `빌드 설정 열기 (.ide/build.json)`, 도구 집합 지정 해제)을 추가. 빌드 중에는 빨간 멈춤(`Square`) 버튼으로 바뀌며 누르면 백그라운드에서 `BuildHandle::cancel()`을 호출.
+  - 어디서나 검색(`QuickOpen`) 명령 목록에도 `솔루션 빌드`, `현재 프로젝트 빌드`, `솔루션 다시 빌드`, `솔루션 정리`, `빌드 멈춤`, `빌드 설정 열기` 6종 추가.
+  - `"현재 프로젝트 빌드"`(`⌘B`/`Ctrl+B`)는 활성 파일이 속한 솔루션 프로젝트 → 제목 줄 선택 대상 → 첫 로드 프로젝트 순으로 고르고 `build::project_target`으로 MSBuild `/t:` 대상명을 생성.
+  - 빌드 구성 선택 시 `.ide/build.json`에도 저장하고, `.ide/build.json`을 편집기로 열어 저장하면 즉시 다시 읽음.
+- **4-2. 도구 집합 없음 / Visual Studio 없음 안내 (`build_panel.rs`, `main.rs`)**:
+  - 앱 시작 시 백그라운드에서 `build::find_visual_studio()`를 돌리고, 솔루션 로드 시 `BuildSettings::load`·`build::required_toolsets`를 함께 읽음.
+  - Visual Studio가 없으면 `"Visual Studio(또는 Build Tools)를 찾지 못했어요"` 배너 표시(재시도 시 백그라운드에서 한 번 더 재탐색).
+  - `toolset_override`가 없고 `missing_toolsets`가 있으면 `"프로젝트는 v143을(를) 쓰는데 이 PC에는 v145만 있어요."` + `[v145로 빌드]`(최신 도구 집합 우선) + `[설치 방법]` 토글 안내 표시. 선택하면 `BuildSettings.toolset_override`를 `.ide/build.json`에 저장하고 보류된 빌드를 즉시 실행하며, 헤더 칩 `×`나 제목 줄 메뉴·설정 파일에서 언제든 되돌릴 수 있음.
+- **4-3. 빌드 창 (`build_panel.rs`, `BottomTool::Build`)**:
+  - 상단 요약(진행 중 경과 시간·실시간 오류/경고 수 / 성공·실패·취소·걸린 시간), 도구 집합 칩, `"문제"` / `"출력"` 둥근 탭, `[멈춤]`/`[빌드]`/`[설정]` 버튼.
+  - `"문제"` 탭: 파일별로 묶어 오류 있는 파일·오류 항목(`Error → Warning → Note`, 줄·열 순)을 먼저 표시. 항목 클릭 또는 `↑↓`+`Enter`로 해당 파일·줄·열로 이동하며 `NavHistory`에 기록. `Space` 또는 체크박스로 다중 선택 지원.
+  - `"출력"` 탭: `uniform_list`로 가상 스크롤 렌더링(최대 30,000줄 상한, 오류·경고 줄 색 구분, `자동 스크롤` 토글, `출력 복사` 버튼).
+- **4-4. 편집기 오류·경고 표시 (`build_diagnostics.rs`, `editor.rs`)**:
+  - `BuildDiagLineDecorations`(`LineDecorationProvider`)로 거터에 오류(빨강 `CircleAlert`)·경고(노랑 `TriangleAlert`) 아이콘과 은은한 줄 강조 표시.
+  - `EditorState::diagnostics_mut()`(`SumTree` 오름차순 정렬·같은 범위 병합·C++ 기호 마크다운 이스케이프)로 빨강·노랑 물결 밑줄과 마우스 올림 팝업(`DiagnosticPopover`) 표시.
+  - 각 `OpenTab`이 `Vec<TrackedDiagnostic>`을 유지하며 `InputEditsEvent`로 줄 삽입·삭제에 맞춰 줄 번호를 정확히 이동시킨 뒤 다시 적용(파일 편집·저장·리로드·큰 파일 강조 켜기 뒤에도 다음 빌드 전까지 유지).
+- **4-5. 상태바 (`main.rs`, `build_panel.rs`)**:
+  - 빌드 중 1초 타이머로 `"빌드 중… N초"`를 실시간 갱신하고, 끝나면 `"빌드 성공 12초"` / `"오류 3 · 경고 5"` / `"빌드 취소됨"` 표시(클릭하면 빌드 창 열기). 왼쪽 아래 막대 빌드 버튼도 진행 중·오류 배지와 단축키 툴팁 표시.
+- **4-6. 오류를 에이전트에게 지시로 보내기 (`build_panel.rs`, `notes_panel.rs`, `main.rs`)**:
+  - `"문제"` 탭에서 체크박스로 오류 여러 개를 고르거나 `"오류 전체 선택"` → `"에이전트에게 고치라고 보내기"`를 누르면 오류 위치·코드·메시지를 3단계 `NoteStore`에 저장하고 오른쪽 지시 창을 엶. 대상 에이전트가 이미 선택돼 있으면 즉시 전송(작업 중이면 대기열), 아니면 안내 문구 표시.
+- **4-7 & 4-8. 빌드 전 자동 저장 · 논블로킹 50ms 묶음 처리 (`editor.rs`, `watch_bridge.rs`, `main.rs`)**:
+  - 빌드 시작 전 `collect_dirty_save_jobs`로 수정된(손실 없는) 모든 열린 탭을 백그라운드에서 저장한 뒤 MSBuild를 시작(저장 실패 시 빌드 중단 및 안내).
+  - `find_visual_studio`, `BuildSettings::load/save`, `required_toolsets`, `build::start`, `BuildHandle::cancel` 모두 백그라운드 실행기에서 처리하고, `EventReceiver::drain()`으로 `BuildEvent`를 50ms 묶음 처리.
+- **단축키 (`keymap.rs`)**:
+  - 솔루션 빌드 `Ctrl+Shift+B` / `⇧⌘B`, 현재 프로젝트 빌드 `Ctrl+B` / `⌘B`, 빌드 창 `Alt+0` / `⌥0`, 문제 창 `Alt+6` / `⌥6`, 다음/이전 빌드 오류 `Alt+PageDown`·`Alt+PageUp` / `⌥PageDown`·`⌥PageUp` 추가(기존 단축키와 충돌 없음 검증).
+
+### 확인한 것
+- `cargo fmt --all --check` 통과
+- `cargo clippy --workspace --all-targets -- -D warnings` 통과 (경고 0)
+- `cargo test --workspace` 전체 통과 (`ide-app` 80개, `ide-core` 87개 + ignored 6개, `herdr-client` 14개 + live 2개)
+  - 신규 단위 테스트: `build_diagnostics`(밑줄 범위·줄 이동·정렬/병합/C++ 이스케이프·거터), `build_panel`(파일 그룹/오류 우선 정렬·실제 `fixtures/build-logs/msbuild-ko-v145.log` 파싱), `main`(VS/도구 집합/현재 프로젝트/설정 경로/명령 미리보기), `keymap`(5단계 단축키 macOS·Windows 파싱 및 중복 없음).
+- `cargo clippy -p herdr-client --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 통과
+- `cargo run -p ide-app -- samples/game-server`로 macOS 실제 앱 기동 확인(패닉·아이콘 누락 없음, 솔루션·herdr·파일/심볼 색인 정상).
+- `Cargo.toml`·`Cargo.lock`·`vendor/`·`crates/ide-core`·`crates/herdr-client` 미수정 확인.
+
+### 확인 못 한 것
+- Windows(winbox)에서 실제 MSVC 컴파일 및 `samples/game-server` 복사본으로 end-to-end 빌드 흐름(VS 자동 인식 → v143 없음 안내 → `[v145로 빌드]` → 한글 오류/경고·편집기 거터/물결 밑줄/호버·줄 이동·빌드 중 멈춤·오류 지시 전송) 육안 확인.
+
+### 다음 할 일
+- Claude / winbox: `stage5-ui` 체크아웃 후 Windows 빌드·테스트 및 `docs/stage5-contract.md` 6장 완료 기준(샘플 솔루션 복사본 빌드, 멈춤 시 MSBuild/cl.exe 잔류 없음, 오류를 지시로 보내기→수정→재빌드 성공) 검증.
+
+---
+
 ## 2026-12-02 · Claude · Rider 화면 맞추기 확인, main에 합침
 
 - 1~3차(`9313ad9`, `8df0925`, `6fe3738`)를 맥 실제 창에서 맥 Rider 화면과 같은 1920×1080·1배로 나란히 재서 확인: 둥근 섬(반지름 약 6~8)·틈 5·제목 줄 42·탭 줄 40, 회색 막대 버튼, "솔루션 ▾" 머리글, 제목 줄 순서와 프로젝트 색, 아래 도구 창 전체 폭, 합자 꺼짐. 색은 Rider와 같은 값.
@@ -170,6 +409,29 @@
   - `crates/ide-app`과 `gpui-component` 렌더 스택(`Root` → `WindowBorder` → `Workbench` → `TitleBar`)을 끝까지 추적한 결과, Windows(`Decorations::Server`)에서 `window_paddings`/`window_content_insets`는 모두 `0px`이고 `TitleBar::window_options()`는 `appears_transparent: true`, `TitleBar`도 `y = 0`에 `h(34px)`·`border_b_0()`으로 붙어 있어 앱 코드에서는 상단 여백을 만들지 않습니다.
   - 반면 `gpui-pre-windows-0.3.15` 쪽에서 (1) `window.rs:495-512` `CreateWindowExW`가 `WS_CAPTION` 없이 `WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX`로 생성, (2) `events.rs:777-798` `handle_calc_client_size`가 `is_maximized()`일 때 `rgrc[0].top += get_frame_thicknessx(dpi)`를 더하고 `wparam == 0`이면 `None` 반환, (3) `events.rs:892-921` `handle_dpi_changed_msg`가 최대화 창을 `work_area.top`에 `SWP_FRAMECHANGED`로 배치해 `WM_NCCALCSIZE` 상단 오프셋이 겹치는 동작이 확인됩니다.
   - 이번 브랜치는 `Cargo.toml`·`Cargo.lock`·`vendor/`를 건드리지 않는 조건이라 `crates/ide-app`만 수정했습니다. winbox에서 실제로 `gpui-pre-windows` 쪽 원인인지 확인 후, `vendor/gpui-pre-macos`처럼 `vendor/gpui-pre-windows` 패치로 처리할지 판단 부탁드립니다.
+
+---
+
+## 2026-12-02 · Claude · 5단계 엔진: 빌드 (`stage5-engine` 브랜치)
+
+### 한 일 (`docs/stage5-contract.md` 3장)
+- `ide-core::build`: `find_visual_studio`(vswhere `-prerelease` 포함, MSBuild 경로, 설치된 x64 도구 집합), `required_toolsets`·`missing_toolsets`, `BuildSettings`(`.ide/build.json`), `project_target`, `msbuild_command`, `parse_line`, `OutputParser`(새 MSVC의 두 줄짜리 참고를 하나로), `start`·`BuildHandle::cancel`.
+- 약속에 없던 것 추가: `OutputParser`, `project_target`, `SETTINGS_FILE`. 공개 타입은 약속 그대로.
+- 실행: stdout·stderr를 줄 단위로(UTF-8, 안 되면 CP949), 같은 오류는 한 번, 멈추면 자식까지(Windows `taskkill /T /F`, 그 밖은 프로세스 그룹). Windows에서는 콘솔 창이 뜨지 않게 띄운다.
+- 시험 자료: `fixtures/build-logs/` (winbox 실제 MSBuild 한글 로그, 개인 경로는 `C:\work\gs`로 바꿈).
+- `stage5-engine`에는 `rider-ui-engine`(솔루션 읽기)을 합쳐 두었다.
+
+### 확인한 것
+- macOS·Windows fmt·clippy·전체 테스트 통과.
+- winbox 실제 빌드(샘플 복사본, `real_build_from_env`): Visual Studio Community 2026(미리보기판) 자동 인식 → 프로젝트 v143 없음 확인 → v145로 다시 빌드 → 오류 46·경고 16, 파일·줄·열·프로젝트까지 맞게 읽음, 2.4초. 빌드 뒤 MSBuild·cl 프로세스가 남지 않음.
+- 샘플은 한글 주석이 든 UTF-8 파일이라 `/utf-8`이 없으면 엉뚱한 구문 오류가 난다. 환경 변수 `CL=/utf-8`을 주면 오류 1개(`C4996`, 진짜 경고가 오류로)만 남는다.
+
+### E-1 결론 (Windows 최대화 "맨 위 빈 띠")
+- 버그가 아니었다. winbox 캡처를 확대하니 그 24px 띠에 시계·CPU·메모리 표시가 있다. 사용자 PC 모니터 위쪽에 붙어 있는 상태 표시 막대(작업 영역을 차지하는 앱)이고, 창은 그 아래 작업 영역에 맞게 최대화됐다. `gpui-pre-windows` 패치는 필요 없다.
+
+### 다음 할 일
+- Antigravity: Rider 화면 맞추기(`rider-ui`)를 끝낸 뒤 `stage5-ui`에서 약속 4장 (빌드 버튼·도구 집합 안내·빌드 창·편집기 표시·상태바·지시로 보내기·단축키).
+- Claude: 5-2 macOS 원격 빌드는 Linux 서버 정보를 받은 뒤. `/utf-8` 같은 컴파일러 옵션을 IDE에서 줄지(`CL` 환경 변수) 사용자 프로젝트를 빌드해 보고 정한다 (사용자 확인 뒤).
 
 ---
 

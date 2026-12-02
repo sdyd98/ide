@@ -720,6 +720,238 @@ fn sort_key(node: &SolutionNode) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 열기 계획 (docs/sln-open-contract.md)
+
+/// `.sln` 확장자 (대소문자 무시).
+pub fn is_solution_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sln"))
+}
+
+/// 폴더를 열 때 솔루션을 찾는 깊이 (루트 아래 폴더 단계).
+pub const SOLUTION_SEARCH_DEPTH: usize = 3;
+
+/// 솔루션 찾기에서 더 건너뛰는 폴더 (프로젝트 탐색의 `ALWAYS_IGNORED`와 라이브러리 폴더에 더해, 소문자).
+const SOLUTION_SKIP_DIRS: &[&str] = &["bin", "win32", "arm64", "ipch"];
+
+/// 솔루션 찾기에서 들어가지 않을 폴더: 숨김, 빌드 출력, 라이브러리.
+fn skip_for_solution_search(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    SOLUTION_SKIP_DIRS.contains(&lower.as_str())
+        || crate::symbols::LIBRARY_DIRS.contains(&lower.as_str())
+        || crate::project::ALWAYS_IGNORED
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(name))
+}
+
+/// 루트 아래 솔루션들 (루트 기준). 얕은 것 먼저, 같은 깊이는 이름순(대소문자 무시).
+///
+/// 건너뛰는 곳: `.gitignore`, 숨김 폴더, 빌드 출력 폴더, 라이브러리 폴더. 루트 아래 [`SOLUTION_SEARCH_DEPTH`]
+/// 단계 폴더까지만 본다.
+pub fn find_solutions_deep(root: &Path) -> Vec<PathBuf> {
+    let mut builder = crate::project::walker(root, Some(SOLUTION_SEARCH_DEPTH + 1));
+    // `walker`의 거르기를 바꿔 끼운다 (`ALWAYS_IGNORED`도 여기서 함께 본다).
+    builder.filter_entry(|entry| {
+        entry.depth() == 0
+            || !(entry.file_type().is_some_and(|t| t.is_dir())
+                && skip_for_solution_search(entry.file_name()))
+    });
+    let mut found: Vec<PathBuf> = builder
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && is_solution_file(e.path()))
+        .filter_map(|e| e.path().strip_prefix(root).ok().map(Path::to_path_buf))
+        .collect();
+    found.sort_by_cached_key(|p| (p.components().count(), path_key(p)));
+    found
+}
+
+/// 열 솔루션: 기억한 것(목록에 있을 때) → 루트 바로 안 → 목록 첫 번째.
+pub fn pick_solution(found: &[PathBuf], saved: Option<&Path>) -> Option<PathBuf> {
+    if let Some(saved) = saved {
+        let key = path_key(&normalize(saved));
+        if let Some(p) = found.iter().find(|p| path_key(p) == key) {
+            return Some(p.clone());
+        }
+    }
+    found
+        .iter()
+        .find(|p| p.components().count() == 1)
+        .or_else(|| found.first())
+        .cloned()
+}
+
+/// 열기 계획. [`plan_open`]이 만든다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPlan {
+    /// 프로젝트 루트 (실제 경로, Windows `\\?\` 없음). `Project::open`에 그대로 넘긴다.
+    pub root: PathBuf,
+    /// 루트 안에서 찾은 솔루션들 (루트 기준). 고른 솔루션은 항상 들어 있다.
+    pub solutions: Vec<PathBuf>,
+    /// 열 솔루션 (루트 기준). `None`이면 폴더만.
+    pub solution: Option<PathBuf>,
+    /// 사용자가 `.sln`을 직접 골랐으면 true (화면이 `.ide/build.json`에 저장).
+    pub chosen_by_user: bool,
+    /// 솔루션이 참조하지만 루트 밖이라 탐색·변경 보기에서 빠지는 파일 수.
+    pub outside_files: usize,
+}
+
+/// 폴더 또는 `.sln` 경로로 열기 계획을 세운다. 둘 다 아니면 `InvalidInput`.
+///
+/// 블로킹 I/O(폴더 훑기, 솔루션·프로젝트 읽기)라 화면은 백그라운드에서 부른다.
+pub fn plan_open(path: &Path) -> io::Result<OpenPlan> {
+    let meta = std::fs::metadata(path)?;
+    if meta.is_dir() {
+        let root = canonical(path)?;
+        let mut solutions = find_solutions_deep(&root);
+        let saved = crate::build::BuildSettings::load(&root)
+            .ok()
+            .and_then(|s| s.solution)
+            .map(|s| normalize(&s))
+            .filter(|s| {
+                // 루트 밖(`..`)이나 절대 경로는 무시한다.
+                s.components().all(|c| matches!(c, Component::Normal(_)))
+                    && is_solution_file(s)
+                    && root.join(s).is_file()
+            });
+        // 기억한 솔루션이 찾기 범위 밖(더 깊거나 건너뛴 폴더)에 있어도 파일이 있으면 쓴다.
+        if let Some(saved) = &saved
+            && !contains_path(&solutions, saved)
+        {
+            solutions.insert(0, saved.clone());
+        }
+        let solution = pick_solution(&solutions, saved.as_deref());
+        return Ok(OpenPlan {
+            root,
+            solutions,
+            solution,
+            chosen_by_user: false,
+            outside_files: 0,
+        });
+    }
+    if meta.is_file() && is_solution_file(path) {
+        let sln_abs = canonical(path)?;
+        let picked = root_for_solution(&sln_abs, home_dir().as_deref())?;
+        let mut solutions = find_solutions_deep(&picked.root);
+        if !contains_path(&solutions, &picked.solution) {
+            solutions.insert(0, picked.solution.clone());
+        }
+        return Ok(OpenPlan {
+            root: picked.root,
+            solutions,
+            solution: Some(picked.solution),
+            chosen_by_user: true,
+            outside_files: picked.outside_files,
+        });
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "폴더나 솔루션(.sln) 파일이 아님",
+    ))
+}
+
+fn contains_path(list: &[PathBuf], path: &Path) -> bool {
+    let key = path_key(path);
+    list.iter().any(|p| path_key(p) == key)
+}
+
+fn canonical(path: &Path) -> io::Result<PathBuf> {
+    Ok(crate::project::strip_verbatim_prefix(
+        std::fs::canonicalize(path)?,
+    ))
+}
+
+/// 홈 폴더 (실제 경로). 루트를 정할 때 이 폴더와 그 위로는 올라가지 않는다.
+fn home_dir() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = PathBuf::from(std::env::var_os(var).filter(|v| !v.is_empty())?);
+    Some(canonical(&home).unwrap_or(home))
+}
+
+/// 솔루션을 직접 골랐을 때 정한 루트.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SolutionRoot {
+    root: PathBuf,
+    /// 루트 기준 솔루션 경로.
+    solution: PathBuf,
+    outside_files: usize,
+}
+
+/// 솔루션 폴더에서 시작해, 참조하는 프로젝트 파일과 그 안의 파일(있는 것만)이 모두 들어갈 때까지 올라간다.
+/// 올라가는 한계는 [`climb_limit`].
+fn root_for_solution(sln_abs: &Path, home: Option<&Path>) -> io::Result<SolutionRoot> {
+    let (Some(sln_dir), Some(file_name)) = (sln_abs.parent(), sln_abs.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "솔루션 폴더를 알 수 없음",
+        ));
+    };
+    let sln = load(sln_dir, Path::new(file_name))?;
+    // 솔루션 폴더 기준 경로는 `..`가 앞에만 남는다 (`normalize`). 그 개수가 올라가야 하는 단계다.
+    let mut needs = Vec::new();
+    for project in &sln.projects {
+        let paths = std::iter::once(&project.path).chain(project.items.iter().map(|i| &i.path));
+        for p in paths {
+            if sln_dir.join(p).exists() {
+                needs.push(
+                    p.components()
+                        .take_while(|c| matches!(c, Component::ParentDir))
+                        .count(),
+                );
+            }
+        }
+    }
+    let limit = climb_limit(sln_dir, home);
+    let levels = needs.iter().copied().max().unwrap_or(0).min(limit);
+    let outside_files = needs.iter().filter(|&&n| n > limit).count();
+    let root = sln_dir
+        .ancestors()
+        .nth(levels)
+        .unwrap_or(sln_dir)
+        .to_path_buf();
+    let solution = sln_abs
+        .strip_prefix(&root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| PathBuf::from(file_name));
+    Ok(SolutionRoot {
+        root,
+        solution,
+        outside_files,
+    })
+}
+
+/// 솔루션 폴더에서 몇 단계까지 올라가도 되나.
+///
+/// 멈추는 곳: git 저장소 맨 위(가장 가까운 `.git`이 있는 폴더), 홈 폴더 바로 아래(홈과 그 위는 안 됨),
+/// 드라이브·파일 시스템 맨 위 바로 아래.
+fn climb_limit(sln_dir: &Path, home: Option<&Path>) -> usize {
+    let git_root = sln_dir.ancestors().find(|d| d.join(".git").exists());
+    let mut levels = 0;
+    let mut current = sln_dir;
+    loop {
+        if git_root == Some(current) {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.parent().is_none() || home.is_some_and(|h| h.starts_with(parent)) {
+            break;
+        }
+        levels += 1;
+        current = parent;
+    }
+    levels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,5 +1315,207 @@ mod tests {
                 .map(|p| p.items.len())
                 .sum::<usize>()
         );
+    }
+
+    // --- 열기 계획 (docs/sln-open-contract.md) ---
+
+    fn nested_root() -> PathBuf {
+        std::fs::canonicalize(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/solution-nested"),
+        )
+        .map(crate::project::strip_verbatim_prefix)
+        .unwrap()
+    }
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    /// 시험용 솔루션 파일 (프로젝트 경로는 `\`로 적는다).
+    fn write_sln(path: &Path, projects: &[&str]) {
+        let mut text =
+            String::from("Microsoft Visual Studio Solution File, Format Version 12.00\n");
+        for (i, p) in projects.iter().enumerate() {
+            text.push_str(&format!(
+                "Project(\"{{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}}\") = \"P{i}\", \"{p}\", \"{{DDDDDDDD-0000-0000-0000-00000000000{i}}}\"\nEndProject\n"
+            ));
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn write_vcxproj(path: &Path, items: &[&str]) {
+        let mut text = String::from("<Project><ItemGroup>\n");
+        for item in items {
+            text.push_str(&format!("<ClCompile Include=\"{item}\" />\n"));
+            let file = path.parent().unwrap().join(item);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "int x;\n").unwrap();
+        }
+        text.push_str("</ItemGroup></Project>\n");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn real(path: &Path) -> PathBuf {
+        crate::project::strip_verbatim_prefix(std::fs::canonicalize(path).unwrap())
+    }
+
+    #[test]
+    fn solution_file_extension_ignores_case() {
+        assert!(is_solution_file(Path::new("a/Game.sln")));
+        assert!(is_solution_file(Path::new("GAME.SLN")));
+        assert!(!is_solution_file(Path::new("Game.slnx")));
+        assert!(!is_solution_file(Path::new("sln")));
+    }
+
+    #[test]
+    fn deep_search_finds_nested_solutions_and_skips_libraries_and_deep_folders() {
+        let found = find_solutions_deep(&nested_root());
+        assert_eq!(found, paths(&["Server/Game.sln", "Tools/Tools.sln"]));
+    }
+
+    #[test]
+    fn pick_prefers_saved_then_top_level_then_first() {
+        let found = paths(&["Server/Game.sln", "Tools/Tools.sln", "Top.sln"]);
+        // 기억한 것: 대소문자·구분자가 달라도 목록의 표기로 돌려준다.
+        assert_eq!(
+            pick_solution(&found, Some(Path::new(r"tools\TOOLS.sln"))),
+            Some(PathBuf::from("Tools/Tools.sln"))
+        );
+        // 기억한 것이 목록에 없으면 루트 바로 안.
+        assert_eq!(
+            pick_solution(&found, Some(Path::new("Gone.sln"))),
+            Some(PathBuf::from("Top.sln"))
+        );
+        assert_eq!(
+            pick_solution(&found[..2], None),
+            Some(PathBuf::from("Server/Game.sln"))
+        );
+        assert_eq!(pick_solution(&[], None), None);
+    }
+
+    #[test]
+    fn opening_nested_solution_climbs_to_include_referenced_projects() {
+        let root = nested_root();
+        let plan = plan_open(&root.join("Server/Game.sln")).unwrap();
+        assert_eq!(plan.root, root);
+        assert_eq!(plan.solution, Some(PathBuf::from("Server/Game.sln")));
+        assert_eq!(
+            plan.solutions,
+            paths(&["Server/Game.sln", "Tools/Tools.sln"])
+        );
+        assert!(plan.chosen_by_user);
+        assert_eq!(plan.outside_files, 0);
+
+        // 새 루트로 읽으면 밖에 있던 프로젝트도 루트 안 경로가 된다.
+        let sln = load(&plan.root, plan.solution.as_deref().unwrap()).unwrap();
+        let net = sln.projects.iter().find(|p| p.name == "Net").unwrap();
+        assert_eq!(net.path, PathBuf::from("Libs/Net/Net.vcxproj"));
+        assert!(net.loaded);
+    }
+
+    #[test]
+    fn opening_self_contained_solution_uses_its_own_folder() {
+        let root = nested_root();
+        let plan = plan_open(&root.join("Tools/Tools.sln")).unwrap();
+        assert_eq!(plan.root, root.join("Tools"));
+        assert_eq!(plan.solution, Some(PathBuf::from("Tools.sln")));
+        assert_eq!(plan.solutions, paths(&["Tools.sln"]));
+    }
+
+    #[test]
+    fn opening_folder_lists_solutions_and_picks_first() {
+        let root = nested_root();
+        let plan = plan_open(&root).unwrap();
+        assert_eq!(plan.root, root);
+        assert_eq!(
+            plan.solutions,
+            paths(&["Server/Game.sln", "Tools/Tools.sln"])
+        );
+        assert_eq!(plan.solution, Some(PathBuf::from("Server/Game.sln")));
+        assert!(!plan.chosen_by_user);
+
+        // 솔루션이 루트 바로 안에 있는 기존 샘플.
+        let multi = plan_open(&fixture_root()).unwrap();
+        assert_eq!(multi.solution, Some(PathBuf::from("Multi.sln")));
+    }
+
+    #[test]
+    fn opening_folder_uses_saved_solution_even_beyond_search_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real(dir.path());
+        write_sln(&root.join("Top.sln"), &[]);
+        write_sln(&root.join("a/b/c/d/Deep.sln"), &[]);
+        assert_eq!(find_solutions_deep(&root), paths(&["Top.sln"]));
+
+        crate::build::BuildSettings {
+            solution: Some(PathBuf::from("a/b/c/d/Deep.sln")),
+            ..Default::default()
+        }
+        .save(&root)
+        .unwrap();
+        let plan = plan_open(&root).unwrap();
+        assert_eq!(plan.solutions, paths(&["a/b/c/d/Deep.sln", "Top.sln"]));
+        assert_eq!(plan.solution, Some(PathBuf::from("a/b/c/d/Deep.sln")));
+
+        // 없어진 솔루션이나 루트 밖을 기억하고 있으면 무시한다.
+        for saved in ["Gone.sln", "../x.sln"] {
+            crate::build::BuildSettings {
+                solution: Some(PathBuf::from(saved)),
+                ..Default::default()
+            }
+            .save(&root)
+            .unwrap();
+            let plan = plan_open(&root).unwrap();
+            assert_eq!(plan.solution, Some(PathBuf::from("Top.sln")), "{saved}");
+        }
+    }
+
+    #[test]
+    fn open_rejects_other_files_and_missing_paths() {
+        let root = nested_root();
+        let err = plan_open(&root.join("README.md")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = plan_open(&root.join("없음.sln")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn climbing_stops_at_git_repository_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real(dir.path());
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+        write_vcxproj(&base.join("repo/b/B.vcxproj"), &["b.cpp"]);
+        write_vcxproj(&base.join("outside/O/O.vcxproj"), &["o.cpp"]);
+        write_sln(
+            &base.join("repo/a/X.sln"),
+            &[r"..\b\B.vcxproj", r"..\..\outside\O\O.vcxproj"],
+        );
+        let picked = root_for_solution(&base.join("repo/a/X.sln"), None).unwrap();
+        assert_eq!(picked.root, base.join("repo"));
+        assert_eq!(picked.solution, PathBuf::from("a/X.sln"));
+        // 저장소 밖 프로젝트 파일과 그 안의 파일 하나.
+        assert_eq!(picked.outside_files, 2);
+    }
+
+    #[test]
+    fn climbing_never_reaches_home_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real(dir.path());
+        let home = base.join("home");
+        write_vcxproj(&home.join("other/O.vcxproj"), &["o.cpp"]);
+        write_sln(&home.join("work/X.sln"), &[r"..\other\O.vcxproj"]);
+        let picked = root_for_solution(&home.join("work/X.sln"), Some(&home)).unwrap();
+        assert_eq!(picked.root, home.join("work"));
+        assert_eq!(picked.outside_files, 2);
+
+        // 홈 아래 한 단계 더 깊으면 홈 바로 아래까지는 올라간다.
+        write_vcxproj(&home.join("proj/lib/L.vcxproj"), &["l.cpp"]);
+        write_sln(&home.join("proj/app/A.sln"), &[r"..\lib\L.vcxproj"]);
+        let picked = root_for_solution(&home.join("proj/app/A.sln"), Some(&home)).unwrap();
+        assert_eq!(picked.root, home.join("proj"));
+        assert_eq!(picked.solution, PathBuf::from("app/A.sln"));
+        assert_eq!(picked.outside_files, 0);
     }
 }
