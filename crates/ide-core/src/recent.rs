@@ -21,6 +21,25 @@ pub fn app_data_dir() -> Option<PathBuf> {
     app_data_dir_from(std::env::var_os)
 }
 
+/// 크고 다시 만들 수 있는 것(clangd 색인, 받은 clangd)을 두는 폴더.
+/// `IDE_APP_DATA_DIR` → Windows `%LOCALAPPDATA%\ide` (로밍 프로필에 싣지 않게) → 그 밖은 [`app_data_dir`].
+pub fn local_data_dir() -> Option<PathBuf> {
+    local_data_dir_from(std::env::var_os)
+}
+
+fn local_data_dir_from(var: impl Fn(&'static str) -> Option<OsString>) -> Option<PathBuf> {
+    let get = |name: &'static str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = get("IDE_APP_DATA_DIR") {
+        return Some(dir);
+    }
+    if cfg!(windows)
+        && let Some(local) = get("LOCALAPPDATA")
+    {
+        return Some(local.join("ide"));
+    }
+    app_data_dir_from(var)
+}
+
 fn app_data_dir_from(var: impl Fn(&'static str) -> Option<OsString>) -> Option<PathBuf> {
     let get = |name: &'static str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(dir) = get("IDE_APP_DATA_DIR") {

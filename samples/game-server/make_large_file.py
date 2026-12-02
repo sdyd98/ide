@@ -29,5 +29,6 @@ while len(lines) < target_lines - 2:
     i += 1
 lines += ["}  // namespace generated", ""]
 
-out.write_text("\n".join(lines[:target_lines]), encoding="utf-8")
-print(f"{out} ({target_lines}줄, {out.stat().st_size // 1024} KB)")
+# 자르지 않는다 (닫는 `}`가 잘리면 C1075). 줄 수는 지정한 것보다 최대 몇 줄 많을 수 있다.
+out.write_text("\n".join(lines), encoding="utf-8")
+print(f"{out} ({len(lines)}줄, {out.stat().st_size // 1024} KB)")

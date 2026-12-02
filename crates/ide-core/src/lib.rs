@@ -18,9 +18,13 @@
 //! - [`build`]: Visual Studio 찾기, MSBuild 실행·취소, 빌드 출력에서 오류 읽기 (5단계, `docs/stage5-contract.md`)
 //!
 //! - [`solution::plan_open`], [`recent`]: 솔루션으로 열기, 최근 목록 (`docs/sln-open-contract.md`)
+//!
+//! - [`compdb`], [`clangd`]: 컴파일 명령 만들기, clangd 연결 (6단계, `docs/stage6-contract.md`)
 
 pub mod build;
 pub mod buildfiles;
+pub mod clangd;
+pub mod compdb;
 pub mod notes;
 pub mod project;
 pub mod recent;
