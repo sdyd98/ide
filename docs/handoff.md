@@ -4,6 +4,20 @@
 
 ---
 
+## 2026-12-04 · Claude · 첫 줄 include가 같은 파일끼리 색인용 PCH (`auto-pch`)
+
+사용자가 고름: "넓히기" (`decisions.md`).
+
+### 한 일
+- `ide-core::pch`: 프로젝트 설정이 PCH를 안 쓰는 파일 중 맨 앞이 같은 `"헤더"` include인 파일 3개 이상을 묶어 색인용 PCH를 만든다. 한 파일은 PCH 없이 색인. 강제 include가 있는 파일, 첫 include 앞에 코드가 있는 파일은 뺀다.
+- `compdb::Entry`: `include_dirs()`, `has_forced_include()`.
+
+### 확인한 것
+- macOS: fmt·clippy·전체 테스트. 실제 창(시험 솔루션, PCH 설정 지움): 82개 중 80개가 PCH 사용, "정밀 탐색", 색인 조각 995개(설정 있을 때와 같음).
+
+### 확인 못 한 것
+- winbox 연결이 끊겨 Windows 검사와 사용자 프로젝트 측정(GameServer까지 PCH, 참조 53줄 비교)을 못 했다. 사용자가 "지금 합쳐"라고 해서 Windows 확인 없이 `main`에 합쳤다. winbox가 붙으면 먼저 이 확인을 한다.
+
 ## 2026-12-04 · Claude · 고친 clangd로 배경 색인에 PCH 쓰기 (`clangd-pch`)
 
 사용자가 고름: "clangd 직접 고쳐 빌드" (`decisions.md` 2026-12-04). 자세한 것은 `docs/clangd-pch.md`.

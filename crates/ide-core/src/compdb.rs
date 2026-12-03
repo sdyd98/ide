@@ -80,6 +80,51 @@ impl Entry {
         }
     }
 
+    pub(crate) fn has_forced_include(&self) -> bool {
+        let forced = |t: &str| {
+            let t = t.trim_start_matches('"');
+            t.starts_with("/FI") || t.starts_with("-FI") || t == "-include"
+        };
+        match (&self.command, &self.arguments) {
+            (Some(c), _) => split_command_line(c).into_iter().any(forced),
+            (None, Some(a)) => a.iter().any(|t| forced(t)),
+            (None, None) => false,
+        }
+    }
+
+    pub(crate) fn include_dirs(&self) -> Vec<PathBuf> {
+        let tokens: Vec<String> = match (&self.command, &self.arguments) {
+            (Some(c), _) => split_command_line(c)
+                .into_iter()
+                .map(|t| t.replace('"', ""))
+                .collect(),
+            (None, Some(a)) => a.clone(),
+            (None, None) => Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut it = tokens.iter();
+        while let Some(t) = it.next() {
+            let Some(rest) = t.strip_prefix("/I").or_else(|| t.strip_prefix("-I")) else {
+                continue;
+            };
+            let value = if rest.is_empty() {
+                match it.next() {
+                    Some(v) => v.as_str(),
+                    None => break,
+                }
+            } else {
+                rest
+            };
+            let path = Path::new(value);
+            out.push(if path.is_absolute() || looks_absolute_windows(value) {
+                path.to_path_buf()
+            } else {
+                Path::new(&self.directory).join(value)
+            });
+        }
+        out
+    }
+
     pub(crate) fn add_pch(&mut self, pch: &Path, header: &str) {
         let pch = pch.to_string_lossy().into_owned();
         let through = format!("{PCH_THROUGH_FLAG}{header}");
