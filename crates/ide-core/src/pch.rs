@@ -64,10 +64,13 @@ pub(crate) fn apply(clangd: Option<&Path>, cdb_dir: &Path, entries: &mut [Entry]
     count
 }
 
+pub(crate) const AUTO_MIN_FILES: usize = 3;
+
 fn plan(entries: &[Entry], dir: &Path, binary: &str) -> Vec<Group> {
     let lower = |s: &str| s.replace('\\', "/").to_lowercase();
     let mut creators: HashMap<(String, String), Vec<usize>> = HashMap::new();
     let mut users: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    let mut auto: BTreeMap<(String, PathBuf, String, String), Vec<usize>> = BTreeMap::new();
     for (i, e) in entries.iter().enumerate() {
         match &e.pch {
             Some(PchRole::Create(h)) => creators
@@ -78,29 +81,26 @@ fn plan(entries: &[Entry], dir: &Path, binary: &str) -> Vec<Group> {
                 .entry((e.directory.clone(), h.clone(), e.flags_key()))
                 .or_default()
                 .push(i),
-            None => {}
+            None => {
+                if let Some((name, header)) = auto_header(e) {
+                    auto.entry((e.directory.clone(), header, name, e.flags_key()))
+                        .or_default()
+                        .push(i);
+                }
+            }
         }
     }
     let mut groups = Vec::new();
-    for ((directory, header_name, flags), mut members) in users {
-        let made_by = creators.get(&(lower(&directory), lower(&header_name)));
-        let dirs = made_by
-            .into_iter()
-            .flatten()
-            .chain(&members)
-            .filter_map(|&i| Path::new(&entries[i].file).parent().map(Path::to_path_buf))
-            .chain(std::iter::once(PathBuf::from(&directory)));
-        let Some(header) = dirs
-            .map(|d| crate::solution::join_entry(&d, &header_name))
-            .find(|p| p.is_file())
-        else {
-            continue;
-        };
-        if made_by.is_none() {
+    let mut push = |header_name: String,
+                    header: PathBuf,
+                    flags: String,
+                    mut members: Vec<usize>,
+                    has_creator: bool| {
+        if !has_creator {
             members.remove(0);
         }
         let Some(&emit) = members.first() else {
-            continue;
+            return;
         };
         let key = format!(
             "{binary}\n{}\n{flags}\n{}",
@@ -116,8 +116,71 @@ fn plan(entries: &[Entry], dir: &Path, binary: &str) -> Vec<Group> {
             out,
             key,
         });
+    };
+    for ((directory, header_name, flags), members) in users {
+        let made_by = creators.get(&(lower(&directory), lower(&header_name)));
+        let dirs = made_by
+            .into_iter()
+            .flatten()
+            .chain(&members)
+            .filter_map(|&i| Path::new(&entries[i].file).parent().map(Path::to_path_buf))
+            .chain(std::iter::once(PathBuf::from(&directory)));
+        let Some(header) = dirs
+            .map(|d| crate::solution::join_entry(&d, &header_name))
+            .find(|p| p.is_file())
+        else {
+            continue;
+        };
+        push(header_name, header, flags, members, made_by.is_some());
+    }
+    for ((_, header, header_name, flags), members) in auto {
+        if members.len() >= AUTO_MIN_FILES {
+            push(header_name, header, flags, members, false);
+        }
     }
     groups
+}
+
+fn auto_header(e: &Entry) -> Option<(String, PathBuf)> {
+    if e.has_forced_include() {
+        return None;
+    }
+    let file = Path::new(&e.file);
+    let name = first_include(file)?;
+    let dir = file.parent()?.to_path_buf();
+    std::iter::once(dir)
+        .chain(e.include_dirs())
+        .map(|d| crate::solution::join_entry(&d, &name))
+        .find(|p| p.is_file())
+        .map(|p| (name, p))
+}
+
+fn first_include(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut buf = vec![0u8; 8192];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut buf))
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let mut s = text.trim_start_matches('\u{feff}');
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("//") {
+            s = rest.split_once('\n').map(|(_, r)| r).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/")?.1;
+        } else {
+            break;
+        }
+    }
+    let rest = s
+        .strip_prefix('#')?
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix("include")?
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('"')?;
+    let (name, _) = rest.split_once('"')?;
+    (!name.is_empty() && !name.contains('\n')).then(|| name.to_string())
 }
 
 fn binary_key(clangd: &Path) -> String {
@@ -311,6 +374,124 @@ mod tests {
             "만드는 파일이 없으면 하나는 PCH 없이 색인"
         );
         assert_ne!(game.out, tools_group.out);
+    }
+
+    #[test]
+    fn finds_first_include_only_at_the_top() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let cases = [
+            ("a.cpp", "#include \"pch.h\"\nint a;\n", Some("pch.h")),
+            (
+                "b.cpp",
+                "\u{feff}// 설명\n/* 여러\n줄 */\n\n  #  include \"sub/pch.h\"\n",
+                Some("sub/pch.h"),
+            ),
+            ("c.cpp", "#define X 1\n#include \"pch.h\"\n", None),
+            ("d.cpp", "#include <vector>\n", None),
+            ("e.cpp", "int x;\n#include \"pch.h\"\n", None),
+            ("f.cpp", "/* 닫히지 않음\n#include \"pch.h\"\n", None),
+        ];
+        for (name, text, want) in cases {
+            let p = write(name, text);
+            assert_eq!(first_include(&p).as_deref(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn plans_index_only_pch_for_files_sharing_first_include() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = tmp.path().join("ServerCore");
+        let game = tmp.path().join("GameServer");
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(core.join("pch.h"), "#pragma once\n").unwrap();
+        let mut entries = Vec::new();
+        for (name, text) in [
+            ("a.cpp", "#include \"pch.h\"\n"),
+            ("b.cpp", "\u{feff}#include \"pch.h\"\n"),
+            ("c.cpp", "// x\n#include \"pch.h\"\n"),
+            ("d.cpp", "#define X\n#include \"pch.h\"\n"),
+            ("e.cpp", "#include \"pch.h\"\n"),
+        ] {
+            std::fs::write(game.join(name), text).unwrap();
+            let file = game.join(name).to_string_lossy().into_owned();
+            entries.push(Entry {
+                directory: game.to_string_lossy().into_owned(),
+                arguments: Some(vec![
+                    "clang++".into(),
+                    "-I".into(),
+                    "../ServerCore".into(),
+                    "-c".into(),
+                    file.clone(),
+                ]),
+                file,
+                command: None,
+                pch: None,
+            });
+        }
+        let groups = plan(&entries, &tmp.path().join("pch"), "clangd 1");
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        let g = &groups[0];
+        assert_eq!(g.header_name, "pch.h");
+        assert_eq!(g.header, crate::solution::join_entry(&core, "pch.h"));
+        assert_eq!(
+            g.members,
+            vec![1, 2, 4],
+            "첫 파일은 PCH 없이 색인, #define이 앞에 있는 파일은 뺌"
+        );
+
+        let mut forced = entries.clone();
+        for e in &mut forced {
+            e.arguments.as_mut().unwrap().insert(1, "-include".into());
+            e.arguments.as_mut().unwrap().insert(2, "force.h".into());
+        }
+        assert!(plan(&forced, &tmp.path().join("pch"), "clangd 1").is_empty());
+
+        let few = &entries[..2];
+        assert!(plan(few, &tmp.path().join("pch"), "clangd 1").is_empty());
+    }
+
+    #[test]
+    fn reads_include_dirs_from_commands() {
+        let e = Entry {
+            directory: "/w/Game".into(),
+            file: "/w/Game/a.cpp".into(),
+            command: None,
+            arguments: Some(vec![
+                "clang++".into(),
+                "-I/abs/inc".into(),
+                "-I".into(),
+                "rel".into(),
+                "-isystem".into(),
+                "/sys".into(),
+                "-c".into(),
+                "/w/Game/a.cpp".into(),
+            ]),
+            pch: None,
+        };
+        assert_eq!(
+            e.include_dirs(),
+            vec![PathBuf::from("/abs/inc"), PathBuf::from("/w/Game/rel")]
+        );
+        let c = Entry {
+            directory: "C:\\w\\Game".into(),
+            file: "C:\\w\\Game\\a.cpp".into(),
+            command: Some(
+                "cl.exe /c /I\"C:\\w\\Core\" /I C:\\w\\Lib \"/imsvcC:\\VC\" \"C:\\w\\Game\\a.cpp\""
+                    .into(),
+            ),
+            arguments: None,
+            pch: None,
+        };
+        assert_eq!(
+            c.include_dirs(),
+            vec![PathBuf::from("C:\\w\\Core"), PathBuf::from("C:\\w\\Lib")]
+        );
     }
 
     #[test]
