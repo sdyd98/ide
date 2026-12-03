@@ -350,6 +350,8 @@ struct Workbench {
     changeset: Option<Arc<ChangeSet>>,
     diff_options: DiffOptions,
     review_refresh_pending: bool,
+    /// 변경 목록 작업(기준점 열기·갱신)이 겹치거나 실패 뒤 계속 다시 돌지 않게 한다.
+    review_jobs: ReviewJobs,
     review_generation: u64,
     /// 감시 중인 프로젝트 핸들. 프로젝트가 바뀌면 이전 핸들이 drop되어 감시가 멈춘다.
     _watcher: Option<ProjectWatcher>,
@@ -601,7 +603,7 @@ impl Workbench {
                     this.mark_reviewed(cx);
                 }
                 ChangesPanelEvent::Refresh => {
-                    this.refresh_review_changes(cx);
+                    this.request_review_refresh(true, cx);
                 }
                 ChangesPanelEvent::DiffOptionsChanged(options) => {
                     this.apply_diff_options(*options, cx);
@@ -738,6 +740,7 @@ impl Workbench {
             changeset: None,
             diff_options: default_diff_options(),
             review_refresh_pending: false,
+            review_jobs: ReviewJobs::default(),
             review_generation: 0,
             _watcher: None,
             _watch_task: None,
@@ -1541,6 +1544,7 @@ impl Workbench {
         self.review_repo = None;
         self.changeset = None;
         self.review_refresh_pending = false;
+        self.review_jobs = ReviewJobs::default();
         self.review_generation = self.review_generation.wrapping_add(1);
         self.status_notice_generation = self.status_notice_generation.wrapping_add(1);
         self.status_notice = (plan.outside_files > 0).then(|| {
@@ -1580,7 +1584,7 @@ impl Workbench {
         self.start_file_scan(project.clone(), generation, cx);
         self.start_solution_and_branch_load(project.clone(), generation, true, cx);
         self.start_symbol_index(project.clone(), generation, cx);
-        self.start_review_repo(project.clone(), generation, cx);
+        self.request_review_refresh(true, cx);
         self.start_watcher(project, generation, window, cx);
         cx.notify();
     }
@@ -1798,7 +1802,12 @@ impl Workbench {
                 .await;
 
             let _ = this.update(cx, |wb, cx| {
-                if wb.project_generation != project_gen || wb.review_generation != review_gen {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                let ok = outcome.is_ok();
+                if wb.review_generation != review_gen {
+                    wb.finish_review_job(ok, cx);
                     return;
                 }
                 match outcome {
@@ -1818,12 +1827,15 @@ impl Workbench {
                         wb.apply_review_result(changeset, issues, cx);
                     }
                     Err(e) => {
-                        eprintln!("[ide] 변경 기준점 초기화 실패: {e}");
+                        eprintln!(
+                            "[ide] 변경 기준점 초기화 실패 (다시 시도를 누를 때까지 멈춤): {e}"
+                        );
                         wb.changes_panel
                             .update(cx, |p, cx| p.set_error(e.to_string(), cx));
                         cx.notify();
                     }
                 }
+                wb.finish_review_job(ok, cx);
             });
         })
         .detach();
@@ -1845,14 +1857,33 @@ impl Workbench {
                     return;
                 }
                 wb.review_refresh_pending = false;
-                wb.refresh_review_changes(cx);
+                wb.request_review_refresh(false, cx);
             });
         })
         .detach();
     }
 
-    fn refresh_review_changes(&mut self, cx: &mut Context<Self>) {
+    /// 변경 목록을 다시 찍어 달라는 요청. `manual`은 사용자가 누른 새로고침·다시 시도.
+    /// 작업이 도는 중이면 끝난 뒤 한 번 더 돌리고, 실패한 뒤에는 사용자가 다시 시도할 때만 돌린다.
+    fn request_review_refresh(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        if self.review_jobs.request(manual) {
+            self.run_review_job(cx);
+        }
+    }
+
+    fn finish_review_job(&mut self, ok: bool, cx: &mut Context<Self>) {
+        if self.review_jobs.finish(ok) {
+            self.run_review_job(cx);
+        }
+    }
+
+    /// 기준점이 아직 없으면 열고, 있으면 변경 목록을 다시 찍는다. [`ReviewJobs`]가 허락한 뒤에만 부른다.
+    fn run_review_job(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
+            self.review_jobs = ReviewJobs::default();
             return;
         };
         let project_gen = self.project_generation;
@@ -1878,7 +1909,12 @@ impl Workbench {
                 .await;
 
             let _ = this.update(cx, |wb, cx| {
-                if wb.project_generation != project_gen || wb.review_generation != review_gen {
+                if wb.project_generation != project_gen {
+                    return;
+                }
+                let ok = outcome.is_ok();
+                if wb.review_generation != review_gen {
+                    wb.finish_review_job(ok, cx);
                     return;
                 }
                 match outcome {
@@ -1892,12 +1928,13 @@ impl Workbench {
                         wb.apply_review_result(changeset, issues, cx);
                     }
                     Err(e) => {
-                        eprintln!("[ide] 변경 목록 갱신 실패: {e}");
+                        eprintln!("[ide] 변경 목록 갱신 실패 (다시 시도를 누를 때까지 멈춤): {e}");
                         wb.changes_panel
                             .update(cx, |p, cx| p.set_error(e.to_string(), cx));
                         cx.notify();
                     }
                 }
+                wb.finish_review_job(ok, cx);
             });
         })
         .detach();
@@ -1964,7 +2001,7 @@ impl Workbench {
 
     fn reload_single_diff(&mut self, rel_path: PathBuf, cx: &mut Context<Self>) {
         let Some(changeset) = self.changeset.clone() else {
-            self.refresh_review_changes(cx);
+            self.request_review_refresh(false, cx);
             return;
         };
         let to_reload = self
@@ -2051,6 +2088,8 @@ impl Workbench {
                 }
                 match outcome {
                     Ok(baseline) => {
+                        // 검토 완료가 되면 저장소가 다시 쓰이는 것이니 자동 갱신도 다시 켠다.
+                        wb.review_jobs.failed = false;
                         let empty = ChangeSet {
                             current_tree: baseline.tree.clone(),
                             baseline,
@@ -8491,6 +8530,47 @@ fn is_solution_related_path(path: &Path) -> bool {
     lower.ends_with(".sln") || lower.ends_with(".vcxproj") || lower.ends_with(".vcxproj.filters")
 }
 
+/// 변경 목록 작업(기준점 열기·갱신) 순서 정하기.
+///
+/// 큰 프로젝트에서는 한 번 찍는 데 몇 초가 걸리는데, 파일 감시 이벤트마다 새 작업을 띄우면 여러 개가
+/// 겹쳐 돌고, 실패하면 이벤트마다 처음부터 다시 돌았다 (남은 잠금 파일 하나로 CPU를 계속 쓰던 문제).
+/// 그래서 한 번에 하나만 돌리고, 도는 동안 온 요청은 끝난 뒤 한 번으로 모으며, 실패하면 사용자가
+/// 새로고침·다시 시도를 누를 때까지 자동으로 돌리지 않는다.
+#[derive(Debug, Default)]
+struct ReviewJobs {
+    running: bool,
+    /// 도는 동안 요청이 또 왔다.
+    again: bool,
+    /// 마지막 작업이 실패했다.
+    failed: bool,
+}
+
+impl ReviewJobs {
+    /// 요청. 지금 작업을 시작해야 하면 true. `manual`(사용자가 누름)이면 실패 뒤에도 다시 돈다.
+    fn request(&mut self, manual: bool) -> bool {
+        if manual {
+            self.failed = false;
+        }
+        if self.failed {
+            return false;
+        }
+        if self.running {
+            self.again = true;
+            return false;
+        }
+        self.running = true;
+        true
+    }
+
+    /// 작업이 끝났다. 바로 한 번 더 돌려야 하면 true (이때는 계속 도는 중으로 남는다).
+    fn finish(&mut self, ok: bool) -> bool {
+        self.failed = !ok;
+        let again = std::mem::take(&mut self.again) && ok;
+        self.running = again;
+        again
+    }
+}
+
 /// 파일 감시 이벤트가 git 브랜치 변경(`.git/HEAD` 등)에 해당하는지 판정한다.
 fn is_git_head_path(path: &Path) -> bool {
     let norm = path.to_string_lossy().replace('\\', "/");
@@ -9016,10 +9096,32 @@ mod tests {
     use ide_core::symbols::{OutlineItem, Symbol, SymbolKind};
 
     use super::{
-        AppAssets, NavLocation, find_enclosing_breadcrumbs, format_build_config, is_git_head_path,
-        is_macro_rules_path, is_solution_related_path, project_initials,
+        AppAssets, NavLocation, ReviewJobs, find_enclosing_breadcrumbs, format_build_config,
+        is_git_head_path, is_macro_rules_path, is_solution_related_path, project_initials,
         should_apply_cursor_request,
     };
+
+    #[test]
+    fn review_jobs_run_one_at_a_time_and_stop_after_failure() {
+        let mut jobs = ReviewJobs::default();
+        assert!(jobs.request(false));
+        // 도는 동안 온 요청 여러 개는 끝난 뒤 한 번으로 모인다.
+        assert!(!jobs.request(false));
+        assert!(!jobs.request(true));
+        assert!(jobs.finish(true));
+        assert!(!jobs.finish(true));
+
+        // 실패하면 파일 변경으로는 다시 돌지 않는다. 도는 중에 온 요청도 버린다.
+        assert!(jobs.request(false));
+        assert!(!jobs.request(false));
+        assert!(!jobs.finish(false));
+        assert!(!jobs.request(false));
+        assert!(!jobs.request(false));
+        // 사용자가 다시 시도하면 돈다. 성공하면 자동 갱신도 다시 된다.
+        assert!(jobs.request(true));
+        assert!(!jobs.finish(true));
+        assert!(jobs.request(false));
+    }
 
     /// 화면에서 쓰는 모든 Lucide 아이콘 SVG가 `AppAssets`에 등록되어 있는지 확인한다.
     #[test]

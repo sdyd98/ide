@@ -6,13 +6,16 @@
 //!
 //! - 기준점: `refs/ide/baseline` (그 시점 작업 폴더의 tree). 지난 기준점은 `refs/ide/reviewed/<초>`에 20개까지.
 //! - 무시: 프로젝트 `.gitignore`(git이 읽음) + [`ALWAYS_IGNORED`] + 5MB 넘는 파일 (그림자 저장소 `info/exclude`).
+//! - 쓰기 잠금: 그림자 저장소에 쓰는 git 명령은 `ide-write-guard` 파일의 OS 파일 잠금을 잡고 돌린다. 이 잠금은
+//!   IDE가 갑자기 꺼지면 OS가 풀어 주므로, 잠금을 잡은 뒤에도 남아 있는 git 잠금 파일(`index.lock` 등)은
+//!   꺼진 IDE가 남긴 것으로 보고 지운다. 남은 `index.lock` 하나 때문에 기준점 준비가 계속 실패하던 문제를 막는다.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::project::{ALWAYS_IGNORED, Project};
@@ -28,6 +31,10 @@ const REVIEWED_PREFIX: &str = "refs/ide/reviewed/";
 const BASELINE_TIME_FILE: &str = "ide-baseline-time";
 const LARGE_FILES_BEGIN: &str = "# >>> ide: 큰 파일 (자동 생성)";
 const LARGE_FILES_END: &str = "# <<< ide: 큰 파일";
+/// 그림자 저장소에 쓰는 동안 OS 파일 잠금을 거는 파일 (그림자 저장소 안). git은 이 파일을 쓰지 않는다.
+const WRITE_GUARD_FILE: &str = "ide-write-guard";
+/// 쓰기 잠금을 잡은 뒤 남아 있으면 지우는 git 잠금 파일 (그림자 저장소 기준). `refs/` 아래 `*.lock`도 지운다.
+const GIT_LOCK_FILES: &[&str] = &["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock"];
 
 /// 그림자 저장소. 복제해도 같은 저장소를 가리킨다.
 #[derive(Debug, Clone)]
@@ -39,8 +46,16 @@ pub struct ReviewRepo {
 struct Inner {
     project: Project,
     git_dir: PathBuf,
-    /// 인덱스를 쓰는 git 명령(add, write-tree)이 겹치지 않게 한다.
+    /// 이 프로세스 안에서 쓰는 git 명령(add, write-tree, update-ref)이 겹치지 않게 한다.
+    /// 다른 프로세스와는 [`WRITE_GUARD_FILE`]의 OS 잠금으로 막는다.
     index_lock: Mutex<()>,
+}
+
+/// 그림자 저장소 쓰기 잠금. 놓으면(drop) 프로세스 안 잠금과 OS 파일 잠금이 함께 풀린다.
+struct WriteGuard<'a> {
+    _in_process: MutexGuard<'a, ()>,
+    /// 닫히면 OS가 잠금을 푼다 (프로세스가 갑자기 꺼져도).
+    _file: std::fs::File,
 }
 
 /// 검토 기준점: 그 시점 작업 폴더의 git tree.
@@ -326,13 +341,32 @@ impl ReviewRepo {
         let _ = std::fs::write(&exclude, next);
     }
 
-    /// 지금 작업 폴더를 tree로 찍는다.
-    fn snapshot(&self) -> Result<String, ReviewError> {
-        let _guard = self
+    /// 쓰기 잠금을 잡고, 꺼진 IDE가 남긴 git 잠금 파일을 지운다.
+    ///
+    /// 같은 프로젝트를 연 다른 IDE가 쓰는 중이면 끝날 때까지 기다린다. 잠금을 잡았다면 이 저장소에 쓰는
+    /// 살아 있는 IDE는 없으므로 남은 git 잠금 파일은 버려진 것이다. 블로킹 (백그라운드에서만 부른다).
+    fn write_guard(&self) -> Result<WriteGuard<'_>, ReviewError> {
+        let in_process = self
             .inner
             .index_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.inner.git_dir.join(WRITE_GUARD_FILE))?;
+        file.lock()?;
+        remove_stale_git_locks(&self.inner.git_dir)?;
+        Ok(WriteGuard {
+            _in_process: in_process,
+            _file: file,
+        })
+    }
+
+    /// 지금 작업 폴더를 tree로 찍는다.
+    fn snapshot(&self) -> Result<String, ReviewError> {
+        let _guard = self.write_guard()?;
         self.git(["add", "--all", "--", "."])?;
         self.git_text(["write-tree"])
     }
@@ -347,6 +381,7 @@ impl ReviewRepo {
     }
 
     fn set_baseline(&self, tree: &str) -> Result<Baseline, ReviewError> {
+        let _guard = self.write_guard()?;
         let now = SystemTime::now();
         let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         self.git(["update-ref", BASELINE_REF, tree])?;
@@ -357,7 +392,8 @@ impl ReviewRepo {
         )?;
         self.prune_reviewed()?;
         // 느슨한 객체가 쌓였으면 git이 알아서 묶는다 (필요 없으면 바로 끝남). 실패해도 기준점에는 영향 없음.
-        let _ = self.git(["gc", "--auto", "--quiet"]);
+        // 뒤로 빠져 돌면 쓰기 잠금을 놓은 뒤에도 git 잠금 파일을 쥐고 있을 수 있어 앞에서 끝까지 돌린다.
+        let _ = self.git(["-c", "gc.autoDetach=false", "gc", "--auto", "--quiet"]);
         Ok(Baseline {
             tree: tree.to_string(),
             created_at: UNIX_EPOCH + Duration::from_secs(secs),
@@ -506,6 +542,48 @@ impl ReviewRepo {
             encoding,
             binary: false,
         })
+    }
+}
+
+/// 그림자 저장소에 남은 git 잠금 파일을 지운다. 쓰기 잠금을 잡은 뒤에만 부른다.
+/// 지우지 못하면(아직 그 파일을 연 git이 돌고 있는 경우 등) 오류를 돌려준다.
+fn remove_stale_git_locks(git_dir: &Path) -> Result<(), ReviewError> {
+    let mut found: Vec<PathBuf> = GIT_LOCK_FILES
+        .iter()
+        .map(|name| git_dir.join(name))
+        .filter(|p| p.is_file())
+        .collect();
+    collect_lock_files(&git_dir.join("refs"), &mut found);
+    for path in found {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ReviewError::Io(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "그림자 저장소의 남은 잠금 파일을 지우지 못함 ({}): {e}",
+                        path.display()
+                    ),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `dir` 아래(하위 폴더 포함)의 `*.lock` 파일을 모은다.
+fn collect_lock_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => collect_lock_files(&path, out),
+            Ok(t) if t.is_file() && path.extension().is_some_and(|e| e == "lock") => out.push(path),
+            _ => {}
+        }
     }
 }
 
@@ -686,6 +764,47 @@ pub(crate) mod tests {
         let reopened = ReviewRepo::open(&project).unwrap();
         assert_eq!(reopened.baseline().unwrap().tree, next.tree);
         assert!(next.created_at > UNIX_EPOCH);
+    }
+
+    #[test]
+    fn stale_git_locks_from_crashed_ide_are_removed() {
+        // 기준점을 만들다 IDE가 꺼져 잠금 파일만 남은 상태: 다시 열면 지우고 기준점을 만든다.
+        let dir = copy_sample();
+        let git_dir = dir.path().join(".ide/shadow.git");
+        let (project, repo) = open(&dir);
+        drop(repo);
+        std::fs::remove_file(git_dir.join("refs/ide/baseline")).unwrap();
+        std::fs::write(git_dir.join("index.lock"), b"").unwrap();
+        std::fs::write(git_dir.join("refs/ide/baseline.lock"), b"").unwrap();
+
+        let repo = ReviewRepo::open(&project).unwrap();
+        assert!(!git_dir.join("index.lock").exists());
+        assert!(!git_dir.join("refs/ide/baseline.lock").exists());
+
+        // 열려 있는 동안 남은 잠금 파일도 다음 갱신 때 지운다.
+        std::fs::write(git_dir.join("index.lock"), b"").unwrap();
+        std::fs::write(project.root().join("src/new.cpp"), "int x;\n").unwrap();
+        assert_eq!(repo.changes().unwrap().files.len(), 1);
+        assert!(!git_dir.join("index.lock").exists());
+    }
+
+    #[test]
+    fn write_guard_excludes_other_handles() {
+        // 다른 프로세스(여기서는 다른 파일 핸들)는 쓰기 잠금을 잡는 동안 잠그지 못한다.
+        let dir = copy_sample();
+        let (_project, repo) = open(&dir);
+        let path = repo.inner.git_dir.join(WRITE_GUARD_FILE);
+        let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        {
+            let _guard = repo.write_guard().unwrap();
+            assert!(matches!(
+                other.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        }
+        // 놓은 뒤에는 잡을 수 있다. 다른 시험이 띄우는 자식 프로세스가 실행 직전 잠깐 핸들을 나눠 가질 수
+        // 있어 바로 잡기(try_lock) 대신 기다려 잡는다.
+        other.lock().unwrap();
     }
 
     #[test]
