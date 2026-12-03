@@ -32,6 +32,7 @@ pub struct CdbRequest<'a> {
     pub solution: Option<&'a Solution>,
     pub vs: Option<&'a VsInstall>,
     pub settings: &'a BuildSettings,
+    pub pch_clangd: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,16 +42,117 @@ pub struct CdbReport {
     pub file_count: usize,
     pub failed_projects: Vec<(String, String)>,
     pub stale_index: Vec<String>,
+    pub pch_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PchRole {
+    Create(String),
+    Use(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct Entry {
-    directory: String,
-    file: String,
+pub(crate) struct Entry {
+    pub(crate) directory: String,
+    pub(crate) file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
+    pub(crate) command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    arguments: Option<Vec<String>>,
+    pub(crate) arguments: Option<Vec<String>>,
+    #[serde(skip)]
+    pub(crate) pch: Option<PchRole>,
+}
+
+pub(crate) const PCH_INCLUDE_FLAG: &str = "-include-pch";
+pub(crate) const PCH_THROUGH_FLAG: &str = "-pch-through-header=";
+
+impl Entry {
+    pub(crate) fn flags_key(&self) -> String {
+        match (&self.command, &self.arguments) {
+            (Some(c), _) => c.replace(&self.file, ""),
+            (None, Some(a)) => a
+                .iter()
+                .filter(|x| **x != self.file)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
+            (None, None) => String::new(),
+        }
+    }
+
+    pub(crate) fn add_pch(&mut self, pch: &Path, header: &str) {
+        let pch = pch.to_string_lossy().into_owned();
+        let through = format!("{PCH_THROUGH_FLAG}{header}");
+        if let Some(c) = &mut self.command {
+            let flags =
+                format!(" -Xclang {PCH_INCLUDE_FLAG} -Xclang \"{pch}\" -Xclang \"{through}\"");
+            let tail = format!(" \"{}\"", self.file);
+            match c.rfind(&tail) {
+                Some(i) => c.insert_str(i, &flags),
+                None => c.push_str(&flags),
+            }
+        } else if let Some(a) = &mut self.arguments {
+            let at = a
+                .iter()
+                .rposition(|x| x == "-c")
+                .unwrap_or(a.len().saturating_sub(1));
+            let flags = [
+                "-Xclang".to_string(),
+                PCH_INCLUDE_FLAG.to_string(),
+                "-Xclang".to_string(),
+                pch,
+                "-Xclang".to_string(),
+                through,
+            ];
+            a.splice(at..at, flags);
+        }
+    }
+}
+
+fn strip_pch_use<'a>(tokens: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let tokens: Vec<&str> = tokens.into_iter().collect();
+    let bare = |t: &str| t.trim_matches('"').to_string();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "-Xclang"
+            && let Some(next) = tokens.get(i + 1).map(|t| bare(t))
+        {
+            if next == PCH_INCLUDE_FLAG {
+                i += 4;
+                continue;
+            }
+            if next.starts_with(PCH_THROUGH_FLAG) {
+                i += 2;
+                continue;
+            }
+        }
+        out.push(tokens[i]);
+        i += 1;
+    }
+    out
+}
+
+fn pch_role(cmd: &str) -> Option<PchRole> {
+    let mut role = None;
+    for t in split_command_line(cmd) {
+        let t = t.trim_start_matches('"');
+        let Some(opt) = t.strip_prefix('/').or_else(|| t.strip_prefix('-')) else {
+            continue;
+        };
+        let name = |rest: &str| {
+            let n = rest.replace('"', "");
+            (!n.is_empty()).then_some(n)
+        };
+        if let Some(rest) = opt.strip_prefix("Yc") {
+            role = name(rest).map(PchRole::Create);
+        } else if let Some(rest) = opt.strip_prefix("Yu") {
+            role = name(rest).map(PchRole::Use);
+        } else if opt.starts_with("Y-") {
+            role = None;
+        }
+    }
+    role
 }
 
 pub fn generate(req: &CdbRequest) -> io::Result<CdbReport> {
@@ -72,6 +174,7 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
             file_count: entries.len(),
             failed_projects: Vec::new(),
             stale_index,
+            pch_count: 0,
         });
     }
 
@@ -92,8 +195,10 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
     if cfg!(windows)
         && let Some(vs) = req.vs
     {
-        let (entries, failed) = from_msbuild(req.root, solution, vs, req.settings, &configuration);
+        let (mut entries, failed) =
+            from_msbuild(req.root, solution, vs, req.settings, &configuration);
         if !entries.is_empty() {
+            let pch_count = crate::pch::apply(req.pch_clangd, &dir, &mut entries);
             let stale_index = write_entries(&dir, &entries)?;
             return Ok(CdbReport {
                 source: CdbSource::MsBuild,
@@ -101,12 +206,13 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
                 file_count: entries.len(),
                 failed_projects: failed,
                 stale_index,
+                pch_count,
             });
         }
         failed_first = failed;
     }
 
-    let (entries, failed) = from_vcxproj(req.root, solution, &configuration);
+    let (mut entries, failed) = from_vcxproj(req.root, solution, &configuration);
     if entries.is_empty() {
         let why = failed_first
             .iter()
@@ -116,6 +222,7 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
             .unwrap_or_else(|| "C/C++ 소스 파일이 없어요".to_string());
         return Err(io::Error::other(why));
     }
+    let pch_count = crate::pch::apply(req.pch_clangd, &dir, &mut entries);
     let stale_index = write_entries(&dir, &entries)?;
     Ok(CdbReport {
         source: CdbSource::Vcxproj,
@@ -123,6 +230,7 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
         file_count: entries.len(),
         failed_projects: failed,
         stale_index,
+        pch_count,
     })
 }
 
@@ -157,7 +265,7 @@ fn work_dir_name(root: &Path) -> String {
     )
 }
 
-fn fnv1a(bytes: &[u8]) -> u32 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for b in bytes {
         h ^= u32::from(*b);
@@ -327,6 +435,7 @@ fn intellisense_entries(info: &IntellisenseInfo, project_dir: &Path) -> Vec<Entr
     let dir = crate::build::windows_path(project_dir);
     let mut out = Vec::new();
     for (files, cmd) in &info.groups {
+        let role = pch_role(cmd);
         let cmd = strip_pch_options(cmd);
         for f in files {
             let file = if looks_absolute_windows(f) {
@@ -339,6 +448,7 @@ fn intellisense_entries(info: &IntellisenseInfo, project_dir: &Path) -> Vec<Entr
                 command: Some(format!("cl.exe {cmd}{system} \"{file}\"")),
                 file,
                 arguments: None,
+                pch: role.clone(),
             });
         }
     }
@@ -524,6 +634,52 @@ struct VcxSettings {
     forced_includes: Vec<String>,
     language_standard: Option<String>,
     unicode: bool,
+    pch: PchSetting,
+    item_pch: Vec<(String, PchSetting)>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PchSetting {
+    mode: Option<String>,
+    file: Option<String>,
+}
+
+impl PchSetting {
+    fn read(body: &str, configuration: &str) -> PchSetting {
+        use crate::solution::attribute;
+        let mut out = PchSetting::default();
+        for (name, slot) in [
+            ("PrecompiledHeader", &mut out.mode),
+            ("PrecompiledHeaderFile", &mut out.file),
+        ] {
+            for (head, value) in blocks(body, name) {
+                if condition_matches(attribute(head, "Condition").as_deref(), configuration) {
+                    *slot = Some(value.trim().to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn over(&self, base: &PchSetting) -> PchSetting {
+        PchSetting {
+            mode: self.mode.clone().or_else(|| base.mode.clone()),
+            file: self.file.clone().or_else(|| base.file.clone()),
+        }
+    }
+
+    fn role(&self) -> Option<PchRole> {
+        let file = self
+            .file
+            .clone()
+            .filter(|f| !f.is_empty() && !f.contains("$(") && !f.contains("%("))
+            .unwrap_or_else(|| "stdafx.h".to_string());
+        match self.mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("use") => Some(PchRole::Use(file)),
+            Some("create") => Some(PchRole::Create(file)),
+            _ => None,
+        }
+    }
 }
 
 fn condition_matches(condition: Option<&str>, configuration: &str) -> bool {
@@ -614,6 +770,18 @@ fn read_vcxproj_settings(xml: &str, configuration: &str) -> VcxSettings {
                 if !v.is_empty() {
                     s.language_standard = Some(v);
                 }
+            }
+            s.pch = PchSetting::read(cl, configuration).over(&s.pch);
+        }
+    }
+    for (_, group) in blocks(xml, "ItemGroup") {
+        for (head, body) in blocks(group, "ClCompile") {
+            let Some(include) = attribute(head, "Include") else {
+                continue;
+            };
+            let setting = PchSetting::read(body, configuration);
+            if setting != PchSetting::default() {
+                s.item_pch.push((unescape(&include), setting));
             }
         }
     }
@@ -786,6 +954,17 @@ fn vcxproj_entries(
         .filter(|i| i.kind == ItemKind::Source && is_source_file(&i.path))
         .map(|item| {
             let file = root.join(&item.path);
+            let file_key = crate::solution::path_key(&file);
+            let pch = settings
+                .item_pch
+                .iter()
+                .find(|(include, _)| {
+                    crate::solution::path_key(&crate::solution::join_entry(&project_dir, include))
+                        == file_key
+                })
+                .map(|(_, s)| s.over(&settings.pch))
+                .unwrap_or_else(|| settings.pch.clone())
+                .role();
             let c = is_c_file(&file);
             let mut args: Vec<String> = if windows {
                 let mut a = vec!["clang-cl".to_string()];
@@ -833,6 +1012,7 @@ fn vcxproj_entries(
                 file: file.to_string_lossy().into_owned(),
                 command: None,
                 arguments: Some(args),
+                pch,
             }
         })
         .collect()
@@ -889,13 +1069,25 @@ fn index_dir(dir: &Path) -> PathBuf {
 }
 
 fn commands_by_file(bytes: &[u8]) -> std::collections::HashMap<String, serde_json::Value> {
-    let entries: Vec<serde_json::Value> = serde_json::from_slice(bytes).unwrap_or_default();
+    use serde_json::Value;
+    let entries: Vec<Value> = serde_json::from_slice(bytes).unwrap_or_default();
     entries
         .into_iter()
-        .filter_map(|entry| {
+        .filter_map(|mut entry| {
             let file = Path::new(entry.get("file")?.as_str()?);
             let dir = Path::new(entry.get("directory")?.as_str()?);
             let key = dir.join(file).to_string_lossy().into_owned();
+            if let Some(Value::String(c)) = entry.get("command") {
+                let c = strip_pch_use(split_command_line(c)).join(" ");
+                entry["command"] = Value::String(c);
+            }
+            if let Some(Value::Array(a)) = entry.get("arguments") {
+                let a: Vec<Value> = strip_pch_use(a.iter().filter_map(Value::as_str))
+                    .into_iter()
+                    .map(|t| Value::String(t.to_string()))
+                    .collect();
+                entry["arguments"] = Value::Array(a);
+            }
             Some((key, entry))
         })
         .collect()
@@ -1172,6 +1364,7 @@ mod tests {
                 solution: Some(&sln),
                 vs: None,
                 settings: &settings,
+                pch_clangd: None,
             },
             app.path().join("w"),
         )
@@ -1314,6 +1507,177 @@ mod tests {
         assert_eq!(forced, expected, "{args:?}");
         let c = args.iter().position(|a| a == "-c").unwrap();
         assert!(args[..c].iter().any(|a| a.ends_with("top.h")), "{args:?}");
+    }
+
+    #[test]
+    fn pch_flags_do_not_count_as_command_changes() {
+        let plain = br#"[{"directory":"/w","file":"/w/a.cpp","arguments":["clang++","-DX","-c","/w/a.cpp"]},
+{"directory":"C:\\w","file":"C:\\w\\b.cpp","command":"cl.exe /DX \"C:\\w\\b.cpp\""}]"#;
+        let with = br#"[{"directory":"/w","file":"/w/a.cpp","arguments":["clang++","-DX","-Xclang","-include-pch","-Xclang","/c/x.pch","-Xclang","-pch-through-header=pch.h","-c","/w/a.cpp"]},
+{"directory":"C:\\w","file":"C:\\w\\b.cpp","command":"cl.exe /DX -Xclang -include-pch -Xclang \"C:\\c\\x.pch\" -Xclang \"-pch-through-header=pch.h\" \"C:\\w\\b.cpp\""}]"#;
+        assert!(changed_files(plain, with).is_empty());
+        assert!(changed_files(with, plain).is_empty());
+        let other = br#"[{"directory":"/w","file":"/w/a.cpp","arguments":["clang++","-DY","-c","/w/a.cpp"]}]"#;
+        assert_eq!(changed_files(with, other), vec!["a.cpp"]);
+    }
+
+    #[test]
+    fn reads_vcxproj_pch_settings() {
+        let xml = r#"<Project>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="pch.cpp">
+      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>
+      <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="legacy\old.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="a.cpp" />
+  </ItemGroup>
+</Project>"#;
+        let s = read_vcxproj_settings(xml, "Debug|x64");
+        assert_eq!(s.pch.role(), Some(PchRole::Use("pch.h".into())));
+        let item = |name: &str| {
+            s.item_pch
+                .iter()
+                .find(|(i, _)| i == name)
+                .map(|(_, p)| p.over(&s.pch).role())
+        };
+        assert_eq!(item("pch.cpp"), Some(Some(PchRole::Create("pch.h".into()))));
+        assert_eq!(item("legacy\\old.c"), Some(None));
+        assert_eq!(item("a.cpp"), None);
+        let release = read_vcxproj_settings(xml, "Release|x64");
+        assert_eq!(release.pch.role(), None);
+    }
+
+    #[test]
+    fn reads_pch_roles_from_cl_commands() {
+        assert_eq!(
+            pch_role(r#"/c /Yu"pch.h" /Fp"x.pch" /DX"#),
+            Some(PchRole::Use("pch.h".into()))
+        );
+        assert_eq!(
+            pch_role(r#"/c /Yc"stdafx.h" /DX"#),
+            Some(PchRole::Create("stdafx.h".into()))
+        );
+        assert_eq!(pch_role("/c /Yu /DX"), None);
+        assert_eq!(pch_role(r#"/c /Yu"pch.h" /Y-"#), None);
+        assert_eq!(pch_role("/c /DX"), None);
+    }
+
+    #[test]
+    #[ignore = "IDE_PCH_CLANGD에 PCH를 지원하는 clangd 경로가 있어야 한다"]
+    fn emits_pch_with_patched_clangd_from_env() {
+        let clangd = PathBuf::from(std::env::var("IDE_PCH_CLANGD").unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("Game/src")).unwrap();
+        std::fs::write(
+            root.join("Game/src/pch.h"),
+            "#pragma once\n#include <vector>\nstruct PlayerInfo { int id; };\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Game/src/pch.cpp"), "#include \"pch.h\"\n").unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(
+                root.join(format!("Game/src/{name}.cpp")),
+                "#include \"pch.h\"\nint f(PlayerInfo p) { return p.id; }\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("Game/Game.vcxproj"),
+            r#"<Project>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src\pch.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
+    <ClCompile Include="src\a.cpp" />
+    <ClCompile Include="src\b.cpp" />
+  </ItemGroup>
+</Project>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Game.sln"),
+            "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Game\", \"Game\\Game.vcxproj\", \"{44444444-4444-4444-4444-444444444444}\"\nEndProject\n",
+        )
+        .unwrap();
+        let root = crate::project::Project::open(root)
+            .unwrap()
+            .root()
+            .to_path_buf();
+        let sln = crate::solution::load(&root, Path::new("Game.sln")).unwrap();
+        let settings = BuildSettings::default();
+        let dir = tmp.path().join("cdb");
+        let req = CdbRequest {
+            root: &root,
+            solution: Some(&sln),
+            vs: None,
+            settings: &settings,
+            pch_clangd: Some(&clangd),
+        };
+        let report = generate_into(&req, dir.clone()).unwrap();
+        assert_eq!(report.pch_count, 1);
+        let pch: Vec<PathBuf> = std::fs::read_dir(dir.join("pch"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "pch"))
+            .collect();
+        assert_eq!(pch.len(), 1, "{pch:?}");
+        let json: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(dir.join(FILE_NAME)).unwrap()).unwrap();
+        let uses_pch = |name: &str| {
+            json.iter()
+                .find(|e| e["file"].as_str().unwrap().ends_with(name))
+                .unwrap()["arguments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == PCH_INCLUDE_FLAG)
+        };
+        assert!(uses_pch("a.cpp") && uses_pch("b.cpp"));
+        assert!(!uses_pch("pch.cpp"));
+
+        let built = std::fs::metadata(&pch[0]).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let again = generate_into(&req, dir.clone()).unwrap();
+        assert_eq!(again.pch_count, 1);
+        assert!(again.stale_index.is_empty(), "{:?}", again.stale_index);
+        assert_eq!(
+            std::fs::metadata(&pch[0]).unwrap().modified().unwrap(),
+            built
+        );
+
+        std::fs::write(
+            root.join("Game/src/pch.h"),
+            "#pragma once\n#include <vector>\nstruct PlayerInfo { int id; int hp; };\n",
+        )
+        .unwrap();
+        let changed = generate_into(&req, dir.clone()).unwrap();
+        assert_eq!(changed.pch_count, 1);
+        assert!(std::fs::metadata(&pch[0]).unwrap().modified().unwrap() > built);
+
+        let req_off = CdbRequest {
+            pch_clangd: None,
+            ..req
+        };
+        let off = generate_into(&req_off, dir.clone()).unwrap();
+        assert_eq!(off.pch_count, 0);
+        assert!(off.stale_index.is_empty(), "{:?}", off.stale_index);
+        assert!(!dir.join("pch").join(pch[0].file_name().unwrap()).exists());
     }
 
     #[test]

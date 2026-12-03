@@ -1,0 +1,255 @@
+diff --git a/clang-tools-extra/clangd/Compiler.cpp b/clang-tools-extra/clangd/Compiler.cpp
+index 4644cd75c..f31807b26 100644
+--- a/clang-tools-extra/clangd/Compiler.cpp
++++ b/clang-tools-extra/clangd/Compiler.cpp
+@@ -7,12 +7,18 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "Compiler.h"
++#include "CompileCommands.h"
+ #include "support/Logger.h"
++#include "support/ThreadsafeFS.h"
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/Driver/CreateInvocationFromArgs.h"
+ #include "clang/Frontend/CompilerInvocation.h"
++#include "clang/Frontend/FrontendActions.h"
++#include "clang/Frontend/TextDiagnosticPrinter.h"
+ #include "clang/Lex/PreprocessorOptions.h"
+ #include "clang/Serialization/PCHContainerOperations.h"
++#include "clang/Tooling/JSONCompilationDatabase.h"
++#include "llvm/Support/Path.h"
+ #include "llvm/ADT/StringRef.h"
+ 
+ namespace clang {
+@@ -123,10 +129,67 @@ buildCompilerInvocation(const ParseInputs &Inputs, clang::DiagnosticConsumer &D,
+   CI->getLangOpts().CommentOpts.ParseAllComments = true;
+   CI->getLangOpts().RetainCommentsFromSystemHeaders = true;
+ 
++  std::string ExternalPCH = CI->getPreprocessorOpts().ImplicitPCHInclude;
++  std::string ThroughHeader = CI->getPreprocessorOpts().PCHThroughHeader;
+   disableUnsupportedOptions(*CI);
++  if (Inputs.KeepExternalPCH && !ExternalPCH.empty()) {
++    CI->getPreprocessorOpts().ImplicitPCHInclude = std::move(ExternalPCH);
++    CI->getPreprocessorOpts().PCHThroughHeader = std::move(ThroughHeader);
++  }
+   return CI;
+ }
+ 
++int emitPCH(llvm::StringRef Header, llvm::StringRef Output,
++            llvm::StringRef CompileCommandsDir, llvm::StringRef File) {
++  llvm::SmallString<256> CDBPath(CompileCommandsDir);
++  llvm::sys::path::append(CDBPath, "compile_commands.json");
++  std::string Error;
++  auto CDB = tooling::JSONCompilationDatabase::loadFromFile(
++      CDBPath, Error, tooling::JSONCommandLineSyntax::AutoDetect);
++  if (!CDB) {
++    llvm::errs() << "emit-pch: " << Error << "\n";
++    return 1;
++  }
++  auto Commands = CDB->getCompileCommands(File);
++  if (Commands.empty()) {
++    llvm::errs() << "emit-pch: no compile command for " << File << "\n";
++    return 1;
++  }
++  RealThreadsafeFS TFS;
++  ParseInputs Inputs;
++  Inputs.TFS = &TFS;
++  Inputs.CompileCommand = std::move(Commands.front());
++  CommandMangler::detect()(Inputs.CompileCommand, File);
++  llvm::StringRef Directory = Inputs.CompileCommand.Directory;
++  DiagnosticOptions DiagOpts;
++  TextDiagnosticPrinter Printer(llvm::errs(), DiagOpts);
++  auto CI = buildCompilerInvocation(Inputs, Printer);
++  if (!CI) {
++    llvm::errs() << "emit-pch: couldn't build compiler invocation\n";
++    return 1;
++  }
++  InputKind Kind(CI->getLangOpts().CPlusPlus ? Language::CXX : Language::C);
++  auto &FO = CI->getFrontendOpts();
++  FO.Inputs.clear();
++  FO.Inputs.emplace_back(Header, Kind.getHeader());
++  FO.ProgramAction = frontend::GeneratePCH;
++  FO.OutputFile = Output.str();
++  auto &DO = CI->getDependencyOutputOpts();
++  DO.OutputFile = (Output + ".d").str();
++  DO.Targets = {Output.str()};
++  DO.IncludeSystemHeaders = true;
++  auto Clang = std::make_unique<CompilerInstance>(std::move(CI));
++  Clang->createVirtualFileSystem(TFS.view(Directory), &Printer);
++  Clang->createDiagnostics(&Printer, false);
++  Clang->createFileManager();
++  if (!Clang->createTarget())
++    return 1;
++  GeneratePCHAction Action;
++  if (!Clang->ExecuteAction(Action))
++    return 1;
++  return Clang->getDiagnostics().hasErrorOccurred() ? 1 : 0;
++}
++
+ std::unique_ptr<CompilerInstance>
+ prepareCompilerInstance(std::unique_ptr<clang::CompilerInvocation> CI,
+                         const PrecompiledPreamble *Preamble,
+diff --git a/clang-tools-extra/clangd/Compiler.h b/clang-tools-extra/clangd/Compiler.h
+index 5e5e23d5b..d552841b4 100644
+--- a/clang-tools-extra/clangd/Compiler.h
++++ b/clang-tools-extra/clangd/Compiler.h
+@@ -65,6 +65,7 @@ struct ParseInputs {
+   FeatureModuleSet *FeatureModules = nullptr;
+   // Used to build and manage (C++) modules.
+   ModulesBuilder *ModulesManager = nullptr;
++  bool KeepExternalPCH = false;
+ };
+ 
+ /// Clears \p CI from options that are not supported by clangd, like codegen or
+@@ -73,6 +74,9 @@ struct ParseInputs {
+ /// flags.
+ void disableUnsupportedOptions(CompilerInvocation &CI);
+ 
++int emitPCH(llvm::StringRef Header, llvm::StringRef Output,
++            llvm::StringRef CompileCommandsDir, llvm::StringRef File);
++
+ /// Builds compiler invocation that could be used to build AST or preamble.
+ std::unique_ptr<CompilerInvocation>
+ buildCompilerInvocation(const ParseInputs &Inputs, clang::DiagnosticConsumer &D,
+diff --git a/clang-tools-extra/clangd/index/Background.cpp b/clang-tools-extra/clangd/index/Background.cpp
+index 17a809739..c4e5b3a1e 100644
+--- a/clang-tools-extra/clangd/index/Background.cpp
++++ b/clang-tools-extra/clangd/index/Background.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "index/Background.h"
++#include "clang/Basic/DiagnosticLex.h"
+ #include "Compiler.h"
+ #include "Config.h"
+ #include "Headers.h"
+@@ -193,6 +194,8 @@ void BackgroundIndex::update(
+   // since we don't even know what absolute path they should fall in.
+   for (const auto &IndexIt : *Index.Sources) {
+     const auto &IGN = IndexIt.getValue();
++    if (IGN.URI.empty())
++      continue;
+     auto AbsPath = URI::resolve(IGN.URI, MainFile);
+     if (!AbsPath) {
+       elog("Failed to resolve URI: {0}", AbsPath.takeError());
+@@ -252,7 +255,22 @@ void BackgroundIndex::update(
+   }
+ }
+ 
++static std::atomic<bool> ExternalPCH{false};
++void setBackgroundIndexExternalPCH(bool Use) { ExternalPCH = Use; }
++
+ llvm::Error BackgroundIndex::index(tooling::CompileCommand Cmd) {
++  if (!ExternalPCH || !llvm::is_contained(Cmd.CommandLine, "-include-pch"))
++    return indexImpl(std::move(Cmd), false);
++  if (llvm::Error Err = indexImpl(Cmd, true)) {
++    log("Indexing {0} with external PCH failed, retrying without it: {1}",
++        Cmd.Filename, llvm::toString(std::move(Err)));
++    return indexImpl(std::move(Cmd), false);
++  }
++  return llvm::Error::success();
++}
++
++llvm::Error BackgroundIndex::indexImpl(tooling::CompileCommand Cmd,
++                                       bool KeepExternalPCH) {
+   trace::Span Tracer("BackgroundIndex");
+   SPAN_ATTACH(Tracer, "file", Cmd.Filename);
+   auto AbsolutePath = getAbsolutePath(Cmd);
+@@ -274,7 +292,17 @@ llvm::Error BackgroundIndex::index(tooling::CompileCommand Cmd) {
+   ParseInputs Inputs;
+   Inputs.TFS = &TFS;
+   Inputs.CompileCommand = std::move(Cmd);
+-  IgnoreDiagnostics IgnoreDiags;
++  Inputs.KeepExternalPCH = KeepExternalPCH;
++  struct WatchThroughHeader : IgnoreDiagnostics {
++    bool Missed = false;
++    void HandleDiagnostic(DiagnosticsEngine::Level DiagLevel,
++                          const clang::Diagnostic &Info) override {
++      if (Info.getID() == diag::err_pp_through_header_not_seen ||
++          Info.getID() == diag::err_pp_through_header_not_found)
++        Missed = true;
++      IgnoreDiagnostics::HandleDiagnostic(DiagLevel, Info);
++    }
++  } IgnoreDiags;
+   auto CI = buildCompilerInvocation(Inputs, IgnoreDiags);
+   if (!CI)
+     return error("Couldn't build compiler invocation");
+@@ -288,8 +316,10 @@ llvm::Error BackgroundIndex::index(tooling::CompileCommand Cmd) {
+   SymbolCollector::Options IndexOpts;
+   // Creates a filter to not collect index results from files with unchanged
+   // digests.
+-  IndexOpts.FileFilter = [&ShardVersionsSnapshot](const SourceManager &SM,
+-                                                  FileID FID) {
++  IndexOpts.FileFilter = [&ShardVersionsSnapshot,
++                          KeepExternalPCH](const SourceManager &SM, FileID FID) {
++    if (KeepExternalPCH && SM.isLoadedFileID(FID))
++      return false;
+     const auto F = SM.getFileEntryRefForID(FID);
+     if (!F)
+       return false; // Skip invalid files.
+@@ -323,6 +353,8 @@ llvm::Error BackgroundIndex::index(tooling::CompileCommand Cmd) {
+     return Err;
+ 
+   Action->EndSourceFile();
++  if (IgnoreDiags.Missed)
++    return error("Precompiled header was not included");
+ 
+   Index.Cmd = Inputs.CompileCommand;
+   assert(Index.Symbols && Index.Refs && Index.Sources &&
+diff --git a/clang-tools-extra/clangd/index/Background.h b/clang-tools-extra/clangd/index/Background.h
+index 448e91120..fcdf003f9 100644
+--- a/clang-tools-extra/clangd/index/Background.h
++++ b/clang-tools-extra/clangd/index/Background.h
+@@ -204,6 +204,7 @@ private:
+   std::function<Context(PathRef)> ContextProvider;
+ 
+   llvm::Error index(tooling::CompileCommand);
++  llvm::Error indexImpl(tooling::CompileCommand, bool KeepExternalPCH);
+ 
+   FileSymbols IndexedSymbols;
+   BackgroundIndexRebuilder Rebuilder;
+@@ -229,6 +230,8 @@ private:
+   GlobalCompilationDatabase::CommandChanged::Subscription CommandsChanged;
+ };
+ 
++void setBackgroundIndexExternalPCH(bool Use);
++
+ } // namespace clangd
+ } // namespace clang
+ 
+diff --git a/clang-tools-extra/clangd/tool/ClangdMain.cpp b/clang-tools-extra/clangd/tool/ClangdMain.cpp
+index 13fe4d391..ff4ff5ca2 100644
+--- a/clang-tools-extra/clangd/tool/ClangdMain.cpp
++++ b/clang-tools-extra/clangd/tool/ClangdMain.cpp
+@@ -172,6 +172,14 @@ opt<bool> EnableBackgroundIndex{
+     init(true),
+ };
+ 
++opt<bool> BackgroundIndexExternalPCH{
++    "background-index-pch",
++    cat(Features),
++    desc("Let the background index load precompiled headers given with "
++         "-include-pch in compile commands."),
++    init(false),
++};
++
+ opt<llvm::ThreadPriority> BackgroundIndexPriority{
+     "background-index-priority",
+     cat(Features),
+@@ -772,6 +780,8 @@ int clangdMain(int argc, char *argv[]) {
+   clang::noteBottomOfStack();
+   llvm::InitLLVM X(argc, argv);
+   llvm::InitializeAllTargetInfos();
++  if (argc == 6 && llvm::StringRef(argv[1]) == "--emit-pch")
++    return emitPCH(argv[2], argv[3], argv[4], argv[5]);
+   llvm::sys::AddSignalHandler(
+       [](void *) {
+         ThreadCrashReporter::runCrashHandlers();
+@@ -798,6 +808,7 @@ clangd accepts flags on the commandline, and in the CLANGD_FLAGS environment var
+   llvm::cl::HideUnrelatedOptions(ClangdCategories);
+   llvm::cl::ParseCommandLineOptions(argc, argv, Overview, /*Errs=*/nullptr,
+                                     /*VFS=*/nullptr, FlagsEnvVar);
++  setBackgroundIndexExternalPCH(BackgroundIndexExternalPCH);
+   if (Test) {
+     if (!Sync.getNumOccurrences())
+       Sync = true;

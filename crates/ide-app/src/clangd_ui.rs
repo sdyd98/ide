@@ -177,6 +177,9 @@ fn format_meta_lines(binary: Option<&ClangdBinary>, cdb: Option<&CdbReport>) -> 
             report.source.label(),
             report.file_count
         ));
+        if report.pch_count > 0 {
+            lines.push(format!("미리 컴파일된 헤더로 색인: {}개", report.pch_count));
+        }
         if !report.failed_projects.is_empty() {
             let names: Vec<&str> = report
                 .failed_projects
@@ -327,6 +330,7 @@ mod tests {
         ClangdBinary {
             path: PathBuf::from("/usr/bin/clangd"),
             version: "clangd version 20.1.0".into(),
+            pch: false,
         }
     }
 
@@ -337,6 +341,7 @@ mod tests {
             file_count: 42,
             failed_projects: Vec::new(),
             stale_index: Vec::new(),
+            pch_count: 2,
         }
     }
 
@@ -362,6 +367,7 @@ mod tests {
         assert!(!indexing.clickable);
         assert!(indexing.tooltip.contains("Visual Studio"));
         assert!(indexing.tooltip.contains("42개 파일"));
+        assert!(indexing.tooltip.contains("미리 컴파일된 헤더로 색인: 2개"));
 
         let indexing_zero = status_bar_view(
             &ClangdPhase::Indexing { done: 0, total: 0 },
