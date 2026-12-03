@@ -1762,6 +1762,7 @@ mod tests {
                     solution_folder: vec!["Core".into()],
                     items: Vec::new(),
                     loaded: true,
+                    configuration_map: Vec::new(),
                 },
                 SolutionProject {
                     name: "MissingProj".into(),
@@ -1769,6 +1770,7 @@ mod tests {
                     solution_folder: Vec::new(),
                     items: Vec::new(),
                     loaded: false,
+                    configuration_map: Vec::new(),
                 },
             ],
             configurations: vec!["Debug|x64".into(), "Release|x64".into()],

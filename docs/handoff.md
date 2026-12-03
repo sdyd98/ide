@@ -4,6 +4,26 @@
 
 ---
 
+## 2026-12-03 · Claude · 프로젝트별 구성 지정을 따르는 컴파일 명령, 명령이 바뀐 파일은 clangd 다시 색인 (`sln-project-config`)
+
+사용자가 알려 줌: 사용자 솔루션에서 몇몇 프로젝트(파일 약 250개)가 clangd에 include 경로·define 없는 명령으로 넘어가 색인이 엉터리였다. Visual Studio·Rider는 정상.
+
+### 원인
+1. 솔루션 구성("Release|x64")을 고르면 프로젝트마다 실제로 쓸 구성은 `.sln`의 `ProjectConfigurationPlatforms`(`{GUID}.Release|x64.ActiveCfg = …`)가 정한다. 같은 이름의 구성이 없는 프로젝트는 다른 구성(플랫폼까지, 예: `…Debug|Win32`)을 쓴다. 컴파일 명령 만들기(`compdb.rs`)는 이 지정을 읽지 않고 모든 프로젝트에 솔루션 구성 이름을 그대로 넘겨서, 그런 프로젝트는 맞는 설정을 하나도 못 고르고 기본값만 나왔다.
+2. clangd는 파일 내용이 그대로면 컴파일 명령이 바뀌어도 그 파일을 다시 색인하지 않는다 (macOS에서 실제 clangd로 확인: 명령만 고치면 헤더 조각이 안 생기고, 그 파일의 색인 조각을 지우면 생긴다). 그래서 1을 고쳐도 이미 저장된 틀린 색인이 남는다.
+
+### 한 일
+- `ide-core::solution`: `.sln`의 `ActiveCfg` 줄을 읽어 `SolutionProject::configuration_map`에 두고, `configuration_for(솔루션 구성)`으로 프로젝트 구성을 돌려준다 (없으면 솔루션 구성 이름 그대로).
+- `ide-core::compdb`: MSBuild(`_PrintIntellisenseInfo`)와 `.vcxproj` 대략 읽기 모두 프로젝트별 구성으로 묻는다. `compile_commands.json`을 쓸 때 지난 파일과 견줘 명령이 달라진 파일 이름을 `CdbReport::stale_index`에 담는다.
+- `ide-core::clangd`: `start`와 `restart`가 clangd를 띄우기 바로 전(재시작이면 지난 clangd가 멈춘 뒤)에 `compdb::forget_index`로 그 파일들의 색인 조각(`<파일 이름>.<해시>.idx`)을 지운다. 해시는 clangd 판마다 달라질 수 있어 파일 이름으로만 고르므로, 같은 이름의 다른 파일 조각도 지워질 수 있다 (다시 색인될 뿐).
+
+### 확인한 것
+- macOS: fmt·clippy·전체 테스트, 샘플 실제 clangd 시험 2개. 새 시험 `reads_project_configuration_map`, `uses_project_configuration_from_solution`(고치기 전 코드로는 실패함을 확인), `changed_commands_drop_their_clangd_index`.
+
+### 확인 못 한 것
+- Windows MSBuild 길로 실제 사용자 솔루션 확인 (winbox 연결 끊김). 새 판으로 열면 그 프로젝트들의 명령에 include 경로가 들어가고, 그 파일들만 다시 색인되는지 봐야 한다.
+- 구성(Debug↔Release)을 바꾸면 명령이 거의 다 바뀌므로 대부분 파일을 다시 색인한다. 틀린 색인을 남기지 않으려면 맞는 동작이지만, 큰 프로젝트에서는 시간이 걸린다.
+
 ## 2026-12-03 · Claude · 남은 잠금 파일로 변경 목록 준비가 끝없이 다시 돌던 문제 (`review-stale-lock`)
 
 사용자 PC에서 IDE가 CPU를 1.5코어쯤 계속 쓰는 것을 사용자가 알려 줌. IDE가 기준점을 만들다 꺼지며 그림자 저장소에 `index.lock`을 남겼고, 그 뒤로 변경 목록 준비가 매번 실패하면서 파일이 바뀔 때마다(약 20초마다) 처음부터 다시 돌았다.
