@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-04 · Claude · .vcxproj 대략 읽기에서 강제 include 넘기기, clangd PCH 확인 (`vcxproj-forced-include`)
+
+사용자 질문: clangd가 색인할 때 PCH를 쓰는가. 쓸 수 있게 해야 한다(LLVM).
+
+### 확인한 것 (Apple clangd 21, macOS)
+- clang 컴파일러는 `-include-pch`로 만든 PCH를 잘 쓰지만, clangd는 같은 명령에서 PCH를 무시한다 (PCH에만 있는 매크로·타입이 "선언 안 됨"). 없는 PCH 파일을 줘도 오류가 없다. clangd가 일부러 외부 PCH를 끄는 것으로 보인다.
+- `-include pch.h`(강제 include)로 주면 pch.h 내용이 잘 보인다.
+- 그래서 Visual Studio PCH 옵션을 빼는 지금 방식은 그대로 두고, pch.h 내용은 일반 헤더로 색인된다. clangd가 PCH 파일로 색인을 빠르게 하는 길은 clangd를 직접 고쳐 빌드하지 않으면 없다.
+
+### 한 일
+- `ide-core::compdb`: `.vcxproj`를 직접 읽을 때 `ForcedIncludeFiles`도 읽는다. 이름만 적힌 파일은 소스 폴더 → include 경로 → 프로젝트 폴더 순으로 찾아 절대 경로로 넘기고(못 찾으면 이름 그대로), Windows는 `/FI`, 그 밖은 `-include`. 시험 `passes_forced_include_files`.
+- `docs/stage6-contract.md`에 위 내용을 적었다.
+
+### 확인한 것
+- macOS·Windows(winbox): fmt·clippy·전체 테스트 통과.
+
+### 질문
+- clangd 색인에서 PCH를 쓰게 할지(clangd 직접 빌드) 사용자에게 물음.
+
 ## 2026-12-03 · Claude · IDE 소스 코드 주석 모두 제거, 앞으로 남기지 않는 규칙 (`remove-comments`)
 
 사용자가 정함: IDE 소스 코드에 주석을 절대 남기지 않는다. 이미 있는 주석도 지금 모두 지운다.
