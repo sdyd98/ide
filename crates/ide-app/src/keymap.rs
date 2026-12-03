@@ -1,88 +1,48 @@
-//! Rider 키맵 (docs/plan.md 3-8, docs/decisions.md, docs/stage4-contract.md 5장).
-//!
-//! 화면에 보여 주는 단축키 안내 문구와 실제 GPUI 키 바인딩을 이 파일 한 곳에서 만든다.
-//! macOS는 Windows 값에서 `Ctrl → ⌘`, `Alt → ⌥`로만 바꾼 규칙을 따른다.
-
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, KeyBinding, Modifiers, actions};
 
-/// 워크벤치 전역 단축키가 동작하는 키 컨텍스트.
 pub const WORKBENCH_CONTEXT: &str = "Workbench";
 
 actions!(
     ide,
     [
-        /// 어디서나 검색 (⌥⌘J / Ctrl+Alt+J, ⇧ 두 번). 파일·심볼·명령을 함께 찾는다.
         SearchEverywhere,
-        /// 파일로 이동 (⌥⌘L / Ctrl+Alt+L).
         GoToFile,
-        /// 최근 파일 (⌘, / Ctrl+,).
         RecentFiles,
-        /// 프로젝트(탐색기) 도구 창 열고 닫기 (⌥1 / Alt+1).
         ToggleProjectPanel,
-        /// 탐색기에서 현재 열린 파일 위치 찾기 (⌥⇧L / Alt+Shift+L).
         LocateCurrentFile,
-        /// 솔루션 또는 폴더 열기 (⌘O / Ctrl+O).
         OpenProject,
-        /// 폴더 열기 (단축키 없음).
         OpenFolder,
-        /// 현재 열린 파일 저장 (⌘S / Ctrl+S).
         SaveFile,
-        /// 현재 탭 닫기 (⌥⌘W·⌘W / Ctrl+Alt+W).
         CloseTab,
-        /// 팝업 닫기 / 에디터로 포커스 복귀 (Esc).
         FocusEditor,
-        /// 정의로 이동 (F12, ⌘/Ctrl+클릭, 마우스 가운데 클릭).
         GoToDefinition,
-        /// 참조 찾기 → 아래 찾기 도구 창 (⇧F12 / Shift+F12).
         FindUsages,
-        /// 사용처 팝업 (⇧⌥F / Shift+Alt+F).
         ShowUsages,
-        /// 호출하는 곳 → 찾기 도구 창 (⌥⌘F / Ctrl+Alt+F).
         ShowIncomingCalls,
-        /// 부르는 대상 → 찾기 도구 창 (단축키 없음, 명령 목록·편집기 메뉴).
         ShowOutgoingCalls,
-        /// 파일 멤버로 이동 팝업 (⌥\ / Alt+\).
         FileStructurePopup,
-        /// 구조 도구 창 열고 닫기 (⌥⌘T / Ctrl+Alt+T).
         ToggleStructurePanel,
-        /// 심볼로 이동 (⌥⌘; / Ctrl+Alt+;).
         GoToSymbol,
-        /// 클래스로 이동 (⌥⌘K / Ctrl+Alt+K).
         GoToClass,
-        /// 헤더↔소스 전환 (⌥O / Alt+O).
         SwitchHeaderSource,
-        /// 뒤로 이동 (⌘- / Ctrl+- / 마우스 4번 버튼).
         NavigateBack,
-        /// 앞으로 이동 (⇧⌘- / Ctrl+Shift+- / 마우스 5번 버튼).
         NavigateForward,
-        /// 찾기 도구 창 열고 닫기 (⌥3 / Alt+3).
         ToggleFindPanel,
-        /// 매크로 무시 목록(`.ide/macros.txt`) 열기.
         OpenMacroRules,
-        /// 솔루션 빌드 (⇧⌘B / Ctrl+Shift+B).
         BuildSolution,
-        /// 현재 프로젝트 빌드 (⌘B / Ctrl+B).
         BuildCurrentProject,
-        /// 솔루션 다시 빌드.
         RebuildSolution,
-        /// 솔루션 정리.
         CleanSolution,
-        /// 진행 중인 빌드 멈춤.
         CancelBuild,
-        /// 빌드 도구 창 열고 닫기 (⌥0 / Alt+0).
         ToggleBuildPanel,
-        /// 문제 도구 창 열고 닫기 (⌥6 / Alt+6).
         ToggleProblemsPanel,
-        /// 다음 빌드 오류로 이동 (⌥PageDown / Alt+PageDown).
         NextBuildError,
-        /// 이전 빌드 오류로 이동 (⌥PageUp / Alt+PageUp).
         PrevBuildError,
     ]
 );
 
-/// UI 안내 문구·툴팁·키 바인딩이 함께 참조하는 단축키 항목.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutId {
     SearchEverywhere,
@@ -114,22 +74,18 @@ pub enum ShortcutId {
     PrevBuildError,
 }
 
-/// 단축키 하나의 정의(표시 이름, macOS/Windows 표기, GPUI 키 바인딩 문자열).
 #[derive(Debug, Clone, Copy)]
 pub struct ShortcutSpec {
     pub id: ShortcutId,
     pub label: &'static str,
     pub mac_display: &'static str,
     pub win_display: &'static str,
-    /// GPUI `KeyBinding` 문자열. 일반 바인딩이 없는 경우 `None`.
     pub mac_binding: Option<&'static str>,
     pub win_binding: Option<&'static str>,
-    /// 보조 GPUI `KeyBinding` 문자열 (레이아웃 차이 `Shift+-` → `_`, macOS `⌘W` 관례 병행 등).
     pub mac_alt_binding: Option<&'static str>,
     pub win_alt_binding: Option<&'static str>,
 }
 
-/// 워크벤치 단축키 단일 출처 표 (docs/rider-keymap-check.md 기준).
 pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutId::SearchEverywhere,
@@ -208,7 +164,6 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         win_display: "Ctrl+Alt+W",
         mac_binding: Some("cmd-alt-w"),
         win_binding: Some("ctrl-alt-w"),
-        // macOS는 관례인 ⌘W도 함께 유지하고, Windows의 Ctrl+F4는 제거한다.
         mac_alt_binding: Some("cmd-w"),
         win_alt_binding: None,
     },
@@ -222,7 +177,6 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         mac_alt_binding: None,
         win_alt_binding: None,
     },
-    // 4단계 탐색 단축키 (docs/stage4-contract.md 5장: 사용자 Rider 구성 기준)
     ShortcutSpec {
         id: ShortcutId::GoToDefinition,
         label: "정의로 이동",
@@ -328,7 +282,6 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         label: "앞으로",
         mac_display: "⇧⌘-",
         win_display: "Ctrl+Shift+-",
-        // GPUI는 macOS·Windows US 자판에서 Shift+-를 key="_"(shift=false)로 전달하므로 둘 다 등록한다.
         mac_binding: Some("cmd-_"),
         win_binding: Some("ctrl-_"),
         mac_alt_binding: Some("cmd-shift--"),
@@ -344,7 +297,6 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         mac_alt_binding: None,
         win_alt_binding: None,
     },
-    // 5단계 빌드 단축키 (docs/stage5-contract.md 4장: 사용자 Rider 구성 기준)
     ShortcutSpec {
         id: ShortcutId::BuildSolution,
         label: "솔루션 빌드",
@@ -407,7 +359,6 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     },
 ];
 
-/// 빈 에디터 중앙에 안내할 대표 단축키 순서 (Rider 빈 화면 스타일).
 pub const EMPTY_EDITOR_HINTS: &[ShortcutId] = &[
     ShortcutId::SearchEverywhere,
     ShortcutId::GoToFile,
@@ -419,7 +370,6 @@ pub const EMPTY_EDITOR_HINTS: &[ShortcutId] = &[
 ];
 
 impl ShortcutSpec {
-    /// 현재 OS에 맞는 표시 문자열.
     pub fn display(&self) -> &'static str {
         if cfg!(target_os = "macos") {
             self.mac_display
@@ -428,7 +378,6 @@ impl ShortcutSpec {
         }
     }
 
-    /// 현재 OS에 맞는 주 GPUI 바인딩 문자열.
     pub fn binding(&self) -> Option<&'static str> {
         if cfg!(target_os = "macos") {
             self.mac_binding
@@ -437,7 +386,6 @@ impl ShortcutSpec {
         }
     }
 
-    /// 현재 OS에 맞는 보조 GPUI 바인딩 문자열.
     pub fn alt_binding(&self) -> Option<&'static str> {
         if cfg!(target_os = "macos") {
             self.mac_alt_binding
@@ -447,7 +395,6 @@ impl ShortcutSpec {
     }
 }
 
-/// 단축키 ID로 정의를 찾는다.
 pub fn spec(id: ShortcutId) -> &'static ShortcutSpec {
     SHORTCUTS
         .iter()
@@ -455,12 +402,10 @@ pub fn spec(id: ShortcutId) -> &'static ShortcutSpec {
         .expect("ShortcutId가 SHORTCUTS 표에 없음")
 }
 
-/// 현재 OS에 맞는 단축키 표시 문자열 (예: `⌥⌘L`, `Ctrl+Alt+L`).
 pub fn display(id: ShortcutId) -> &'static str {
     spec(id).display()
 }
 
-/// 툴팁에 쓸 `"이름 (단축키)"` 문자열을 만든다.
 pub fn tooltip_with_shortcut(name: &str, id: ShortcutId) -> String {
     format!("{name} ({})", display(id))
 }
@@ -501,7 +446,6 @@ fn make_binding(
     })
 }
 
-/// 워크벤치 단축키를 GPUI에 등록한다. 앱 시작 시 한 번 부른다.
 pub fn init(cx: &mut App) {
     let ctx = Some(WORKBENCH_CONTEXT);
     let mut bindings = Vec::new();
@@ -520,9 +464,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-/// 단독 Shift 한 번 누름으로 인정할 최대 시간.
 const MAX_SHIFT_HOLD: Duration = Duration::from_millis(350);
-/// 첫 Shift 뗌과 두 번째 Shift 누름 사이의 최대 간격.
 const DOUBLE_SHIFT_GAP: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,11 +475,6 @@ enum ShiftPhase {
     SecondDown { at: Instant },
 }
 
-/// 단독 `Shift` 두 번(어디서나 검색)을 감지하는 상태 머신.
-///
-/// - 다른 일반 키가 끼어들면(`on_keystroke`) 즉시 초기화해서 `Shift+A` 연속 입력과 구분한다.
-/// - 한글 IME 조합 중(`is_composing == true`)에는 무시한다.
-/// - Windows의 Shift 키 반복 이벤트(이미 눌린 상태에서 `shift_only` 재수신)도 안전하게 무시한다.
 #[derive(Debug, Clone)]
 pub struct DoubleShiftTracker {
     phase: ShiftPhase,
@@ -556,12 +493,10 @@ impl DoubleShiftTracker {
         }
     }
 
-    /// 일반 키 입력이 들어오면 단독 Shift 시퀀스를 취소한다.
     pub fn on_keystroke(&mut self) {
         self.phase = ShiftPhase::Idle;
     }
 
-    /// 수식 키 상태 변화 시 호출. 단독 `Shift` 두 번이 완성되면 `true`를 돌려준다.
     pub fn on_modifiers_changed(
         &mut self,
         modifiers: Modifiers,
@@ -594,7 +529,6 @@ impl DoubleShiftTracker {
                 self.phase = ShiftPhase::FirstDown { at: now };
                 false
             }
-            // 키 반복 이벤트 무시
             (ShiftPhase::FirstDown { .. }, true) | (ShiftPhase::SecondDown { .. }, true) => false,
             (ShiftPhase::FirstDown { at }, false) => {
                 if now.saturating_duration_since(at) <= MAX_SHIFT_HOLD {
@@ -651,7 +585,6 @@ mod tests {
                 Keystroke::parse(k).unwrap_or_else(|e| panic!("키 오류 ({k}): {e}"));
             }
         }
-        // 4단계 특수 기호 조합(앞으로/뒤로/파일 멤버/심볼)이 기대한 key·modifiers로 해석되는지 검증한다.
         let back_mac = Keystroke::parse("cmd--").unwrap();
         assert!(back_mac.modifiers.platform && !back_mac.modifiers.shift);
         assert_eq!(back_mac.key, "-");
@@ -668,7 +601,6 @@ mod tests {
         assert!(sym_key.modifiers.platform && sym_key.modifiers.alt);
         assert_eq!(sym_key.key, ";");
 
-        // Rider 맞춤 1단계 단축키가 양쪽 OS에서 중복 없이 기대한 키로 바인딩되는지 검증한다.
         let mut mac_seen = std::collections::HashSet::new();
         let mut win_seen = std::collections::HashSet::new();
         for item in SHORTCUTS {
@@ -711,12 +643,10 @@ mod tests {
         assert_eq!(spec(ShortcutId::CloseTab).win_binding, Some("ctrl-alt-w"));
         assert_eq!(spec(ShortcutId::CloseTab).win_alt_binding, None);
 
-        // 제거된 기존 1단계 바인딩이 남아 있지 않은지 확인한다.
         assert!(!mac_seen.contains("cmd-shift-t"));
         assert!(!win_seen.contains("ctrl-shift-t"));
         assert!(!win_seen.contains("ctrl-f4"));
 
-        // 5단계 빌드 단축키 확인.
         assert_eq!(
             spec(ShortcutId::BuildSolution).mac_binding,
             Some("cmd-shift-b")
@@ -759,7 +689,6 @@ mod tests {
         assert!(!t.on_modifiers_changed(Modifiers::none(), false, t0 + Duration::from_millis(60)));
         assert!(!t.on_modifiers_changed(shift(), false, t0 + Duration::from_millis(180)));
         assert!(t.on_modifiers_changed(Modifiers::none(), false, t0 + Duration::from_millis(240)));
-        // 완료 후 초기화되어 다시 한 번만 눌러도 재발동하지 않아야 한다.
         assert!(!t.on_modifiers_changed(shift(), false, t0 + Duration::from_millis(280)));
         assert!(!t.on_modifiers_changed(Modifiers::none(), false, t0 + Duration::from_millis(320)));
     }
@@ -768,7 +697,6 @@ mod tests {
     fn keystroke_between_shifts_cancels_double_shift() {
         let mut t = DoubleShiftTracker::new();
         let t0 = Instant::now();
-        // Shift+A 연속 입력은 어디서나 검색이 되면 안 된다.
         assert!(!t.on_modifiers_changed(shift(), false, t0));
         t.on_keystroke();
         assert!(!t.on_modifiers_changed(Modifiers::none(), false, t0 + Duration::from_millis(50)));
@@ -792,10 +720,8 @@ mod tests {
         let t0 = Instant::now();
         assert!(!t.on_modifiers_changed(shift(), false, t0));
         assert!(!t.on_modifiers_changed(Modifiers::none(), false, t0 + Duration::from_millis(50)));
-        // 간격 초과 → 새 첫 번째 누름으로 전환됨
         assert!(!t.on_modifiers_changed(shift(), false, t0 + Duration::from_millis(600)));
         assert!(!t.on_modifiers_changed(Modifiers::none(), false, t0 + Duration::from_millis(660)));
-        // 직후 바로 한 번 더 누르면 이제 두 번이 된다
         assert!(!t.on_modifiers_changed(shift(), false, t0 + Duration::from_millis(760)));
         assert!(t.on_modifiers_changed(Modifiers::none(), false, t0 + Duration::from_millis(810)));
     }

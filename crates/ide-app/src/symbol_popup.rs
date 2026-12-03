@@ -1,11 +1,3 @@
-//! 커서 옆 심볼 선택·사용처 팝업 (`Entity<SymbolPopup>`).
-//!
-//! 4단계 탐색 중 후보 선택이나 짧은 결과 목록이 필요할 때 커서 근처에 띄운다:
-//! - 정의 후보 선택 (`F12`, `⌘/Ctrl+클릭`, 마우스 가운데 클릭 결과가 여럿일 때)
-//! - 참조 대상 고르기 (`lookup.ambiguous == true`일 때 `usages_in` 호출 전)
-//! - 사용처 팝업 (`⇧⌥F` / `Shift+Alt+F` — 위아래 + Enter 이동, "찾기 창으로 열기" 지원)
-//! - 헤더↔소스 후보 선택 (`⌥O` 결과가 여럿일 때)
-
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -21,77 +13,61 @@ use crate::symbols_ui::{
 };
 use crate::theme::*;
 
-/// 모호한 대상(`ambiguous`)을 고른 뒤 이어서 실행할 작업.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageFollowUp {
-    /// 하단 찾기 도구 창 (참조 전체).
     FindPanelUsages,
-    /// 커서 옆 사용처 팝업 (`⇧⌥F`).
     ShowUsagesPopup,
-    /// 하단 찾기 도구 창 (부르는 곳).
     IncomingCalls,
-    /// 하단 찾기 도구 창 (부르는 대상, clangd 전용).
     OutgoingCalls,
 }
 
-/// 팝업에 담길 내용 종류.
 #[derive(Debug, Clone)]
 pub enum SymbolPopupKind {
-    /// 정의/선언 후보 여럿 중 선택.
-    DefinitionCandidates { name: String, symbols: Vec<Symbol> },
-    /// 같은 이름의 심볼이 여러 클래스에 있어 참조 찾기 전에 대상 선택.
+    DefinitionCandidates {
+        name: String,
+        symbols: Vec<Symbol>,
+    },
     AmbiguousTarget {
         name: String,
         symbols: Vec<Symbol>,
         follow_up: UsageFollowUp,
     },
-    /// 사용처 팝업 (`⇧⌥F`).
     UsagesList {
         usages: Usages,
-        /// 불확실한 항목(`!sure`) 펼침 여부. 기본 false.
         show_uncertain: bool,
-        /// 이번 조회에 사용한 범위 (`UsageScope::Project` 기본).
         scope: UsageScope,
-        /// 내 코드만 찾았을 때 같은 이름이 나오는 라이브러리 파일 수.
         library_mentions: usize,
-        /// 6단계: `clangd` 정확 답으로 갱신되었는지 여부 (`"정확"` 칩 표시).
         exact: bool,
-        /// 6단계: `clangd` 정밀 질의가 백그라운드에서 진행 중인지 여부.
         clangd_checking: bool,
     },
-    /// 헤더↔소스 짝 후보 여럿 중 선택 (`⌥O`).
     Counterparts {
         current_name: String,
         files: Vec<PathBuf>,
     },
 }
 
-/// 팝업에서 워크벤치로 알리는 이벤트.
 pub enum SymbolPopupEvent {
-    /// 파일의 특정 줄·열로 이동.
-    JumpTo { path: PathBuf, line: u32, col: u32 },
-    /// 모호한 대상 선택 완료 → 선택한 심볼로 참조/호출 검색 실행.
+    JumpTo {
+        path: PathBuf,
+        line: u32,
+        col: u32,
+    },
     PickedTarget {
         symbol: Symbol,
         follow_up: UsageFollowUp,
         anchor: Option<Point<Pixels>>,
     },
-    /// 사용처 팝업 결과를 아래쪽 찾기 도구 창으로 옮겨 열기.
     OpenInFindPanel {
         usages: Usages,
         scope: UsageScope,
         library_mentions: usize,
         exact: bool,
     },
-    /// 사용처 팝업에서 `[포함해서 찾기]` 클릭 → 찾기 도구 창에서 라이브러리 포함(`UsageScope::All`) 재검색.
     IncludeLibrariesInFindPanel(Symbol),
-    /// 헤더↔소스 파일 선택.
     SelectFile(PathBuf),
-    /// 팝업 닫기.
     Close,
 }
 
-/// 커서 근처에 뜨는 탐색 팝업.
 pub struct SymbolPopup {
     focus_handle: FocusHandle,
     kind: SymbolPopupKind,
@@ -120,7 +96,6 @@ impl SymbolPopup {
         }
     }
 
-    /// 6단계: 사용처 팝업 결과를 `clangd` 정밀 답으로 통째로 바꾸고 `"정확"` 칩을 붙인다.
     pub fn upgrade_usages_exact(&mut self, new_usages: Usages, cx: &mut Context<Self>) {
         if let SymbolPopupKind::UsagesList {
             usages,
@@ -138,7 +113,6 @@ impl SymbolPopup {
         }
     }
 
-    /// 6단계: 사용처 팝업의 `"clangd 확인 중…"` 표시를 끈다.
     pub fn set_clangd_checking(&mut self, checking: bool, cx: &mut Context<Self>) {
         if let SymbolPopupKind::UsagesList {
             clangd_checking, ..
@@ -150,7 +124,6 @@ impl SymbolPopup {
         }
     }
 
-    /// 사용처 팝업에서 현재 화면에 보이는 `Usage` 목록을 반환한다 (확실 항목 먼저, 펼쳤으면 불확실 항목 뒤).
     fn visible_usages<'a>(usages: &'a Usages, show_uncertain: bool) -> Vec<&'a Usage> {
         let mut list: Vec<&'a Usage> = usages.items.iter().filter(|u| u.sure).collect();
         if show_uncertain || list.is_empty() {
@@ -883,7 +856,6 @@ impl Render for SymbolPopup {
     }
 }
 
-/// `ScrollHandle::scroll_to_item`에 넘길 `#symbol-popup-list`의 직계 자식 인덱스를 계산한다.
 fn selected_scroll_child_index(kind: &SymbolPopupKind, selected: usize) -> Option<usize> {
     match kind {
         SymbolPopupKind::DefinitionCandidates { symbols, .. }
@@ -910,7 +882,6 @@ fn selected_scroll_child_index(kind: &SymbolPopupKind, selected: usize) -> Optio
     }
 }
 
-/// 커서 좌표(`anchor`)를 기준으로 팝업이 창 영역 밖으로 나가지 않게 좌상단 위치를 계산한다.
 pub fn compute_popup_position(
     anchor: Option<Point<Pixels>>,
     viewport: Size<Pixels>,
@@ -954,21 +925,17 @@ mod tests {
         let w = px(500.);
         let h = px(320.);
 
-        // 여유가 있으면 커서 바로 아래 배치
         let p1 = compute_popup_position(Some(point(px(200.), px(150.))), viewport, w, h);
         assert_eq!(p1.x, px(200.));
         assert_eq!(p1.y, px(172.));
 
-        // 오른쪽 끝 근처면 창 안쪽으로 당긴다
         let p2 = compute_popup_position(Some(point(px(1100.), px(150.))), viewport, w, h);
         assert_eq!(p2.x, px(768.));
 
-        // 아래쪽 끝 근처면 커서 위쪽으로 올린다
         let p3 = compute_popup_position(Some(point(px(200.), px(700.))), viewport, w, h);
         assert!(p3.y < px(700.));
         assert!(p3.y >= px(44.));
 
-        // 앵커가 없으면 가로 중앙 상단
         let p4 = compute_popup_position(None, viewport, w, h);
         assert_eq!(p4.x, px(390.));
         assert_eq!(p4.y, px(84.));
@@ -1014,7 +981,6 @@ mod tests {
         assert_eq!(selected_scroll_child_index(&kind_banner, 1), Some(2));
         assert_eq!(selected_scroll_child_index(&kind_banner, 2), None);
 
-        // 라이브러리 안내 배너와 다른 클래스 배너가 둘 다 있으면 오프셋 2
         let kind_two_banners = SymbolPopupKind::UsagesList {
             usages: usages_with_banner,
             show_uncertain: false,

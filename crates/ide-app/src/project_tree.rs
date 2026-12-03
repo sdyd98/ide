@@ -1,11 +1,3 @@
-//! 왼쪽 "프로젝트" 도구 창 (`Entity<ProjectPanel>`).
-//!
-//! - `.sln`이 있으면 상단에 **"솔루션 / 파일"** 두 탭을 두고 솔루션 탭을 기본으로 보여 준다.
-//! - `.sln`이 없으면 **"파일"** 탭만 보여 준다.
-//! - 솔루션 탭은 `ide_core::solution::Solution::tree()` 결과를 그대로 그려
-//!   `솔루션 이름 · N 프로젝트 → 솔루션 폴더 → 프로젝트 → 필터 → 파일` 계층을 표시한다.
-//! - 파일 탭은 `ide_core::project::Project::list_dir`를 백그라운드에서 지연 로딩한다.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -23,17 +15,14 @@ use crate::editor::file_type_icon;
 use crate::keymap::{self, ShortcutId};
 use crate::theme::*;
 
-/// 솔루션 트리 루트 행 식별 키.
 const SOLUTION_ROOT_KEY: &str = "__solution_root__";
 
-/// 프로젝트 창 상단 보기 탭.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectViewMode {
     Solution,
     Files,
 }
 
-/// 프로젝트 트리에서 워크벤치로 올리는 이벤트.
 pub enum ProjectPanelEvent {
     OpenFile(PathBuf),
     RequestOpenProject,
@@ -43,7 +32,6 @@ pub enum ProjectPanelEvent {
     Notice(String),
 }
 
-/// 파일 탭에 그릴 납작해진 트리 한 줄.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VisibleRow {
     path: PathBuf,
@@ -54,7 +42,6 @@ struct VisibleRow {
     loading: bool,
 }
 
-/// 솔루션 탭 행 종류.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SolutionRowKind {
     SolutionRoot {
@@ -72,7 +59,6 @@ enum SolutionRowKind {
     },
 }
 
-/// 솔루션 탭에 그릴 납작해진 트리 한 줄.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SolutionVisibleRow {
     key: String,
@@ -83,39 +69,24 @@ struct SolutionVisibleRow {
     kind: SolutionRowKind,
 }
 
-/// 왼쪽 프로젝트 탐색기 독립 엔티티.
 pub struct ProjectPanel {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     project: Option<Project>,
-    /// 현재 보기 탭 (솔루션이 있으면 기본 Solution, 없으면 Files).
     mode: ProjectViewMode,
-    /// 현재 프로젝트에서 읽은 솔루션(`.sln`).
     solution: Option<Solution>,
-    /// 백그라운드에서 미리 계산한 `Solution::tree()` 결과.
     solution_nodes: Vec<SolutionNode>,
-    /// 디스크에 아직 없는 솔루션 파일 항목 집합 (정규화 상대 경로).
     solution_missing: HashSet<String>,
-    /// 솔루션 탭에서 펼쳐진 노드 키 집합.
     solution_expanded: HashSet<String>,
-    /// 솔루션 탭에서 선택된 노드 키.
     solution_selected: Option<String>,
-    /// 파일 탭: 디렉터리 경로 → 자식 목록 (`list_dir` 결과).
     entries: HashMap<PathBuf, Vec<DirEntry>>,
-    /// 파일 탭: 현재 펼쳐진 디렉터리 경로 집합.
     expanded: HashSet<PathBuf>,
-    /// 파일 탭: 백그라운드에서 `list_dir`가 진행 중인 디렉터리 집합.
     loading: HashSet<PathBuf>,
-    /// 파일 탭: 현재 선택(강조)된 파일/폴더 경로.
     selected: Option<PathBuf>,
-    /// 최근 목록 읽기 오류 메시지.
     error: Option<String>,
-    /// 프로젝트 창에 마우스가 올라가 있을 때만 오른쪽 아이콘(위치 찾기·새로고침)을 보여 준다.
     panel_hovered: bool,
-    /// macOS 헤더 "솔루션 ▾" 고르기 메뉴 열림 상태.
     #[cfg(target_os = "macos")]
     mode_menu_open: bool,
-    /// 프로젝트를 바꿀 때마다 증가해 이전 프로젝트의 지연 응답을 버린다.
     generation: u64,
 }
 
@@ -145,7 +116,6 @@ impl ProjectPanel {
         }
     }
 
-    /// 새 프로젝트를 열고 루트 폴더를 백그라운드에서 읽는다.
     pub fn set_project(&mut self, project: Project, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
         let root = project.root().to_path_buf();
@@ -170,8 +140,6 @@ impl ProjectPanel {
         cx.notify();
     }
 
-    /// 백그라운드에서 읽은 솔루션(`.sln`)과 `Solution::tree()` 결과를 반영한다.
-    /// `initial_load`가 `true`이면 솔루션 탭을 기본으로 열고 상위 노드들을 펼쳐 둔다.
     pub fn set_solution(
         &mut self,
         solution: Option<Solution>,
@@ -190,7 +158,6 @@ impl ProjectPanel {
                 self.mode = ProjectViewMode::Solution;
                 self.solution_expanded.clear();
                 self.solution_expanded.insert(SOLUTION_ROOT_KEY.to_string());
-                // 최상위 솔루션 폴더와 단일 프로젝트는 바로 보이도록 펼친다.
                 let expand_projects = sln.projects.len() == 1;
                 seed_initial_solution_expansions(
                     &self.solution_nodes,
@@ -209,7 +176,6 @@ impl ProjectPanel {
         cx.notify();
     }
 
-    /// 현재 보기 모드를 전환한다 (솔루션이 없으면 파일 탭 유지).
     pub fn set_mode(&mut self, mode: ProjectViewMode, cx: &mut Context<Self>) {
         let effective = if self.solution.is_some() {
             mode
@@ -222,7 +188,6 @@ impl ProjectPanel {
         }
     }
 
-    /// 현재 에디터에서 열린 파일을 트리에서 찾아 상위 폴더를 모두 펼치고 선택 표시한다 (`⌥⇧L` / `Alt+Shift+L`).
     pub fn locate_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(project) = &self.project else {
             return;
@@ -230,7 +195,6 @@ impl ProjectPanel {
         let root = project.root().to_path_buf();
         let resolved = resolve_path(&root, path);
 
-        // 1. 파일 탭 경로 확장 및 선택
         let ancestors = ancestor_dirs_to_expand(&root, &resolved);
         for dir in ancestors {
             self.expanded.insert(dir.clone());
@@ -240,7 +204,6 @@ impl ProjectPanel {
         }
         self.selected = Some(resolved.clone());
 
-        // 2. 솔루션 탭 경로 확장 및 선택
         if self.solution.is_some() {
             let rel_norm = relative_norm_for_solution(&root, &resolved);
             if let Some(chain) = find_solution_file_chain(&self.solution_nodes, &rel_norm) {
@@ -256,7 +219,6 @@ impl ProjectPanel {
         cx.notify();
     }
 
-    /// 상태바 위치 경로의 폴더 클릭 시 해당 디렉터리를 펼치고 선택한다.
     pub fn locate_directory(&mut self, abs_dir: &Path, cx: &mut Context<Self>) {
         let Some(project) = &self.project else {
             return;
@@ -280,7 +242,6 @@ impl ProjectPanel {
         cx.notify();
     }
 
-    /// 상태바 위치 경로의 솔루션/프로젝트/필터 클릭 시 솔루션 탭에서 해당 노드를 펼치고 선택한다.
     pub fn locate_solution_container(
         &mut self,
         project_name: Option<&str>,
@@ -349,7 +310,6 @@ impl ProjectPanel {
         }
     }
 
-    /// 파일 감시 이벤트(`Created`/`Removed`)를 반영해 영향을 받은 펼쳐진 폴더만 다시 읽는다.
     pub fn handle_file_events(&mut self, events: &[FileEvent], cx: &mut Context<Self>) {
         let Some(project) = &self.project else {
             return;
@@ -383,7 +343,6 @@ impl ProjectPanel {
                             dirs_to_reload.insert(parent);
                         }
                     }
-                    // 솔루션에 포함된 파일이 지워졌을 수 있으므로 흐림 표시를 반영한다.
                     if self.solution.is_some() {
                         let norm = relative_norm_for_solution(&root, &abs);
                         if solution_contains_file(&self.solution_nodes, &norm) {
@@ -404,7 +363,6 @@ impl ProjectPanel {
         }
     }
 
-    /// 펼쳐져 있는 모든 폴더와(솔루션이 있으면) 솔루션을 새로고침한다.
     pub fn refresh_expanded(&mut self, cx: &mut Context<Self>) {
         let Some(project) = &self.project else {
             return;
@@ -467,7 +425,6 @@ impl ProjectPanel {
                 panel.loading.remove(&dir);
                 match result {
                     Ok(mut items) => {
-                        // 엔진이 상대 경로를 돌려줘도 절대 경로로 통일해 트리 키를 일치시킨다.
                         for entry in &mut items {
                             entry.path = resolve_path(&root, &entry.path);
                         }
@@ -502,7 +459,6 @@ impl ProjectPanel {
             .items_center()
             .gap_1();
 
-        // macOS Rider: 굵은 "솔루션 ▾" 고르기 메뉴 (솔루션이 없으면 "파일").
         #[cfg(target_os = "macos")]
         {
             let active_label = if has_solution && mode == ProjectViewMode::Solution {
@@ -551,7 +507,6 @@ impl ProjectPanel {
             }
         }
 
-        // Windows Rider: "솔루션 / 파일" 두 탭 유지 (구분선 없음).
         #[cfg(not(target_os = "macos"))]
         {
             bar = bar
@@ -1253,8 +1208,6 @@ fn solution_item_icon(kind: ItemKind, path: &Path) -> (IconName, u32) {
     }
 }
 
-/// 상대 경로면 프로젝트 루트 기준으로 합친 뒤 `.`/`..`을 어휘적으로 정리한다.
-/// 이미 절대 경로면 그대로 정리해 돌려준다(`../ShareDir/proto/x.proto` 같은 루트 밖 항목도 중복 탭 없이 열기 위함).
 pub(crate) fn resolve_path(root: &Path, path: &Path) -> PathBuf {
     let combined = if path.is_absolute() {
         path.to_path_buf()
@@ -1294,7 +1247,6 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-/// 프로젝트 루트 기준 정규화 상대 경로(`/` 구분자). 루트 바깥(`..`) 경로도 최대한 정규화한다.
 pub(crate) fn relative_norm_for_solution(root: &Path, abs_or_rel: &Path) -> String {
     if let Ok(rel) = abs_or_rel.strip_prefix(root) {
         return normalize_rel_path(rel);
@@ -1302,7 +1254,6 @@ pub(crate) fn relative_norm_for_solution(root: &Path, abs_or_rel: &Path) -> Stri
     if !abs_or_rel.is_absolute() && !abs_or_rel.has_root() {
         return normalize_rel_path(abs_or_rel);
     }
-    // 루트 바깥 경로(예: `../ShareDir/proto/x.proto`)가 절대 경로로 들어온 경우 상대 경로로 맞춘다.
     if let Some(rel) = diff_relative_path(root, abs_or_rel) {
         return normalize_rel_path(&rel);
     }
@@ -1350,7 +1301,6 @@ fn paths_eq_for_solution(a: &str, b: &str) -> bool {
     }
 }
 
-/// `target` 파일이 보이도록 펼쳐야 할 상위 디렉터리 목록(루트 → 부모 순서).
 fn ancestor_dirs_to_expand(root: &Path, target: &Path) -> Vec<PathBuf> {
     let Ok(rel) = target.strip_prefix(root) else {
         return Vec::new();
@@ -1366,7 +1316,6 @@ fn ancestor_dirs_to_expand(root: &Path, target: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// 펼쳐진 폴더 상태를 DFS로 순회해 파일 탭의 화면 줄 목록을 만든다.
 fn flatten_visible_rows(
     root: &Path,
     entries: &HashMap<PathBuf, Vec<DirEntry>>,
@@ -1428,7 +1377,6 @@ fn seed_initial_solution_expansions(
         let key = solution_node_key(parent_prefix, node);
         match node {
             SolutionNode::Folder { children, .. } => {
-                // 솔루션 최상위 폴더는 펼쳐서 프로젝트 목록이 바로 보이게 한다.
                 if parent_prefix.is_empty() {
                     expanded.insert(key.clone());
                     seed_initial_solution_expansions(children, &key, expand_projects, expanded);
@@ -1442,7 +1390,6 @@ fn seed_initial_solution_expansions(
     }
 }
 
-/// `Solution`과 `SolutionNode` 목록을 펼쳐진 상태에 따라 납작한 화면 줄 목록으로 만든다.
 fn flatten_solution_rows(
     solution: &Solution,
     nodes: &[SolutionNode],
@@ -1533,7 +1480,6 @@ fn flatten_solution_rows(
     out
 }
 
-/// 솔루션 트리에서 정규화 상대 경로 `target_norm`과 일치하는 파일 노드의 조상→자기 자신 키 체인을 찾는다.
 fn find_solution_file_chain(nodes: &[SolutionNode], target_norm: &str) -> Option<Vec<String>> {
     fn walk(
         nodes: &[SolutionNode],
@@ -1567,7 +1513,6 @@ fn find_solution_file_chain(nodes: &[SolutionNode], target_norm: &str) -> Option
     walk(nodes, "", target_norm, &mut chain).then_some(chain)
 }
 
-/// 솔루션 트리에서 특정 프로젝트(및 선택적 필터 경로 `a/b`)의 키 체인을 찾는다 (상태바 위치 경로 클릭용).
 fn find_solution_container_chain(
     nodes: &[SolutionNode],
     project_name: &str,
@@ -1644,7 +1589,6 @@ fn solution_contains_file(nodes: &[SolutionNode], target_norm: &str) -> bool {
     find_solution_file_chain(nodes, target_norm).is_some()
 }
 
-/// 백그라운드 스레드에서 솔루션 파일 항목 중 디스크에 없는 경로 집합을 모은다.
 pub fn collect_missing_solution_files(root: &Path, solution: &Solution) -> HashSet<String> {
     let mut missing = HashSet::new();
     for proj in &solution.projects {
@@ -1746,7 +1690,6 @@ mod tests {
                 PathBuf::from("/proj/src/net"),
             ]
         );
-        // 프로젝트 바깥 경로면 빈 목록
         assert!(ancestor_dirs_to_expand(&root, Path::new("/other/a.cpp")).is_empty());
     }
 
@@ -1807,18 +1750,15 @@ mod tests {
             },
         ];
 
-        // 열린 파일 체인 찾기
         let chain = find_solution_file_chain(&nodes, "ServerCore/net/Session.cpp")
             .expect("솔루션 트리에서 Session.cpp를 찾아야 함");
-        assert_eq!(chain.len(), 4); // Core -> ServerCore -> Source Files -> Session.cpp
+        assert_eq!(chain.len(), 4);
 
-        // 프로젝트 + 필터 체인 찾기 (상태바 위치 경로 클릭)
         let filter_chain =
             find_solution_container_chain(&nodes, "ServerCore", Some("Source Files"))
                 .expect("필터 체인을 찾아야 함");
-        assert_eq!(filter_chain.len(), 3); // Core -> ServerCore -> Source Files
+        assert_eq!(filter_chain.len(), 3);
 
-        // 모두 펼친 뒤 행 평탄화 + 없는 파일 흐림 표시 확인
         let mut expanded = HashSet::new();
         expanded.insert(SOLUTION_ROOT_KEY.to_string());
         for k in &chain[..3] {
@@ -1850,7 +1790,6 @@ mod tests {
             SolutionRowKind::Project { loaded: false, .. }
         ));
 
-        // 루트 바깥(`..`) 경로 합치기·상대 경로 왕복 정규화 확인 (macOS/Windows 공통 절대 경로 사용)
         let base = std::env::temp_dir().join("ide_solution_workspace");
         let root = base.join("game");
         let resolved_outside = super::resolve_path(&root, Path::new("../ShareDir/proto/x.proto"));
@@ -1880,7 +1819,6 @@ mod tests {
             .expect("저장소 루트")
             .to_path_buf();
 
-        // 1. fixtures/solution-multi (다중 프로젝트, 2단 솔루션 폴더, 없는 프로젝트, 필터, &amp; 헤더)
         let multi_root = repo_root.join("fixtures/solution-multi");
         let slns = solution::find_solutions(&multi_root);
         assert_eq!(slns, vec![PathBuf::from("Multi.sln")]);
@@ -1912,7 +1850,6 @@ mod tests {
                 .is_some()
         );
 
-        // 2. samples/game-server (GameServer.sln)
         let sample_root = repo_root.join("samples/game-server");
         let sample_slns = solution::find_solutions(&sample_root);
         assert_eq!(sample_slns, vec![PathBuf::from("GameServer.sln")]);

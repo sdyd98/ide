@@ -1,14 +1,3 @@
-//! 중앙 멀티 탭 코드 에디터 및 비교 화면 (`Entity<EditorWorkspace>`).
-//!
-//! - 일반 편집 탭: `gpui-component`의 `Editor` + `syntax::register_cpp()`(Visual Assist 색)를 쓴다.
-//! - 비교 탭(2단계): `gpui-component`의 `Diff`를 쓰며 기본 좌우(`Split`), 한 줄(`Unified`) 전환,
-//!   공백·줄바꿈 무시 토글, 이전/다음 변경 이동, 줄 클릭 시 편집 탭 해당 줄 이동을 지원한다.
-//! - 파일 읽기·저장은 `ide_core::text::{load, save}`를 백그라운드 실행기에서 호출한다.
-//! - `is_lossy()` 파일은 원본 보호를 위해 읽기 전용으로 열고 상단에 알림 막대를 띄운다.
-//! - 1MB 이상 큰 파일은 첫 화면 지연을 막으려고 구문 강조·접기를 끈 채로 열고,
-//!   원할 때 버튼으로 켤 수 있게 한다(docs/stage1-contract.md 3-9).
-//! - LLM이 파일을 고치면(`FileEvent::Changed`) 저장 안 한 편집이 없을 때 조용히 다시 읽는다.
-
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -46,38 +35,28 @@ use crate::nav_history::NavLocation;
 use crate::symbols_ui::{byte_col_to_char_col, extract_changed_line_ranges, symbol_kind_visual};
 use crate::theme::{self, *};
 
-/// 이 크기 이상이면 첫 화면 지연을 줄이기 위해 구문 강조·접기를 끄고 연다 (1MB).
 pub const LARGE_FILE_BYTES: usize = 1024 * 1024;
-/// 내가 저장한 직후 감시 이벤트가 돌아와 불필요하게 다시 읽는 것을 막는 유예 시간.
 const SELF_SAVE_GRACE: Duration = Duration::from_secs(1);
-/// 최근 파일 목록 최대 보관 수.
 const MAX_RECENT_FILES: usize = 50;
 
-/// 활성 편집 탭의 가벼운 경로·커서 메타 정보 (본문 텍스트 복사 없음, 구조 창 커서 추적·가드용).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveFileMeta {
     pub abs_path: PathBuf,
     pub file_name: String,
-    /// 1-based 줄 번호.
     pub line: u32,
 }
 
-/// 활성 편집 탭의 커서·버퍼 스냅샷 (4단계 심볼 탐색 입력용).
 #[derive(Debug, Clone)]
 pub struct ActiveFileContext {
     pub abs_path: PathBuf,
     pub relative_path: PathBuf,
     pub file_name: String,
     pub text: String,
-    /// 1-based 줄 번호.
     pub line: u32,
-    /// 0-based UTF-8 바이트 열.
     pub col: u32,
-    /// 커서의 창 좌표 (사용처·후보 팝업 앵커).
     pub caret_anchor: Option<Point<Pixels>>,
 }
 
-/// 비교 탭의 바뀐 줄 범위 스냅샷 (`symbols_in_lines` 계산 입력용).
 #[derive(Debug, Clone)]
 pub struct DiffChangedTarget {
     pub relative_path: PathBuf,
@@ -85,50 +64,40 @@ pub struct DiffChangedTarget {
     pub changed_ranges: Vec<(u32, u32)>,
 }
 
-/// 에디터에서 워크벤치로 알리는 이벤트.
 pub enum EditorWorkspaceEvent {
-    /// 상태바 정보(경로, 줄:열, 인코딩, 줄바꿈, 비교 요약) 또는 활성 비교 탭이 바뀜.
     StatusChanged,
-    /// 비교 탭 상단에서 공백 무시 / 줄바꿈 무시 토글을 바꿈.
     DiffOptionsChanged(DiffOptions),
-    /// 비교 탭의 줄 클릭 또는 "편집기로 열기" 버튼으로 편집 탭 열기 요청.
     OpenFileFromDiff {
         relative_path: PathBuf,
         line: Option<usize>,
     },
-    /// 비교 탭 오류 배너에서 다시 시도 클릭.
     RequestReloadDiff(PathBuf),
-    /// 파일 저장 완료 (변경 목록·심볼·매크로 규칙 갱신용, 절대 경로).
     FileSaved(PathBuf),
-    /// 활성 파일 버퍼 내용이 편집되거나 자동 리로드됨 (구조 창 디바운스 갱신용).
     ActiveBufferEdited,
-    /// 에디터에서 `⌘/Ctrl+클릭` 또는 마우스 가운데 클릭으로 정의로 이동 요청.
-    GoToDefinitionRequested { anchor: Option<Point<Pixels>> },
-    /// C/C++ 비교 탭 패치가 준비됨 ("바뀐 함수" 계산 요청).
+    GoToDefinitionRequested {
+        anchor: Option<Point<Pixels>>,
+    },
     DiffPatchLoaded {
         relative_path: PathBuf,
         generation: u64,
         changed_ranges: Vec<(u32, u32)>,
     },
-    /// 비교 탭 상단 "바뀐 함수" 칩 클릭 → 해당 함수로 이동.
     JumpToSymbolFromDiff(Symbol),
-    /// 비교 탭 상단 "바뀐 함수" 칩 우클릭 / 찾기 버튼 → 해당 함수 참조 찾기.
     FindUsagesForSymbol(Symbol),
-    /// 파일 열기 실패 (예: 솔루션 트리의 아직 생성되지 않은 파일 클릭 시 상태바 안내).
     OpenFileFailed(String),
-    /// C/C++ 편집 탭이 새로 열리거나 디스크에서 다시 읽혀 전체 텍스트를 정밀 탐색(clangd)에 동기화해야 함.
-    FileBufferSynced { path: PathBuf, text: String },
-    /// C/C++ 편집 탭 버퍼가 편집됨 (워크벤치가 300ms 묶어 `Clangd::did_change` 전송).
+    FileBufferSynced {
+        path: PathBuf,
+        text: String,
+    },
     FileBufferEdited(PathBuf),
-    /// C/C++ 편집 탭이 닫힘 (`Clangd::did_close` 전송용).
     FileClosed(PathBuf),
-    /// 못 찾은 생성 헤더 배너에서 `[솔루션 빌드]` 클릭.
     TriggerSolutionBuild,
-    /// 못 찾은 생성 헤더 배너에서 `[닫기]` 클릭 (해당 파일·헤더 묶음 다시 띄우지 않음).
-    DismissMissingIncludes { key: String, includes: Vec<String> },
+    DismissMissingIncludes {
+        key: String,
+        includes: Vec<String>,
+    },
 }
 
-/// 상태바에 표시할 현재 파일 정보 스냅샷.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveFileStatus {
     pub relative_path: String,
@@ -141,11 +110,9 @@ pub struct ActiveFileStatus {
     pub large_file_degraded: bool,
 }
 
-/// 상태바에 표시할 현재 비교 탭 정보 스냅샷.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveDiffStatus {
     pub relative_path: String,
-    /// 검토 완료되어 변경 없음 상태일 때는 `None` (상태바에 지난 "수정" 글자가 남지 않게).
     pub status_label: Option<&'static str>,
     pub additions: u32,
     pub deletions: u32,
@@ -153,14 +120,12 @@ pub struct ActiveDiffStatus {
     pub encoding_label: Option<&'static str>,
 }
 
-/// 상태바에 표시할 활성 탭 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveTabStatus {
     File(ActiveFileStatus),
     Diff(ActiveDiffStatus),
 }
 
-/// 빌드 시작 전에 백그라운드로 저장할 수정 파일 작업 스냅샷.
 #[derive(Debug, Clone)]
 pub struct DirtySaveJob {
     pub path: PathBuf,
@@ -172,20 +137,13 @@ struct OpenTab {
     path: PathBuf,
     name: String,
     relative_path: String,
-    /// 프로젝트 기준 상대 경로.
     rel_path_buf: PathBuf,
     editor: Entity<EditorState>,
-    /// 빌드 오류·경고 줄의 배경 강조·거터 아이콘 컬렉션.
     diag_decorations: LineDecorationCollection,
-    /// 이 탭에서 줄 번호를 추적 중인 최근 빌드 진단 목록 (편집·저장 시에도 다음 빌드 전까지 유지).
     tracked_diagnostics: Vec<TrackedDiagnostic>,
-    /// 커서 아래 같은 식별자 강조 컬렉션 (`#3C4248`, Visual Assist Dark).
     occurrence_decorations: RangeDecorationCollection,
-    /// 직전에 같은 이름 강조를 계산한 단어와 버퍼 길이(변경 없을 때 재검색 생략).
     last_occurrence_key: Option<(String, usize)>,
-    /// 함수 구분선(`1px #4D4D4D`)을 그릴 0-based 버퍼 줄 목록 (엔진 `outline`의 함수 정의 시작 줄).
     function_separator_rows: Vec<usize>,
-    /// 오른쪽 클릭 메뉴를 띄운 0-based 줄 (선택 영역이 비어 있을 때 대상 줄로 사용).
     last_context_row: Rc<Cell<Option<usize>>>,
     format: TextFormat,
     byte_len: usize,
@@ -197,18 +155,12 @@ struct OpenTab {
     _subscriptions: Vec<Subscription>,
 }
 
-/// `@@` 변경 덩어리가 없는 패치의 사유.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HunklessDiffReason {
-    /// 공백 무시 / 줄바꿈 무시 설정으로 모든 차이가 숨겨짐.
     WhitespaceOrEolOnly,
-    /// 내용 변경 없이 파일 이름만 바뀜.
     RenamedOnly { from: String },
-    /// 빈 파일이 새로 추가됨.
     EmptyAdded,
-    /// 빈 파일이 삭제됨.
     EmptyDeleted,
-    /// 검토 완료 또는 원복으로 기준점과 차이가 없음.
     NoChanges,
 }
 
@@ -226,20 +178,15 @@ enum DiffContentState {
 }
 
 struct DiffTab {
-    /// 엔진 `file_patch` 호출에 그대로 넘길 프로젝트 기준 상대 경로.
     relative_path: PathBuf,
-    /// 구분자를 `/`로 통일한 표시·비교용 상대 경로.
     display_path: String,
-    /// 프로젝트 루트와 합친 절대 경로 (탐색기 위치 찾기용).
     abs_path: PathBuf,
     name: String,
     change: FileChange,
     diff_state: Entity<DiffState>,
     content: DiffContentState,
     generation: u64,
-    /// 수정 측(새 파일 기준) 바뀐 줄 범위 목록 (`symbols_in_lines` 입력용).
     changed_ranges: Vec<(u32, u32)>,
-    /// 바뀐 줄 범위에 걸친 함수·클래스 목록 (비교 탭 상단 "바뀐 함수" 칩).
     changed_symbols: Vec<Symbol>,
     notice: Option<String>,
 }
@@ -286,35 +233,21 @@ impl WorkspaceTab {
     }
 }
 
-/// 중앙 멀티 탭 에디터·비교 화면 독립 엔티티.
 pub struct EditorWorkspace {
-    /// 열린 탭이 없을 때도 작업 창 단축키가 즉시 동작하도록 유지하는 에디터 영역 포커스 핸들.
     focus_handle: FocusHandle,
     tabs: Vec<WorkspaceTab>,
     active: Option<usize>,
-    /// 최근 연 편집 파일 목록(최신이 앞).
     recent_files: Vec<PathBuf>,
-    /// 중복 백그라운드 열기를 막기 위한 집합.
     loading: HashSet<PathBuf>,
-    /// 파일 로딩이 끝난 직후 이동할 `(1-based 줄, 0-based UTF-8 바이트 열)`.
     pending_locations: HashMap<PathBuf, (usize, u32)>,
-    /// 방금 저장한 파일의 시각(자기 저장으로 인한 감시 이벤트 무시).
     recently_saved: HashMap<PathBuf, Instant>,
-    /// `⌘/Ctrl+클릭` 누름 좌표(드래그와 단순 클릭을 구분).
     cmd_click_down: Option<Point<Pixels>>,
-    /// 마우스 가운데 버튼 클릭 누름 좌표(정의로 이동용, 드래그와 단순 클릭 구분).
     middle_click_down: Option<Point<Pixels>>,
-    /// 비교 탭 표시 방식 (기본 좌우 Split, docs/stage2-contract.md 4-2).
     diff_mode: DiffMode,
-    /// 공백·줄바꿈 무시 옵션 (워크벤치·변경 도구 창과 동기화).
     diff_options: DiffOptions,
-    /// 최근 빌드의 모든 진단 목록 (새 탭을 열 때도 해당 파일의 오류·경고를 즉시 표시).
     build_diagnostics: Vec<BuildDiagnostic>,
-    /// 6단계 정밀 탐색(clangd)에서 보고한 파일별 못 찾은 생성 헤더 목록 (정규화 경로 키 → 헤더 이름들).
     missing_includes: HashMap<String, Vec<String>>,
-    /// 직전에 워크벤치로 알린 상태바 스냅샷(변화 없으면 notify 생략).
     last_status: Option<ActiveTabStatus>,
-    /// 파일 열기 실패 등 탭 밖에서 띄울 안내.
     banner_error: Option<String>,
 }
 
@@ -341,7 +274,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 현재 활성 탭의 파일 절대 경로 (삭제된 비교 탭이면 `None`).
     pub fn active_path(&self) -> Option<&Path> {
         match self.active.and_then(|ix| self.tabs.get(ix)) {
             Some(WorkspaceTab::File(t)) => Some(t.path.as_path()),
@@ -352,7 +284,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 현재 활성 탭이 비교 탭이면 프로젝트 기준 상대 경로를 돌려준다.
     pub fn active_diff_relative_path(&self) -> Option<&Path> {
         self.active
             .and_then(|ix| self.tabs.get(ix))
@@ -360,7 +291,6 @@ impl EditorWorkspace {
             .map(|t| t.relative_path.as_path())
     }
 
-    /// 현재 활성 탭(편집 탭 또는 삭제되지 않은 비교 탭)의 프로젝트 기준 상대 경로.
     pub fn active_relative_path(&self) -> Option<PathBuf> {
         match self.active.and_then(|ix| self.tabs.get(ix)) {
             Some(WorkspaceTab::File(t)) => Some(t.rel_path_buf.clone()),
@@ -371,7 +301,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 현재 활성 탭(편집 탭 또는 비교 탭)의 탐색 위치(`NavLocation`)를 돌려준다 (뒤로/앞으로 기록용).
     pub fn active_nav_location(&self, cx: &App) -> Option<NavLocation> {
         match self.active.and_then(|ix| self.tabs.get(ix))? {
             WorkspaceTab::File(tab) => {
@@ -387,7 +316,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 현재 활성 편집 탭의 커서 위치만 돌려준다 (비교 탭이면 `None`).
     pub fn active_cursor_location(&self, cx: &App) -> Option<NavLocation> {
         let tab = self
             .active
@@ -402,7 +330,6 @@ impl EditorWorkspace {
         ))
     }
 
-    /// 현재 활성 편집 탭의 경로·파일명·커서 줄만 본문 복사 없이 읽는다.
     pub fn active_file_meta(&self, cx: &App) -> Option<ActiveFileMeta> {
         let tab = self
             .active
@@ -417,7 +344,6 @@ impl EditorWorkspace {
         })
     }
 
-    /// 현재 활성 편집 탭의 커서 화면 좌표만 본문 복사 없이 돌려준다.
     pub fn active_caret_anchor(&self, cx: &App) -> Option<Point<Pixels>> {
         let tab = self
             .active
@@ -429,7 +355,6 @@ impl EditorWorkspace {
             .map(|g| g.cursor_bounds().origin)
     }
 
-    /// 이미 열려 있는 비교 탭을 찾아 활성화한다. 열려 있지 않으면 `false`.
     pub fn activate_diff_tab(
         &mut self,
         relative_path: &Path,
@@ -448,7 +373,6 @@ impl EditorWorkspace {
         true
     }
 
-    /// 현재 활성 편집 탭의 커서·텍스트·화면 좌표 스냅샷을 돌려준다 (4단계 탐색용).
     pub fn active_file_context(&self, cx: &App) -> Option<ActiveFileContext> {
         let tab = self
             .active
@@ -470,7 +394,6 @@ impl EditorWorkspace {
         })
     }
 
-    /// 현재 활성 탭이 삭제되지 않은 비교 탭이면 `(절대 경로, 상대 경로, 파일명)`을 돌려준다.
     pub fn active_diff_file_info(&self) -> Option<(PathBuf, PathBuf, String)> {
         let tab = self
             .active
@@ -486,7 +409,6 @@ impl EditorWorkspace {
         ))
     }
 
-    /// 열려 있는 C/C++ 비교 탭 중 바뀐 줄 범위가 있는 목록을 돌려준다 (심볼 색인 완료 후 재계산용).
     pub fn open_diff_changed_targets(&self) -> Vec<DiffChangedTarget> {
         self.tabs
             .iter()
@@ -504,7 +426,6 @@ impl EditorWorkspace {
             .collect()
     }
 
-    /// 백그라운드에서 계산한 비교 탭의 "바뀐 함수" 목록을 반영한다.
     pub fn set_diff_changed_symbols(
         &mut self,
         relative_path: &Path,
@@ -524,12 +445,10 @@ impl EditorWorkspace {
         }
     }
 
-    /// 최근 연 파일 목록(최신순).
     pub fn recent_files(&self) -> &[PathBuf] {
         &self.recent_files
     }
 
-    /// 현재 열린 에디터가 한글 등 IME 조합 중인지 확인한다 (단독 Shift 두 번 오작동 방지).
     pub fn is_composing(&self, cx: &App) -> bool {
         self.active
             .and_then(|ix| self.tabs.get(ix))
@@ -537,8 +456,6 @@ impl EditorWorkspace {
             .is_some_and(|t| t.editor.read(cx).is_composing())
     }
 
-    /// 빌드 진단 목록을 갱신해 모든 열린 편집 탭에 거터 아이콘·물결 밑줄·마우스 올림 메시지를 반영한다.
-    /// 다음 빌드가 시작돼 새로 덮어쓰기 전까지 편집·저장을 해도 표시가 유지된다.
     pub fn set_build_diagnostics(
         &mut self,
         diagnostics: Vec<BuildDiagnostic>,
@@ -553,7 +470,6 @@ impl EditorWorkspace {
         cx.notify();
     }
 
-    /// 열린 편집 탭에 해당 상대 경로의 파일이 있으면 현재 버퍼 내용(LF)을 돌려준다.
     pub fn open_buffer_text(&self, relative_path: &Path, cx: &App) -> Option<String> {
         let target = normalize_rel_path(relative_path);
         self.tabs
@@ -563,8 +479,6 @@ impl EditorWorkspace {
             .map(|t| t.editor.read(cx).value().to_string())
     }
 
-    /// 현재 활성 탭(에디터 또는 비교 화면)의 포커스 핸들을 돌려준다 (`Esc` 복귀 시 사용).
-    /// 열린 탭이 없으면 에디터 영역 자체 핸들을 돌려줘 작업 창 단축키가 끊기지 않게 한다.
     pub fn active_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         Some(
             self.active
@@ -574,7 +488,6 @@ impl EditorWorkspace {
         )
     }
 
-    /// 열린 편집 탭의 함수 구분선(`1px #4D4D4D`) 0-based 줄 목록을 갱신한다.
     pub fn set_function_separator_rows(
         &mut self,
         abs_path: &Path,
@@ -593,7 +506,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 상태바에 표시할 현재 활성 탭 상태를 계산한다.
     pub fn active_status(&self, cx: &App) -> Option<ActiveTabStatus> {
         match self.active.and_then(|ix| self.tabs.get(ix))? {
             WorkspaceTab::File(tab) => {
@@ -634,7 +546,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 워크벤치에서 비교 옵션이 바뀌었을 때 상단 토글 표시를 맞춘다.
     pub fn set_diff_options(&mut self, options: DiffOptions, cx: &mut Context<Self>) {
         if self.diff_options != options {
             self.diff_options = options;
@@ -642,7 +553,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 정밀 탐색(clangd)에서 보고한 파일별 못 찾은 헤더 배너 맵을 갱신한다.
     pub fn set_missing_includes(
         &mut self,
         map: HashMap<String, Vec<String>>,
@@ -654,7 +564,6 @@ impl EditorWorkspace {
         }
     }
 
-    /// 현재 열려 있는 모든 C/C++ 편집 탭의 `(절대 경로, 현재 버퍼 텍스트)` 목록을 돌려준다.
     pub fn open_cpp_tab_buffers(&self, cx: &App) -> Vec<(PathBuf, String)> {
         self.tabs
             .iter()
@@ -664,7 +573,6 @@ impl EditorWorkspace {
             .collect()
     }
 
-    /// 지정 경로 편집 탭의 현재 버퍼 텍스트를 돌려준다 (`Clangd::did_change` 300ms 디바운스 전송용).
     pub fn file_tab_text(&self, target_path: &Path, cx: &App) -> Option<String> {
         let target_key = normalize_clangd_path_key(target_path);
         self.tabs
@@ -677,7 +585,6 @@ impl EditorWorkspace {
             .map(|t| t.editor.read(cx).value().to_string())
     }
 
-    /// 프로젝트를 새로 열었을 때 기존 탭과 최근 기록을 비운다.
     pub fn reset_for_project(&mut self, cx: &mut Context<Self>) {
         self.tabs.clear();
         self.active = None;
@@ -694,7 +601,6 @@ impl EditorWorkspace {
         cx.notify();
     }
 
-    /// 파일을 연다. 이미 탭에 있으면 활성화하고, `line`(1-based)이 주어지면 그 줄로 커서와 스크롤을 이동한다.
     pub fn open_file_at_line(
         &mut self,
         path: PathBuf,
@@ -706,7 +612,6 @@ impl EditorWorkspace {
         self.open_file_at_location(path, project_root, line.map(|l| (l, 0)), window, cx);
     }
 
-    /// 파일을 열고 지정한 `(1-based 줄, 0-based UTF-8 바이트 열)` 위치로 커서와 스크롤을 이동한다.
     pub fn open_file_at_location(
         &mut self,
         path: PathBuf,
@@ -796,7 +701,6 @@ impl EditorWorkspace {
         .detach();
     }
 
-    /// 비교 탭을 열거나 이미 열린 비교 탭을 활성화하고, 새 패치 세대 번호를 돌려준다.
     pub fn open_diff_tab(
         &mut self,
         change: FileChange,
@@ -857,7 +761,6 @@ impl EditorWorkspace {
         generation
     }
 
-    /// 백그라운드에서 불러온 파일 패치를 해당 비교 탭에 반영한다.
     pub fn apply_diff_patch(
         &mut self,
         relative_path: &Path,
@@ -964,8 +867,6 @@ impl EditorWorkspace {
         cx.notify();
     }
 
-    /// 새 `ChangeSet`에 맞춰 열려 있는 모든 비교 탭의 메타데이터를 갱신하고,
-    /// 다시 패치를 받아 와야 할 `(상대 경로, 세대 번호)` 목록을 돌려준다.
     pub fn prepare_refresh_open_diffs(
         &mut self,
         changeset: &ChangeSet,
@@ -1006,7 +907,6 @@ impl EditorWorkspace {
         to_reload
     }
 
-    /// "검토 완료" 뒤 열려 있는 비교 탭을 모두 변경 없음 상태로 정리한다.
     pub fn mark_all_diffs_reviewed(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         for tab in self.tabs.iter_mut().filter_map(WorkspaceTab::as_diff_mut) {
@@ -1183,7 +1083,6 @@ impl EditorWorkspace {
                     .filter_map(WorkspaceTab::as_file_mut)
                     .find(|t| t.path == path_for_change)
                 {
-                    // 버퍼가 바뀌었으므로 같은 이름 강조 캐시를 비운다.
                     tab.last_occurrence_key = None;
                     if !tab.format.is_lossy() && !tab.dirty {
                         tab.dirty = true;
@@ -1222,7 +1121,6 @@ impl EditorWorkspace {
         vec![sub_change, sub_edits, sub_observe]
     }
 
-    /// 현재 활성 편집 탭의 커서 아래 식별자와 같은 단어들을 `#3C4248` 배경으로 강조한다.
     fn refresh_active_occurrences(&mut self, cx: &mut Context<Self>) {
         let Some(ix) = self.active else {
             return;
@@ -1245,7 +1143,6 @@ impl EditorWorkspace {
         let text = state.value();
         let text_len = text.len();
 
-        // 찾기(⌘F/Ctrl+F)가 열려 있으면 찾은 글자를 `#636668`으로 강조하고, 아니면 커서 아래 같은 이름을 `#3C4248`으로 강조한다.
         if let Some((query, case_insensitive)) = search_query {
             let next_key = Some((format!("search:{case_insensitive}:{query}"), text_len));
             if tab.last_occurrence_key == next_key {
@@ -1273,7 +1170,6 @@ impl EditorWorkspace {
         let word_opt = if sel.is_empty() {
             identifier_at_offset(&text, cursor).map(str::to_string)
         } else {
-            // 단어 하나만 선택한 경우에도 같은 이름을 강조한다.
             text.get(sel.start..sel.end)
                 .filter(|s| is_highlightable_identifier(s))
                 .map(str::to_string)
@@ -1326,7 +1222,6 @@ impl EditorWorkspace {
         cx.notify();
     }
 
-    /// 활성 탭을 닫는다 (`⌥⌘W`·`⌘W` / `Ctrl+Alt+W`). `EditorState`/`DiffState`를 즉시 drop해 메모리를 회수한다.
     pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.active {
             self.close_tab(ix, window, cx);
@@ -1344,8 +1239,6 @@ impl EditorWorkspace {
         };
         if self.tabs.is_empty() {
             self.active = None;
-            // 마지막 탭을 닫으면 닫힌 에디터가 들고 있던 포커스가 사라지므로,
-            // 즉시 에디터 작업 영역(워크벤치 하위)으로 포커스를 돌려 단축키가 바로 먹게 한다.
             window.focus(&self.focus_handle, cx);
         } else {
             let next = match self.active {
@@ -1366,7 +1259,6 @@ impl EditorWorkspace {
         cx.notify();
     }
 
-    /// 현재 활성 탭을 원래 인코딩과 줄바꿈으로 백그라운드 저장한다 (`⌘S` / `Ctrl+S`).
     pub fn save_active(&mut self, cx: &mut Context<Self>) {
         let Some(ix) = self.active else {
             return;
@@ -1430,7 +1322,6 @@ impl EditorWorkspace {
         .detach();
     }
 
-    /// 저장하지 않은 편집이 있는 열린 파일 탭들의 파일 이름 목록을 탭 순서대로 돌려준다.
     pub fn dirty_file_names(&self) -> Vec<String> {
         self.tabs
             .iter()
@@ -1440,7 +1331,6 @@ impl EditorWorkspace {
             .collect()
     }
 
-    /// 빌드 시작 전 자동 저장 대상(수정됐고 손실 없는 열린 편집 탭)의 스냅샷을 모은다.
     pub fn collect_dirty_save_jobs(&mut self, cx: &mut Context<Self>) -> Vec<DirtySaveJob> {
         let mut jobs = Vec::new();
         let now = Instant::now();
@@ -1464,7 +1354,6 @@ impl EditorWorkspace {
         jobs
     }
 
-    /// 백그라운드에서 마친 빌드 전 저장 결과를 각 탭에 반영하고 실패 메시지 목록을 돌려준다.
     pub fn finish_dirty_save_jobs(
         &mut self,
         results: Vec<(PathBuf, Result<(), String>)>,
@@ -1506,8 +1395,6 @@ impl EditorWorkspace {
         errors
     }
 
-    /// 외부(LLM 등)에서 파일이 변경됐을 때 처리한다.
-    /// 저장 안 한 편집이 없으면 스크롤·커서를 유지한 채 조용히 다시 읽고, 편집 중이면 알림만 띄운다.
     pub fn handle_external_change(
         &mut self,
         changed_path: &Path,
@@ -1537,7 +1424,6 @@ impl EditorWorkspace {
         self.reload_tab(changed_path.to_path_buf(), false, window, cx);
     }
 
-    /// 열린 편집 탭을 디스크에서 다시 읽는다. `force == false`면 읽는 동안 편집이 생겼을 때 덮어쓰지 않는다.
     fn reload_tab(
         &mut self,
         path: PathBuf,
@@ -1624,7 +1510,6 @@ impl EditorWorkspace {
         .detach();
     }
 
-    /// 큰 파일에서 사용자가 직접 구문 강조·접기를 켤 때 호출.
     fn enable_highlighting_on_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.active else {
             return;
@@ -1928,7 +1813,6 @@ impl EditorWorkspace {
             .items_center()
             .gap_2()
             .text_size(px(FONT_SMALL))
-            // 왼쪽: 상태 배지 + 상대 경로 + +/- 통계 + 인코딩
             .child(
                 div()
                     .flex_shrink_0()
@@ -1968,7 +1852,6 @@ impl EditorWorkspace {
                 d.child(div().flex_shrink_0().text_color(rgb(SUBTLE)).child(enc))
             })
             .child(div().flex_1())
-            // 오른쪽: 좌우/한 줄 전환 + 공백/줄바꿈 무시 토글 + 이전/다음 변경 + 파일 열기
             .child(
                 div()
                     .flex_shrink_0()
@@ -2099,8 +1982,6 @@ impl EditorWorkspace {
             })
     }
 
-    /// 비교 탭 상단 "바뀐 함수" 칩 막대 (docs/stage4-contract.md 4장 9번).
-    /// 칩을 누르면 그 함수로 이동하고, 우클릭 또는 돋보기 버튼으로 그 함수의 참조를 찾는다.
     fn diff_changed_symbols_strip(&self, tab: &DiffTab, cx: &mut Context<Self>) -> Option<Div> {
         if tab.changed_symbols.is_empty() {
             return None;
@@ -2850,8 +2731,6 @@ impl Render for EditorWorkspace {
     }
 }
 
-/// 파일 확장자에 따른 Rider 계열 파일 종류 아이콘과 색을 돌려준다.
-/// 헤더(`.h`/`.hpp` 등)는 보라, 소스(`.cpp`/`.c` 등)는 파랑, 그 외는 흐린 회색.
 pub fn file_type_icon(path: &Path) -> (IconName, u32) {
     let ext = path
         .extension()
@@ -2866,7 +2745,6 @@ pub fn file_type_icon(path: &Path) -> (IconName, u32) {
     }
 }
 
-/// 편집기 상태(`EditorState`)를 Rider 설정(들여쓰기 안내선, 검색, `#include` 접기 포함 하이라이터, 접힘 상자)으로 초기화한다.
 fn build_configured_editor(
     lang: &'static str,
     folding: bool,
@@ -2913,7 +2791,6 @@ fn build_configured_editor(
                     .collect();
                 state.apply_highlighter_fold_candidates(candidates, cx);
                 for &(start, end_excl) in include_groups {
-                    // 이동 대상 줄이 이 `#include` 묶음 안이면 펼친 채로 둔다.
                     let contains_target =
                         target_row_0.is_some_and(|row| row >= start && row < end_excl);
                     if !contains_target {
@@ -2926,7 +2803,6 @@ fn build_configured_editor(
     })
 }
 
-/// 편집기 위에 포인터를 통과시키며 120열 오른쪽 여백선과 함수 정의 사이 1px 가로 구분선을 그린다.
 fn editor_guides_overlay(
     editor: Entity<EditorState>,
     separator_rows: Vec<usize>,
@@ -2935,14 +2811,12 @@ fn editor_guides_overlay(
         |_, _, _| {},
         move |_bounds, (), window, cx| {
             let state = editor.read(cx);
-            // 첫 레이아웃 전에는 좌표가 아직 준비되지 않았다.
             if state.text_bounds().is_none() {
                 return;
             }
             let Some(text_origin_x) = state.text_origin_offset() else {
                 return;
             };
-            // `text_bounds()`는 가로 스크롤 오프셋이 이미 더해진 값이라, 스크롤되지 않은 뷰포트 경계(`input_bounds()`)를 기준으로 계산한다.
             let viewport = state.input_bounds();
             let content_left = viewport.origin.x + text_origin_x;
             let content_right = viewport.right();
@@ -2951,7 +2825,6 @@ fn editor_guides_overlay(
             }
             let rule_color: Hsla = rgb(EDITOR_RULE).into();
 
-            // 1. 오른쪽 여백선 (120열, 1px #4D4D4D)
             let run = TextRun {
                 len: 1,
                 font: Font {
@@ -2983,7 +2856,6 @@ fn editor_guides_overlay(
                 }
             }
 
-            // 2. 함수 구분선 (함수 정의 시작 줄 위쪽 1px #4D4D4D 가로줄)
             let line_width = content_right - content_left;
             for &row in &separator_rows {
                 if let Some(row_b) = state.row_bounds(row) {
@@ -3002,8 +2874,6 @@ fn editor_guides_overlay(
     .inset_0()
 }
 
-/// 엔진 `outline` 결과에서 함수 구분선(`1px #4D4D4D`)을 그릴 0-based 줄 목록을 뽑는다.
-/// 첫 번째 함수·메서드 정의를 제외한 이후 함수·메서드 정의들의 시작 줄 위에 구분선을 둔다.
 pub fn compute_function_separator_rows(outline: &[OutlineItem]) -> Vec<usize> {
     let mut rows: Vec<usize> = outline
         .iter()
@@ -3020,7 +2890,6 @@ pub fn compute_function_separator_rows(outline: &[OutlineItem]) -> Vec<usize> {
     if rows.len() <= 1 {
         return Vec::new();
     }
-    // 함수와 함수 사이(두 번째 함수 정의부터)에 가로줄을 그린다.
     rows.split_off(1)
 }
 
@@ -3028,7 +2897,6 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// 커서 아래 강조 대상으로 삼을 식별자인지 확인한다 (길이 2 이상, 숫자 시작·C++ 기본 키워드 제외).
 pub fn is_highlightable_identifier(word: &str) -> bool {
     let bytes = word.as_bytes();
     if bytes.len() < 2 {
@@ -3107,7 +2975,6 @@ pub fn is_highlightable_identifier(word: &str) -> bool {
     )
 }
 
-/// `text`의 바이트 오프셋 `offset`에 걸친 C++ 식별자를 돌려준다.
 pub fn identifier_at_offset(text: &str, offset: usize) -> Option<&str> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
@@ -3132,7 +2999,6 @@ pub fn identifier_at_offset(text: &str, offset: usize) -> Option<&str> {
     is_highlightable_identifier(word).then_some(word)
 }
 
-/// `text`에서 단어 경계가 일치하는 `word`의 모든 UTF-8 바이트 범위를 최대 `max_matches`개까지 찾는다.
 pub fn find_word_occurrences(text: &str, word: &str, max_matches: usize) -> Vec<Range<usize>> {
     if word.is_empty() || max_matches == 0 {
         return Vec::new();
@@ -3157,7 +3023,6 @@ pub fn find_word_occurrences(text: &str, word: &str, max_matches: usize) -> Vec<
     out
 }
 
-/// `text`에서 검색어 `query`와 일치하는 모든 UTF-8 바이트 범위를 찾는다 (찾은 글자 `#636668` 강조용).
 pub fn find_substring_matches(
     text: &str,
     query: &str,
@@ -3181,7 +3046,6 @@ pub fn find_substring_matches(
         }
         return out;
     }
-    // 대소문자 무시 검색은 ASCII 검색어에 대해 원본 UTF-8 바이트 인덱스를 정확히 유지한다.
     if query.is_ascii() {
         let qbytes = query.as_bytes();
         let bytes = text.as_bytes();
@@ -3276,7 +3140,6 @@ fn diff_toggle_button(
         .child(label)
 }
 
-/// 수식 키가 전혀 눌리지 않은 순수 마우스 가운데 버튼 클릭인지 판정한다.
 fn is_plain_middle_click(modifiers: &Modifiers) -> bool {
     !modifiers.control
         && !modifiers.alt
@@ -3285,15 +3148,10 @@ fn is_plain_middle_click(modifiers: &Modifiers) -> bool {
         && !modifiers.function
 }
 
-/// 마우스 누름·뗌 좌표가 단순 클릭으로 인정할 허용 거리(4px 미만) 안인지 판정한다.
 fn is_click_within_tolerance(down: Point<Pixels>, up: Point<Pixels>) -> bool {
     (up.x - down.x).abs() < px(4.) && (up.y - down.y).abs() < px(4.)
 }
 
-/// 대상 줄(`display_row`)이 화면 위쪽 1/3 부근에 오도록 세로 스크롤 오프셋(`<= 0.0`)을 계산한다.
-///
-/// 이미 현재 화면의 편안한 영역(위 15% ~ 아래 75%) 안에 들어 있고 강제 재정렬(`force_recenter`)이
-/// 아니면 불필요한 스크롤 점프를 피하기 위해 `None`을 돌려준다.
 pub fn compute_target_scroll_y(
     display_row: usize,
     line_height: f64,
@@ -3316,8 +3174,6 @@ pub fn compute_target_scroll_y(
     Some(-desired_top)
 }
 
-/// 에디터의 세로 스크롤을 대상 0-based 버퍼 줄(`row`) 기준 화면 위쪽 1/3에 맞춘다.
-/// 레이아웃 정보가 아직 준비되지 않았으면 `false`를 돌려준다.
 fn recenter_editor_row(
     state: &mut EditorState,
     row: usize,
@@ -3343,10 +3199,6 @@ fn recenter_editor_row(
     true
 }
 
-/// 에디터 커서와 스크롤을 1-based `line`, 0-based UTF-8 바이트 `col_bytes`로 옮긴다.
-///
-/// 이동한 줄이 화면 맨 아래에 걸리지 않고 위쪽 1/3 부근에 오도록 스크롤을 맞춘다
-/// (새로 연 탭은 첫 레이아웃이 끝난 다음 프레임에 한 번 더 맞춘다).
 fn jump_to_location(
     editor: &Entity<EditorState>,
     line: usize,
@@ -3393,12 +3245,10 @@ fn jump_to_location(
     }
 }
 
-/// unified diff 패치에 실제 변경 덩어리(`@@ ... @@`)가 있는지 확인한다.
 pub fn patch_has_hunks(patch: &str) -> bool {
     patch.lines().any(|line| line.starts_with("@@ "))
 }
 
-/// `@@` 변경 덩어리가 없는 패치의 안내 사유를 분류한다.
 pub fn classify_hunkless_patch(
     status: ChangeStatus,
     old_path: Option<&Path>,
@@ -3420,8 +3270,6 @@ pub fn classify_hunkless_patch(
     }
 }
 
-/// unified diff 패치를 `DiffFile` 목록으로 해석하고, C++ 계열 파일(`.h`/`.inl`/`.ipp` 포함)은
-/// Visual Assist `"cpp"` 강조 언어로 지정한다.
 pub fn parse_diff_files(patch: &str, fallback_path: &Path) -> Result<Vec<DiffFile>, String> {
     let parsed = DiffFile::parse(patch).map_err(|e| format!("비교 내용 해석 실패: {e}"))?;
     let files = parsed
@@ -3442,7 +3290,6 @@ pub fn parse_diff_files(patch: &str, fallback_path: &Path) -> Result<Vec<DiffFil
     Ok(files)
 }
 
-/// 비교 화면에서 클릭한 위치(`Original` 또는 `Modified`)에 대응하는 현재 파일의 1-based 줄 번호를 구한다.
 pub fn resolve_editor_line(files: &[DiffFile], position: &DiffLinePosition) -> usize {
     if position.side() == DiffSide::Modified {
         return position.line().max(1);
@@ -3470,8 +3317,6 @@ pub fn resolve_editor_line(files: &[DiffFile], position: &DiffLinePosition) -> u
     last_modified.unwrap_or_else(|| position.line()).max(1)
 }
 
-/// 확장자에서 에디터 강조 언어 이름을 결정한다.
-/// 게임 서버 C++ 헤더(`.h`, `.inl`, `.ipp`)도 모두 `"cpp"`로 연다.
 pub fn language_for_path(path: &Path) -> &'static str {
     let ext = path
         .extension()
@@ -3566,11 +3411,9 @@ mod tests {
         assert_eq!(files[0].additions(), 2);
         assert_eq!(files[0].deletions(), 1);
 
-        // Modified 쪽 줄 클릭 → 그대로 21행
         let mod_pos = DiffLinePosition::new("src/net/PacketHandler.h", DiffSide::Modified, 21);
         assert_eq!(resolve_editor_line(&files, &mod_pos), 21);
 
-        // Original 쪽 삭제된 11행 클릭 → 대체된 Modified 21행으로 매핑
         let orig_pos = DiffLinePosition::new("src/net/PacketHandler.h", DiffSide::Original, 11);
         assert_eq!(resolve_editor_line(&files, &orig_pos), 21);
     }
@@ -3700,8 +3543,6 @@ mod tests {
         }
     }
 
-    /// 2단계 엔진(`ReviewRepo`, `buildfiles::check`)과 화면(`parse_diff_files`, `issues_for_change`,
-    /// `resolve_editor_line`, 공백 무시, 검토 완료)을 `samples/game-server` 임시 복사본으로 통합 확인한다.
     #[test]
     fn stage2_end_to_end_review_diff_and_buildfiles_on_temp_sample() {
         let sample_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3721,31 +3562,26 @@ mod tests {
         let project = Project::open(&tmp).expect("임시 샘플 프로젝트 열기 실패");
         let repo = ReviewRepo::open(&project).expect("ReviewRepo 초기화 실패");
 
-        // 처음 기준점 직후에는 바뀐 파일과 빌드 경고가 없어야 한다.
         let initial = repo.changes().unwrap();
         assert!(initial.files.is_empty());
         assert!(buildfiles::check(&project, &initial).is_empty());
 
-        // 1) CP949 파일 수정 (한글 주석 추가)
         let cp949_path = project.root().join("src/legacy/OldItem.cpp");
         let mut decoded = text::load(&cp949_path).unwrap();
         decoded.text.push_str("// 2단계 검토 테스트 한글\n");
         text::save(&cp949_path, &decoded.text, &decoded.format).unwrap();
 
-        // 2) 공백만 바꾼 파일
         let ws_path = project.root().join("src/net/PacketHandler.h");
         let ws_orig = text::load(&ws_path).unwrap();
         let ws_modified = ws_orig.text.replace("class ", "class   ");
         text::save(&ws_path, &ws_modified, &ws_orig.format).unwrap();
 
-        // 3) 빌드 파일에 등록하지 않은 새 C++ 파일 추가
         let new_cpp = project.root().join("src/game/QuestSystem.cpp");
         std::fs::write(&new_cpp, "void UpdateQuest() {}\n").unwrap();
 
         let changes = repo.changes().unwrap();
         assert_eq!(changes.files.len(), 3);
 
-        // 빌드 파일 짝 검사 경고 확인 및 변경 항목 매칭 확인
         let issues = buildfiles::check(&project, &changes);
         assert!(
             issues
@@ -3768,7 +3604,6 @@ mod tests {
         assert_eq!(added_change.status, ChangeStatus::Added);
         assert!(!issues_for_change(added_change, &issues).is_empty());
 
-        // CP949 패치 → DiffFile 파싱 → Visual Assist C++ 언어 지정 & 한글 보존 확인
         let cp949_change = changes
             .files
             .iter()
@@ -3785,7 +3620,6 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].language().as_ref(), "cpp");
 
-        // 공백만 바꾼 파일: ignore_whitespace=true면 @@ 없음 → WhitespaceOrEolOnly 안내
         let ws_change = changes
             .files
             .iter()
@@ -3808,7 +3642,6 @@ mod tests {
             HunklessDiffReason::WhitespaceOrEolOnly
         );
 
-        // ignore_whitespace=false로 끄면 @@ 패치가 나타나고 `.h`도 `"cpp"` 강조
         let ws_patch_shown = repo
             .file_patch(
                 &changes,
@@ -3823,16 +3656,12 @@ mod tests {
         let ws_parsed = parse_diff_files(&ws_patch_shown.patch, &ws_change.path).unwrap();
         assert_eq!(ws_parsed[0].language().as_ref(), "cpp");
 
-        // 검토 완료 → 목록과 경고 모두 비워짐
         repo.mark_reviewed().unwrap();
         let after = repo.changes().unwrap();
         assert!(after.files.is_empty());
         assert!(buildfiles::check(&project, &after).is_empty());
     }
 
-    /// 4단계 엔진(`SymbolIndex`, `MacroRules`, `counterparts`)과 화면 판정·묶음 로직
-    /// (`resolve_goto_decision`, `group_usages`, `group_incoming_calls`, `active_outline_index`,
-    /// `extract_changed_line_ranges`)을 `samples/game-server` 임시 복사본으로 통합 확인한다.
     #[test]
     fn stage4_end_to_end_symbols_navigation_usages_macros_and_diff_chips_on_temp_sample() {
         use ide_core::symbols::{MacroRules, SymbolFilter, SymbolIndex, SymbolKind, counterparts};
@@ -3870,7 +3699,6 @@ mod tests {
         let project = Project::open(&tmp).expect("임시 샘플 프로젝트 열기 실패");
         let file_index = project.scan_files();
 
-        // 1) 매크로 설정 없이 전체 색인 → `class GAME_API PacketHandler` 자동 인식
         let (rules, warns) = MacroRules::load(&project).unwrap();
         assert!(warns.is_empty());
         let index = SymbolIndex::new(&project, rules);
@@ -3889,7 +3717,6 @@ mod tests {
             "GAME_API 클래스 자동 인식 실패: {type_hits:?}"
         );
 
-        // 2) PacketHandler::OnLogin 안의 `Send(...)`에서 F12 → 단일 이동으로 PacketHandler::Send 정의
         let cpp_rel = PathBuf::from("src/net/PacketHandler.cpp");
         let h_rel = PathBuf::from("src/net/PacketHandler.h");
         let cpp_text = text::load(&project.root().join(&cpp_rel)).unwrap().text;
@@ -3910,7 +3737,6 @@ mod tests {
             "src/net/PacketHandler.cpp"
         );
 
-        // 3) PacketHandler::Send 참조 찾기 + 호출하는 곳 묶음 (`session_.Send` 제외)
         let usages = index.usages_of(&send_def);
         assert!(
             usages.hidden_other_class >= 1,
@@ -3925,7 +3751,6 @@ mod tests {
         assert!(caller_names.contains(&"PacketHandler::OnLogin"));
         assert!(caller_names.contains(&"PacketHandler::OnChat"));
 
-        // 4) 정의↔선언 오가기 및 클래스 정의 위 → lookup.here로 참조 찾기 전환
         let (on_login_line, on_login_col) =
             find_pos(&cpp_text, "void PacketHandler::OnLogin", "OnLogin");
         let lk_def = index
@@ -3949,7 +3774,6 @@ mod tests {
             other => panic!("클래스 정의 위에서는 here로 참조 찾기 전환이어야 함: {other:?}"),
         }
 
-        // 5) 지역 변수(SymbolKind::Local) 정의 이동 & 선언 위 참조 찾기
         let (local_use_line, local_use_col) = find_pos(&cpp_text, "result.playerId =", "result");
         let lk_local = index
             .lookup(&cpp_rel, &cpp_text, local_use_line, local_use_col)
@@ -3962,7 +3786,6 @@ mod tests {
         let local_usages = index.usages_of(&local_sym);
         assert!(local_usages.items.len() >= 4);
 
-        // 6) `.ide/macros.txt` 생성 → `DECLARE_PACKET(struct 1)` + `END_PACKET()` 저장 → 재색인 → `CS_Login` F12
         let macros_path = MacroRules::ensure_file(&project).unwrap();
         assert!(macros_path.exists());
         let mut macro_text = std::fs::read_to_string(&macros_path).unwrap();
@@ -3987,14 +3810,12 @@ mod tests {
         assert_eq!(normalize_rel_path(&pkt_sym.path), "src/net/Packets.h");
         assert!(pkt_sym.from_macro);
 
-        // 7) 구조(outline) + 활성 커서 항목 강조
         let outline = index.outline(&h_rel, &h_text);
         assert!(outline.iter().any(|i| i.symbol.name == "PacketHandler"));
         let (decl_login_line, _) = find_pos(&h_text, "void OnLogin", "OnLogin");
         let active_ix = active_outline_index(&outline, decl_login_line).unwrap();
         assert_eq!(outline[active_ix].symbol.name, "OnLogin");
 
-        // 8) 헤더↔소스 전환
         let h_pairs = counterparts(&file_index, &h_rel);
         assert_eq!(
             h_pairs.first().map(|p| normalize_rel_path(p)).as_deref(),
@@ -4006,7 +3827,6 @@ mod tests {
             Some("src/net/PacketHandler.h")
         );
 
-        // 9) 비교 탭 "바뀐 함수" 칩 파이프라인 (ReviewRepo 패치 → extract_changed_line_ranges → symbols_in_lines)
         let repo = ReviewRepo::open(&project).unwrap();
         let loaded = text::load(&project.root().join(&cpp_rel)).unwrap();
         let edited = loaded.text.replace(
@@ -4036,30 +3856,23 @@ mod tests {
     fn computes_top_third_scroll_y_for_jumped_lines() {
         use super::compute_target_scroll_y;
 
-        // 줄 높이 20px, 화면 높이 600px (30줄), 현재 맨 위(scroll_y = 0)
-        // 이미 안전 구간(상단 15%~85%, 즉 90px~510px) 안인 10번 행(200px)이면 이동 안 함
         assert_eq!(compute_target_scroll_y(10, 20.0, 600.0, 0.0, false), None);
 
-        // force_recenter=true(새 파일 열기 직후)이면 안전 구간 안이어도 상단 1/3(200px)에 맞춤
-        // 10번 행(200px) → desired_top = 0 → scroll_y = 0.0
         assert_eq!(
             compute_target_scroll_y(10, 20.0, 600.0, 0.0, true),
             Some(0.0)
         );
 
-        // 화면 밖 50번 행(1000px)으로 점프 → desired_top = 1000 - 200 = 800 → scroll_y = -800.0
         assert_eq!(
             compute_target_scroll_y(50, 20.0, 600.0, 0.0, false),
             Some(-800.0)
         );
 
-        // 맨 아래 가장자리 근처(28번 행 = 560px > 510px)여도 상단 1/3으로 재배치
         assert_eq!(
             compute_target_scroll_y(28, 20.0, 600.0, 0.0, false),
             Some(-360.0)
         );
 
-        // 파일 맨 위쪽(2번 행 = 40px)으로 점프하면 음수가 되지 않고 0.0으로 클램프
         assert_eq!(
             compute_target_scroll_y(2, 20.0, 600.0, -500.0, false),
             Some(0.0)
@@ -4097,13 +3910,10 @@ mod tests {
         use super::{find_word_occurrences, identifier_at_offset};
 
         let code = "void Session::Send(int id) { session_id = id; Send(id); }";
-        // "Send" 위 커서
         let send_at = code.find("Send").unwrap();
         assert_eq!(identifier_at_offset(code, send_at), Some("Send"));
         assert_eq!(identifier_at_offset(code, send_at + 4), Some("Send"));
-        // 키워드 "void", "int"는 강조 대상에서 제외
         assert_eq!(identifier_at_offset(code, 0), None);
-        // "id"는 단어 경계 일치만 잡히고 "session_id" 안에는 안 걸린다.
         let id_ranges = find_word_occurrences(code, "id", 100);
         assert_eq!(id_ranges.len(), 3);
         for r in &id_ranges {
@@ -4136,10 +3946,10 @@ mod tests {
 
         let syms = vec![
             mk("Session", SymbolKind::Class, true, 5),
-            mk("Init", SymbolKind::Method, false, 7), // 선언은 제외
-            mk("Init", SymbolKind::Method, true, 12), // 첫 메서드 정의 (위엔 구분선 없음)
-            mk("Send", SymbolKind::Method, true, 25), // 두 번째 메서드 정의 → row 24
-            mk("Close", SymbolKind::Function, true, 40), // 세 번째 함수 정의 → row 39
+            mk("Init", SymbolKind::Method, false, 7),
+            mk("Init", SymbolKind::Method, true, 12),
+            mk("Send", SymbolKind::Method, true, 25),
+            mk("Close", SymbolKind::Function, true, 40),
         ];
         assert_eq!(compute_function_separator_rows(&syms), vec![24, 39]);
     }

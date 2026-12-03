@@ -1,8 +1,3 @@
-//! 왼쪽 "구조" 도구 창 (`Entity<StructurePanel>`, `⌥⌘T` / `Ctrl+Alt+T`).
-//!
-//! 현재 열린 C/C++ 파일의 심볼 계층(`SymbolIndex::outline`)을 들여쓰기 목록으로 보여 주고,
-//! 현재 커서가 속한 가장 안쪽 심볼을 강조한다 (docs/stage4-contract.md 4장 4번).
-
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -15,13 +10,9 @@ use crate::keymap::{self, ShortcutId};
 use crate::symbols_ui::{active_outline_index, symbol_kind_visual};
 use crate::theme::*;
 
-/// 구조 도구 창에서 워크벤치로 알리는 이벤트.
 pub enum StructurePanelEvent {
-    /// 심볼 항목을 눌러 해당 파일·줄·열로 이동.
     JumpTo { path: PathBuf, line: u32, col: u32 },
-    /// 심볼의 참조 찾기 실행 (우클릭 또는 참조 버튼).
     FindUsages(Symbol),
-    /// 매크로 무시 목록(`.ide/macros.txt`) 열기.
     OpenMacroRules,
 }
 
@@ -38,7 +29,6 @@ enum StructureState {
     },
 }
 
-/// 왼쪽 "구조" 도구 창 독립 엔티티.
 pub struct StructurePanel {
     state: StructureState,
     items: Vec<OutlineItem>,
@@ -128,7 +118,6 @@ impl StructurePanel {
         cx.notify();
     }
 
-    /// 커서만 움직였을 때는 파싱 없이 강조 항목만 즉시 갱신한다.
     pub fn set_cursor_line(&mut self, line: u32, cx: &mut Context<Self>) {
         if self.cursor_line != line {
             self.cursor_line = line;
@@ -136,7 +125,6 @@ impl StructurePanel {
         }
     }
 
-    /// 현재 표시 중인 파일의 구조 항목 목록 (파일 멤버 팝업 재사용용).
     pub fn current_items_for(&self, file_path: &std::path::Path) -> Option<&[OutlineItem]> {
         match &self.state {
             StructureState::Ready { file_path: p, .. } if p == file_path && !self.loading => {

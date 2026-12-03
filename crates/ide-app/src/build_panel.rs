@@ -1,12 +1,3 @@
-//! 하단 "빌드" 도구 창 (`Entity<BuildPanel>`, `⌥0` / `Alt+0`).
-//!
-//! - 위쪽에 빌드 결과 요약(진행 중 경과 시간 / 성공·실패·취소, 오류·경고 수, 걸린 시간)과
-//!   도구 집합 지정 해제·멈춤·다시 빌드 버튼을 둔다.
-//! - 아래쪽 두 탭:
-//!   - `"문제"`: 파일별로 묶은 오류·경고(오류 있는 파일·오류 항목 먼저).
-//!   - `"출력"`: MSBuild 원문을 `uniform_list`로 가상 렌더링해 수천 줄에서도 멈추지 않는다.
-//! - 항목 클릭 또는 `↑↓` + `Enter`로 해당 파일·줄·열로 이동한다.
-
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -22,17 +13,14 @@ use crate::editor::file_type_icon;
 use crate::keymap::{self, ShortcutId};
 use crate::theme::{self, *};
 
-/// 빌드 출력 원문 보관 상한 (메모리 보호용).
 const MAX_OUTPUT_LINES: usize = 30_000;
 
-/// 빌드 창 하단 탭.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildTab {
     Problems,
     Output,
 }
 
-/// 빌드 실행 상태.
 #[derive(Debug, Clone)]
 pub enum BuildRunState {
     Idle,
@@ -46,49 +34,35 @@ pub enum BuildRunState {
     },
 }
 
-/// 도구 집합 없음 / Visual Studio 없음 안내 배너.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildSetupBanner {
-    /// Visual Studio / Build Tools를 찾지 못함.
     NoVisualStudio,
-    /// 프로젝트가 요구하는 플랫폼 도구 집합이 PC에 없음.
     MissingToolsets {
         missing: Vec<String>,
         available: Vec<String>,
     },
 }
 
-/// 파일별로 묶은 진단 그룹 (`"문제"` 탭 표시 단위).
 #[derive(Debug, Clone)]
 pub struct DiagnosticFileGroup {
-    /// 정규화된 상대/절대 경로 (`None`이면 링커·솔루션 수준 오류).
     pub key: String,
     pub path: Option<PathBuf>,
     pub display_name: String,
     pub parent_dir: String,
     pub error_count: usize,
     pub warning_count: usize,
-    /// 원본 `diagnostics` 벡터의 인덱스 목록 (오류 → 경고 → 참고, 줄·열 순).
     pub diag_indices: Vec<usize>,
 }
 
-/// 빌드 도구 창에서 워크벤치로 알리는 이벤트.
 pub enum BuildPanelEvent {
-    /// 오류·경고 항목을 눌러 해당 파일·줄·열로 이동 (`line`은 1-based, `col`은 1-based 또는 None).
     JumpTo { path: PathBuf, line: u32, col: u32 },
-    /// `[v145로 빌드]` 선택 → `.ide/build.json`에 저장하고 보류된 빌드 즉시 실행.
     AcceptToolsetOverride(String),
-    /// 저장된 도구 집합 지정을 초기화(`.ide/build.json`에서 제거).
     ClearToolsetOverride,
-    /// 빌드 창 안의 `[빌드]` 버튼 클릭.
     TriggerBuild,
-    /// 빌드 창 안의 `[멈춤]` 버튼 클릭.
     CancelBuild,
-    /// 빌드 설정 파일(`.ide/build.json`)을 편집기로 열기.
     OpenBuildSettings,
 }
 
-/// 진단 목록을 파일별로 묶고, 오류가 있는 파일·오류 항목을 앞쪽에 정렬한다.
 pub fn group_diagnostics_by_file(diagnostics: &[Diagnostic]) -> Vec<DiagnosticFileGroup> {
     let mut by_key: BTreeMap<String, (Option<PathBuf>, Vec<usize>)> = BTreeMap::new();
     for (idx, diag) in diagnostics.iter().enumerate() {
@@ -143,7 +117,6 @@ pub fn group_diagnostics_by_file(diagnostics: &[Diagnostic]) -> Vec<DiagnosticFi
         })
         .collect();
 
-    // 오류가 있는 파일을 먼저, 그 안에서 경로 없는 프로젝트/링커 오류 먼저, 다음 이름순.
     groups.sort_by(|a, b| {
         let a_has_err = a.error_count > 0;
         let b_has_err = b.error_count > 0;
@@ -156,8 +129,6 @@ pub fn group_diagnostics_by_file(diagnostics: &[Diagnostic]) -> Vec<DiagnosticFi
     groups
 }
 
-/// 다음/이전 오류 이동(`⌥PageDown` / `⌥PageUp`)에 사용할 진단 인덱스 순서.
-/// 파일 경로가 있는 오류가 하나 이상이면 오류만 순회하고, 오류가 없으면 경고·참고까지 순회한다.
 pub fn navigable_diagnostic_indices(diagnostics: &[Diagnostic]) -> Vec<usize> {
     let groups = group_diagnostics_by_file(diagnostics);
     let mut errors = Vec::new();
@@ -177,7 +148,6 @@ pub fn navigable_diagnostic_indices(diagnostics: &[Diagnostic]) -> Vec<usize> {
     if !errors.is_empty() { errors } else { others }
 }
 
-/// 소요 시간을 한국어 요약(`"0.8초"`, `"12초"`, `"1분 15초"`)으로 바꾼다.
 pub fn format_duration_korean(dur: Duration) -> String {
     let secs = dur.as_secs();
     if secs >= 60 {
@@ -211,7 +181,6 @@ fn severity_visual(s: Severity) -> (IconName, u32) {
     }
 }
 
-/// 출력 줄 색을 가볍게 판별한다 (원문 파싱 없이 키워드만 확인).
 fn output_line_color(line: &str) -> u32 {
     if line.starts_with("> ") {
         return LINK;
@@ -230,7 +199,6 @@ fn output_line_color(line: &str) -> u32 {
     }
 }
 
-/// 하단 "빌드" 도구 창 독립 엔티티.
 pub struct BuildPanel {
     focus_handle: FocusHandle,
     problems_scroll: ScrollHandle,
@@ -239,24 +207,16 @@ pub struct BuildPanel {
     active_tab: BuildTab,
     run_state: BuildRunState,
     diagnostics: Vec<Diagnostic>,
-    /// 빌드 중 실시간 집계(끝나기 전에도 헤더·상태바에 즉시 표시).
     live_errors: usize,
     live_warnings: usize,
     output_lines: Vec<String>,
-    /// 출력이 잘렸는지 여부(`MAX_OUTPUT_LINES` 초과).
     output_truncated: bool,
     follow_output: bool,
-    /// 현재 적용 중인 도구 집합 지정 (예: `Some("v145")`).
     toolset_override: Option<String>,
-    /// 도구 집합 없음 / VS 없음 안내 배너.
     setup_banner: Option<BuildSetupBanner>,
-    /// `[설치 방법]` 펼침 여부.
     show_install_guide: bool,
-    /// 빌드 실행 전/후 안내 문구 (`(오류 여부, 메시지)`).
     notice: Option<(bool, String)>,
-    /// 접혀 있는 파일 그룹 키 집합.
     collapsed_files: HashSet<String>,
-    /// 현재 키보드/클릭으로 선택(하이라이트)된 `diagnostics` 인덱스.
     selected_diag: Option<usize>,
 }
 
@@ -301,7 +261,6 @@ impl BuildPanel {
         }
     }
 
-    /// 상태바 오른쪽에 보여 줄 짧은 빌드 요약 `(강조 색, 문구)`를 돌려준다.
     pub fn status_bar_summary(&self) -> Option<(u32, String)> {
         match &self.run_state {
             BuildRunState::Idle => None,
@@ -384,7 +343,6 @@ impl BuildPanel {
         cx.notify();
     }
 
-    /// 새 빌드 시작 시 상태를 초기화한다.
     pub fn begin_build(&mut self, label: String, command_preview: String, cx: &mut Context<Self>) {
         self.run_state = BuildRunState::Running {
             label,
@@ -407,7 +365,6 @@ impl BuildPanel {
         cx.notify();
     }
 
-    /// 50ms 단위로 묶어 도착한 빌드 출력 줄과 진단을 한 번에 반영한다.
     pub fn push_batch(
         &mut self,
         lines: Vec<String>,
@@ -438,7 +395,6 @@ impl BuildPanel {
         cx.notify();
     }
 
-    /// 빌드 종료 결과를 반영한다. 오류나 경고가 있으면 자동으로 `"문제"` 탭을 보여 준다.
     pub fn finish_build(&mut self, outcome: BuildOutcome, cx: &mut Context<Self>) {
         let label = match &self.run_state {
             BuildRunState::Running { label, .. } => label.clone(),
@@ -446,7 +402,6 @@ impl BuildPanel {
         };
         self.live_errors = outcome.errors;
         self.live_warnings = outcome.warnings;
-        // "빌드를 멈추는 중…" 등 진행 중 안내 띠를 종료 시 비운다 (실패 직후 set_notice로 넣는 오류는 유지).
         self.notice = None;
         let show_problems = !self.diagnostics.is_empty() || !outcome.success;
         self.run_state = BuildRunState::Finished { label, outcome };
@@ -456,7 +411,6 @@ impl BuildPanel {
         cx.notify();
     }
 
-    /// `⌥PageDown` / `⌥PageUp`으로 다음/이전 빌드 오류를 선택하고 반환한다.
     pub fn step_error(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<Diagnostic> {
         let nav = navigable_diagnostic_indices(&self.diagnostics);
         if nav.is_empty() {
@@ -493,13 +447,11 @@ impl BuildPanel {
         Some(diag)
     }
 
-    /// 현재 펼쳐져 있는 `"문제"` 목록의 평탄한 진단 인덱스 목록.
     fn visible_problem_indices(&self) -> Vec<(usize, usize)> {
         let groups = group_diagnostics_by_file(&self.diagnostics);
         let mut flat = Vec::new();
         let mut child_ix = 0usize;
         for group in groups {
-            // 파일 그룹 헤더가 직계 자식 1개 차지
             child_ix += 1;
             if !self.collapsed_files.contains(&group.key) {
                 for idx in group.diag_indices {
@@ -556,7 +508,6 @@ impl BuildPanel {
             return;
         };
         let line = diag.line.unwrap_or(1).max(1);
-        // `Diagnostic::col`은 1-based, 에디터 이동은 0-based UTF-8 열.
         let col = diag.col.unwrap_or(1).saturating_sub(1);
         cx.emit(BuildPanelEvent::JumpTo { path, line, col });
     }
@@ -837,7 +788,6 @@ impl BuildPanel {
                         "프로젝트는 {missing_str}을(를) 쓰는데 이 PC에는 {avail_str}만 있어요."
                     )
                 };
-                // `available`은 최신 도구 집합 순으로 정렬되어 들어온다.
                 let ordered_avail = available.clone();
 
                 Some(
@@ -1476,14 +1426,12 @@ mod tests {
         ];
 
         let groups = group_diagnostics_by_file(&diags);
-        // 오류가 있는 그룹(링커, src/Z.cpp)이 경고만 있는 src/A.cpp보다 먼저 나온다.
         assert_eq!(groups.len(), 3);
         assert_eq!(groups[0].display_name, "(프로젝트 / 링커)");
         assert_eq!(groups[1].key, "src/Z.cpp");
-        assert_eq!(groups[1].diag_indices, vec![1, 2]); // 같은 파일 안에서도 오류(1)가 경고(2)보다 먼저
+        assert_eq!(groups[1].diag_indices, vec![1, 2]);
         assert_eq!(groups[2].key, "src/A.cpp");
 
-        // 다음/이전 오류 이동은 경로가 있는 오류만 먼저 순회한다.
         assert_eq!(navigable_diagnostic_indices(&diags), vec![1]);
 
         assert_eq!(format_duration_korean(Duration::from_millis(900)), "0.9초");

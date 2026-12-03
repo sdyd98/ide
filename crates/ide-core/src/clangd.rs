@@ -1,12 +1,3 @@
-//! clangd 연결 — 6단계, `docs/stage6-contract.md` 3-2, 3-3.
-//!
-//! - 찾기·받기: [`find`], [`download`], 설정 [`ClangdSettings`].
-//! - 실행·질문: [`Clangd`]. clangd를 자식 프로세스로 띄우고 LSP(JSON-RPC, 표준 입출력)로 묻는다.
-//!   답은 4단계 모양(`Lookup`, `Usages`)과 [`Calls`]로 바꿔 준다.
-//!
-//! 스레드: 프로세스마다 쓰기·읽기·오류 출력 스레드 하나씩. 이 스레드들은 `Weak`만 들고 있어서,
-//! 화면이 마지막 [`Clangd`]를 버리면 프로세스도 끝난다.
-
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -23,23 +14,16 @@ use crate::symbols::{
     describe_positions, is_cpp_file,
 };
 
-// ───────────────────────────── 설정 ─────────────────────────────
-
-/// 앱 데이터 폴더 안 설정 파일 이름.
 pub const SETTINGS_FILE: &str = "clangd.json";
 
-/// 앱 데이터의 `clangd.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClangdSettings {
-    /// 끄면 clangd를 띄우지 않는다. 기본 켬.
     pub disabled: bool,
-    /// 직접 고른 clangd 실행 파일.
     pub path: Option<PathBuf>,
 }
 
 impl ClangdSettings {
-    /// 없거나 깨졌으면 기본값 (블로킹, 작은 파일).
     pub fn load() -> ClangdSettings {
         crate::recent::app_data_dir()
             .and_then(|d| std::fs::read(d.join(SETTINGS_FILE)).ok())
@@ -56,21 +40,15 @@ impl ClangdSettings {
     }
 }
 
-// ───────────────────────────── 찾기·받기 ─────────────────────────────
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClangdBinary {
     pub path: PathBuf,
-    /// 예: "23.1.0".
     pub version: String,
 }
 
-/// 이보다 오래된 clangd는 쓰지 않는다 (UTF-8 위치, 호출 관계).
 pub const MIN_MAJOR: u32 = 15;
 
-/// "clangd 받기"로 받는 버전.
 pub const DOWNLOAD_VERSION: &str = "23.1.0";
-/// 받을 파일 크기 (MB, 안내 문구용).
 pub const DOWNLOAD_MB: u32 = 30;
 const DOWNLOAD_BYTES: u64 = 29_690_805;
 const DOWNLOAD_SHA256: &str = "23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810";
@@ -83,7 +61,6 @@ fn exe_name() -> &'static str {
     }
 }
 
-/// 설정한 경로 → 앱이 받아 둔 것 → `PATH` 순으로 찾는다 (블로킹, `--version`을 돌림).
 pub fn find(settings: &ClangdSettings) -> Option<ClangdBinary> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.extend(settings.path.clone());
@@ -120,7 +97,6 @@ fn probe(path: &Path) -> Option<ClangdBinary> {
     })
 }
 
-/// "clangd version 23.1.0 (...)", "Apple clangd version 21.0.0 (...)" → 버전.
 fn parse_version(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let i = line.find("clangd version ")?;
@@ -132,7 +108,6 @@ fn parse_version(text: &str) -> Option<String> {
     })
 }
 
-/// 이 OS에서 "clangd 받기"를 할 수 있는지 (Windows만).
 pub fn can_download() -> bool {
     cfg!(windows)
 }
@@ -149,8 +124,6 @@ fn downloaded_path() -> Option<PathBuf> {
     })
 }
 
-/// 공식 배포본(github.com/clangd/clangd)을 받아 앱 로컬 데이터에 푼다 (블로킹).
-/// `progress(받은 바이트, 전체 바이트)`. SHA-256이 다르면 지우고 Err. 시스템 `curl.exe`·`tar.exe`·`certutil`을 쓴다.
 pub fn download(mut progress: impl FnMut(u64, u64)) -> io::Result<ClangdBinary> {
     if !can_download() {
         return Err(io::Error::new(
@@ -212,7 +185,6 @@ pub fn download(mut progress: impl FnMut(u64, u64)) -> io::Result<ClangdBinary> 
     probe(&path).ok_or_else(|| io::Error::other("받은 clangd를 실행하지 못했어요"))
 }
 
-/// Windows `certutil -hashfile <파일> SHA256` 출력에서 64자리 16진수를 찾는다.
 fn sha256_of(path: &Path) -> io::Result<String> {
     let mut cmd = Command::new("certutil");
     cmd.arg("-hashfile").arg(path).arg("SHA256");
@@ -230,8 +202,6 @@ fn parse_certutil_hash(text: &str) -> Option<String> {
     })
 }
 
-// ───────────────────────────── 공개 타입 ─────────────────────────────
-
 #[derive(Debug, Clone)]
 pub struct ClangdConfig {
     pub binary: ClangdBinary,
@@ -241,52 +211,45 @@ pub struct ClangdConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClangdEvent {
-    /// initialize가 끝나 질문을 받을 수 있음.
     Ready,
-    /// 배경 색인 진행 (끝난 파일 수, 전체).
-    Indexing { done: u32, total: u32 },
-    /// 배경 색인 끝. 이제 참조·호출 관계가 프로젝트 전체를 본다.
+    Indexing {
+        done: u32,
+        total: u32,
+    },
     Indexed,
-    /// 연(또는 미리 연) 파일의 첫 분석이 끝남.
-    FileReady { path: PathBuf },
-    /// 못 찾은 include 이름들. 바뀔 때만 온다 (다 찾게 되면 빈 목록).
+    FileReady {
+        path: PathBuf,
+    },
     MissingIncludes {
         path: PathBuf,
         includes: Vec<String>,
     },
-    /// clangd가 죽음. 곧 다시 띄우거나(`restarting`) 포기했다.
-    Crashed { message: String, restarting: bool },
+    Crashed {
+        message: String,
+        restarting: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileState {
-    /// clangd가 모르는 파일 (안 열었음, C/C++ 아님).
     Unknown,
-    /// 여는 중 / 분석 중.
     Parsing,
-    /// 첫 분석 끝. 질문하면 바로 답한다.
     Ready,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClangdStatus {
     pub running: bool,
-    /// Ready 받음.
     pub ready: bool,
-    /// Indexed 받음.
     pub indexed: bool,
     pub progress: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AskError {
-    /// 아직 initialize 전, 또는 재시작 중.
     NotReady,
-    /// 기다리는 시간 안에 답이 없음 (질문은 취소됨).
     Timeout,
-    /// clangd가 오류로 답함.
     Failed(String),
-    /// 멈췄거나 끈 상태.
     Stopped,
 }
 
@@ -305,17 +268,13 @@ impl std::error::Error for AskError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallDir {
-    /// 부르는 곳 (이 함수를 부르는 함수들).
     Incoming,
-    /// 부르는 대상 (이 함수가 부르는 함수들).
     Outgoing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallEdge {
-    /// Incoming: 부르는 함수, Outgoing: 불리는 함수. 위치는 그 함수 이름.
     pub other: Symbol,
-    /// 호출 위치들. Incoming은 `other` 안, Outgoing은 대상 함수 안. kind = Call.
     pub sites: Vec<Usage>,
 }
 
@@ -323,27 +282,18 @@ pub struct CallEdge {
 pub struct Calls {
     pub target: Symbol,
     pub dir: CallDir,
-    /// Incoming은 파일·줄 순, Outgoing은 대상 함수 안 첫 호출 순.
     pub edges: Vec<CallEdge>,
 }
 
-// ───────────────────────────── 내부 상태 ─────────────────────────────
-
-/// 화면에 안 열린 채 미리 열어 두는 파일 수.
 const MAX_PREFETCH: usize = 8;
-/// clangd가 죽고 다시 띄우기까지.
 const RESTART_DELAY: Duration = Duration::from_secs(2);
-/// 이 시간 안에 이 횟수보다 많이 죽으면 포기한다.
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CRASHES: usize = 3;
-/// initialize 뒤 이 시간 안에 배경 색인이 시작하지 않으면 색인이 이미 다 돼 있다고 본다.
 const INDEX_START_GRACE: Duration = Duration::from_secs(5);
-/// clangd 배경 색인 진행 토큰.
 const INDEX_TOKEN: &str = "backgroundIndexProgress";
 
 type EventFn = Box<dyn FnMut(ClangdEvent) + Send>;
 
-/// clangd 연결. 복제해도 같은 프로세스를 가리킨다. 여러 스레드에서 같이 써도 된다.
 #[derive(Clone)]
 pub struct Clangd {
     inner: Arc<Inner>,
@@ -360,7 +310,6 @@ struct Inner {
 struct State {
     cdb_dir: PathBuf,
     proc: Option<Proc>,
-    /// 프로세스를 띄우거나 멈출 때마다 늘어난다. 옛 프로세스에서 늦게 온 것을 버린다.
     generation: u64,
     ready: bool,
     indexed: bool,
@@ -369,9 +318,7 @@ struct State {
     stopped: bool,
     gave_up: bool,
     next_id: i64,
-    /// 요청 번호 → 답 (아직이면 None).
     pending: HashMap<i64, Option<Result<Value, String>>>,
-    /// 연 파일 (절대 경로).
     docs: HashMap<PathBuf, Doc>,
     tick: u64,
     missing: HashMap<PathBuf, Vec<String>>,
@@ -381,7 +328,6 @@ struct State {
 struct Doc {
     version: i64,
     text: Arc<str>,
-    /// 화면 탭이 연 파일. false면 미리 연 파일.
     editor: bool,
     ready: bool,
     used: u64,
@@ -394,7 +340,6 @@ struct Proc {
 }
 
 impl Proc {
-    /// 표준 입력을 닫고 잠깐 기다린 뒤 그래도 살아 있으면 끝낸다. 프로세스가 남지 않는다.
     fn shutdown(self, grace: Duration) {
         let _ = self
             .tx
@@ -424,7 +369,6 @@ impl Drop for Inner {
             .unwrap_or_else(|e| e.into_inner())
             .proc
             .take();
-        // 화면 스레드에서 마지막 핸들을 버려도 멈추지 않게 따로 끝낸다.
         if let Some(p) = proc {
             std::thread::spawn(move || p.shutdown(Duration::from_millis(500)));
         }
@@ -478,7 +422,6 @@ impl State {
         );
     }
 
-    /// 미리 연 파일이 너무 많으면 오래 안 쓴 것부터 닫는다.
     fn evict_prefetched(&mut self) {
         loop {
             let prefetched: Vec<(&PathBuf, u64)> = self
@@ -509,8 +452,6 @@ impl State {
     }
 }
 
-/// compile_commands.json에서 디스크에 있는 첫 파일 (절대 경로). 생성 파일(`*.pb.cc` 등)은
-/// 아직 없을 수 있어 건너뛴다. 블로킹 (작은 파일 읽기).
 fn first_cdb_file(cdb_dir: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(cdb_dir.join("compile_commands.json")).ok()?;
     let entries: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
@@ -537,15 +478,11 @@ fn clangd_args(cdb_dir: &Path) -> Vec<String> {
     ]
 }
 
-// ───────────────────────────── 실행 ─────────────────────────────
-
 impl Clangd {
-    /// clangd를 띄우고 initialize를 보낸다. 바로 돌아온다. 이벤트는 엔진 스레드에서 `on_event`로 온다.
     pub fn start(
         cfg: ClangdConfig,
         on_event: impl FnMut(ClangdEvent) + Send + 'static,
     ) -> io::Result<Clangd> {
-        // 명령이 바뀐 파일의 지난 색인은 버린다 (clangd가 스스로 다시 색인하지 않음, `compdb::forget_index`).
         crate::compdb::forget_index(&cfg.cdb.dir, &cfg.cdb.stale_index);
         let clangd = Clangd {
             inner: Arc::new(Inner {
@@ -560,7 +497,6 @@ impl Clangd {
         Ok(clangd)
     }
 
-    /// 멈춘다. 프로세스가 남지 않는다. 이후 질문은 Stopped.
     pub fn stop(&self) {
         let proc = {
             let mut st = self.state();
@@ -578,7 +514,6 @@ impl Clangd {
         }
     }
 
-    /// 컴파일 명령을 다시 만든 뒤 부른다. clangd를 다시 띄우고 열린 파일을 다시 보낸다.
     pub fn restart(&self, cdb: CdbReport) {
         let old = {
             let mut st = self.state();
@@ -592,7 +527,6 @@ impl Clangd {
         if let Some(p) = old {
             p.shutdown(Duration::from_secs(1));
         }
-        // 지난 clangd가 멈춘 뒤에 지워야 다시 쓰이지 않는다.
         crate::compdb::forget_index(&cdb.dir, &cdb.stale_index);
         if let Err(e) = self.spawn_process() {
             self.give_up(format!("clangd를 다시 띄우지 못했어요: {e}"));
@@ -619,9 +553,6 @@ impl Clangd {
         }
     }
 
-    // ── 파일 동기화 ──
-
-    /// 탭을 열 때, 편집 뒤(화면이 300ms 묶어서). 전체 텍스트. 이미 열려 있으면 바뀐 것으로 보낸다.
     pub fn did_change(&self, path: &Path, text: &str) {
         if !is_cpp_file(path) {
             return;
@@ -664,7 +595,6 @@ impl Clangd {
         }
     }
 
-    /// 탭을 닫을 때.
     pub fn did_close(&self, path: &Path) {
         let abs = self.abs(path);
         let mut st = self.state();
@@ -680,7 +610,6 @@ impl Clangd {
         }
     }
 
-    /// 곧 갈 만한 파일들. 화면에 안 열린 것만 디스크 내용으로 연다 (백그라운드 스레드에서 읽음).
     pub fn prefetch(&self, paths: &[PathBuf]) {
         let paths: Vec<PathBuf> = {
             let mut st = self.state();
@@ -712,7 +641,6 @@ impl Clangd {
         });
     }
 
-    /// 디스크 내용으로 연다 (이미 열려 있으면 그대로). 블로킹 (파일 읽기).
     fn open_from_disk(&self, abs: &Path) -> bool {
         if self.state().docs.contains_key(abs) {
             return true;
@@ -740,8 +668,6 @@ impl Clangd {
         true
     }
 
-    // ── 내부: 프로세스 ──
-
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.inner.state)
     }
@@ -764,12 +690,10 @@ impl Clangd {
         }
     }
 
-    /// 루트 안이면 루트 기준, 밖이면 절대 경로.
     fn rel(&self, abs: &Path) -> PathBuf {
         relativize(&self.inner.root, abs)
     }
 
-    /// clangd가 준 경로를 우리가 연 파일 키와 같은 꼴로 (Windows 드라이브 글자 대소문자 등).
     fn key(&self, abs: &Path) -> PathBuf {
         self.abs(&self.rel(abs))
     }
@@ -833,7 +757,6 @@ impl Clangd {
         {
             let mut st = self.state();
             if st.generation != generation {
-                // 그 사이 멈춤·재시작이 들어옴.
                 drop(st);
                 Proc {
                     tx,
@@ -890,7 +813,6 @@ impl Clangd {
                     "references": {},
                     "callHierarchy": {},
                 },
-                // 예전 clangd용 확장 이름.
                 "offsetEncoding": ["utf-8"],
             },
         });
@@ -936,8 +858,6 @@ impl Clangd {
         self.inner.cond.notify_all();
         self.emit(vec![ClangdEvent::Ready]);
 
-        // 열린 파일이 하나도 없으면 clangd가 컴파일 명령을 읽지 않아 배경 색인이 시작되지 않는다
-        // (실제 프로젝트에서 확인). 첫 파일을 미리 열어 바로 색인을 시작하게 한다. 이 스레드에서 읽는다.
         let (nothing_open, cdb_dir) = {
             let st = self.state();
             (st.docs.is_empty(), st.cdb_dir.clone())
@@ -1055,7 +975,6 @@ impl Clangd {
                 return;
             }
             match (method, id) {
-                // clangd → 우리 요청 (진행 토큰 만들기, 설정 묻기 등): 빈 답.
                 (Some(m), Some(id)) => {
                     let result = if m == "workspace/configuration" {
                         let n = msg
@@ -1111,7 +1030,6 @@ impl Clangd {
         let value = params.get("value").cloned().unwrap_or(Value::Null);
         match value.get("kind").and_then(Value::as_str) {
             Some("begin") => {
-                // 기다림이 지나 끝난 것으로 쳤더라도, 색인이 시작되면 다시 진행 중으로 본다.
                 st.index_began = true;
                 st.indexed = false;
                 st.progress = Some((0, 0));
@@ -1168,8 +1086,6 @@ impl Clangd {
             });
         }
     }
-
-    // ── 내부: 질문 ──
 
     fn wait_ready(&self, deadline: Instant) -> Result<(), AskError> {
         let mut st = self.state();
@@ -1245,7 +1161,6 @@ impl Clangd {
         }
     }
 
-    /// 준비를 기다리고, 파일이 안 열렸으면 디스크 내용으로 연 뒤 묻는다.
     fn ask_at(
         &self,
         path: &Path,
@@ -1273,10 +1188,6 @@ impl Clangd {
         self.request(method, params, deadline)
     }
 
-    // ── 질문 (블로킹, timeout까지) ──
-
-    /// 정의로 이동. 4단계 `lookup`을 먼저 하고 targets만 clangd 답으로 바꾼다.
-    /// clangd가 아무것도 못 찾으면 Ok(None) → 화면은 지금 엔진 답을 쓴다.
     pub fn lookup(
         &self,
         index: &SymbolIndex,
@@ -1326,8 +1237,6 @@ impl Clangd {
                 targets.push(sym);
             }
         }
-        // 배경 색인 전에는 clangd가 다른 파일의 정의를 몰라 선언만 줄 수 있다.
-        // 지금 엔진이 같은 이름의 정의를 알면 지금 엔진 답을 쓰게 한다.
         if !self.state().indexed
             && !targets.iter().any(|t| t.is_definition)
             && engine.as_ref().is_some_and(|e| {
@@ -1357,7 +1266,6 @@ impl Clangd {
         }))
     }
 
-    /// 참조 찾기. 위치는 커서 자리 또는 심볼 이름 자리. `target`은 결과의 `Usages.target`에 그대로.
     #[allow(clippy::too_many_arguments)]
     pub fn usages(
         &self,
@@ -1388,7 +1296,6 @@ impl Clangd {
         })
     }
 
-    /// 부르는 곳 / 부르는 대상. 함수가 아닌 자리면 Ok(None).
     #[allow(clippy::too_many_arguments)]
     pub fn calls(
         &self,
@@ -1429,7 +1336,6 @@ impl Clangd {
             if scope == UsageScope::Project && self.is_library(index, &other.path) {
                 continue;
             }
-            // 호출 위치가 있는 파일: Incoming은 부르는 함수 파일, Outgoing은 대상 함수 파일.
             let sites_file = match dir {
                 CallDir::Incoming => item_file(other_item),
                 CallDir::Outgoing => target_file.clone(),
@@ -1478,13 +1384,10 @@ impl Clangd {
         Ok(Some(Calls { target, dir, edges }))
     }
 
-    // ── 내부: 답 바꾸기 ──
-
     fn is_library(&self, index: &SymbolIndex, rel: &Path) -> bool {
         rel.is_absolute() || index.is_library(rel)
     }
 
-    /// clangd 위치들 → 4단계 `Usage`. 이름·종류·속한 함수는 그 파일을 파싱해 채운다.
     fn usages_from(
         &self,
         index: &SymbolIndex,
@@ -1649,7 +1552,6 @@ impl Clangd {
             .rsplit_once("::")
             .map(|(s, _)| s.to_string())
             .filter(|s| !s.is_empty());
-        // LSP SymbolKind: 5 클래스, 6 메서드, 9 생성자, 12 함수, 23 구조체.
         let kind = match item.get("kind").and_then(Value::as_u64) {
             Some(6 | 9) => SymbolKind::Method,
             Some(5) => SymbolKind::Class,
@@ -1679,7 +1581,6 @@ fn upgrade(weak: &Weak<Inner>) -> Option<Clangd> {
     weak.upgrade().map(|inner| Clangd { inner })
 }
 
-/// 파일 텍스트 (열린 탭이면 clangd에 보낸 텍스트, 아니면 디스크). 한 번의 질문 안에서만 쓰는 캐시.
 struct Texts<'a> {
     clangd: &'a Clangd,
     cache: HashMap<PathBuf, Option<Arc<str>>>,
@@ -1708,8 +1609,6 @@ impl<'a> Texts<'a> {
     }
 }
 
-// ───────────────────────────── LSP 틀 ─────────────────────────────
-
 fn encode_message(msg: &Value) -> Vec<u8> {
     let body = serde_json::to_vec(msg).unwrap_or_default();
     let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
@@ -1717,7 +1616,6 @@ fn encode_message(msg: &Value) -> Vec<u8> {
     out
 }
 
-/// 메시지 하나. 끝(EOF)이면 Ok(None).
 fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
     let mut length: Option<usize> = None;
     let mut line = String::new();
@@ -1745,8 +1643,6 @@ fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
-
-// ───────────────────────────── URI·위치 ─────────────────────────────
 
 fn path_to_uri(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
@@ -1787,10 +1683,8 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let s = String::from_utf8(decoded).ok()?;
     if cfg!(windows) {
         let s = if !s.starts_with('/') {
-            // file://server/share → \\server\share
             format!("//{s}")
         } else if s.len() >= 3 && s.as_bytes()[2] == b':' {
-            // /C:/x → C:/x
             s[1..].to_string()
         } else {
             s
@@ -1805,7 +1699,6 @@ fn relativize(root: &Path, abs: &Path) -> PathBuf {
     if let Ok(rel) = abs.strip_prefix(root) {
         return rel.to_path_buf();
     }
-    // 대소문자·구분자만 다른 경우 (Windows 드라이브 글자 등).
     let root_key = crate::solution::path_key(root);
     let abs_key = crate::solution::path_key(abs);
     let root_key = root_key.trim_end_matches('/');
@@ -1821,9 +1714,7 @@ fn relativize(root: &Path, abs: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Location {
     abs: PathBuf,
-    /// 1부터.
     line: u32,
-    /// 0부터, UTF-8 바이트.
     col: u32,
     end_line: u32,
     end_col: u32,
@@ -1840,7 +1731,6 @@ fn location_from_range(abs: &Path, range: &Value) -> Option<Location> {
     })
 }
 
-/// `Location`, `Location[]`, `LocationLink[]`, null.
 fn parse_locations(v: &Value) -> Vec<Location> {
     let one = |l: &Value| -> Option<Location> {
         let (uri, range) = match l.get("targetUri") {
@@ -1862,7 +1752,6 @@ fn item_file(item: &Value) -> Option<PathBuf> {
         .and_then(uri_to_path)
 }
 
-/// "12/59" → (12, 59).
 fn parse_progress_message(m: &str) -> Option<(u32, u32)> {
     let (a, b) = m.trim().split_once('/')?;
     let done = a.trim().parse().ok()?;
@@ -1875,7 +1764,6 @@ fn parse_progress_message(m: &str) -> Option<(u32, u32)> {
     Some((done, total))
 }
 
-/// 진단 중 "'Login.pb.h' file not found" 의 이름들 (정렬, 중복 없음).
 fn missing_includes(diagnostics: Option<&Value>) -> Vec<String> {
     let mut out: Vec<String> = diagnostics
         .and_then(Value::as_array)
@@ -1898,7 +1786,6 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// 그 줄 `col`(UTF-8 바이트)에서 시작하는 이름. `~Foo` 같은 소멸자는 `~`를 포함한다.
 fn identifier_in_line(line: &str, col: u32) -> Option<String> {
     let bytes = line.as_bytes();
     let start = col as usize;
@@ -1915,7 +1802,6 @@ fn identifier_in_line(line: &str, col: u32) -> Option<String> {
     (end > start).then(|| line[start..end].to_string())
 }
 
-/// 커서가 걸친 이름 (줄 1부터).
 fn identifier_at(text: &str, line: u32, col: u32) -> Option<String> {
     let l = text.split('\n').nth(line.checked_sub(1)? as usize)?;
     let bytes = l.as_bytes();
@@ -1926,7 +1812,6 @@ fn identifier_at(text: &str, line: u32, col: u32) -> Option<String> {
     identifier_in_line(l, start as u32)
 }
 
-/// clangd 열이 우리 텍스트와 어긋나면(예: CP949 파일에서 한글이 앞에 있는 줄) 가장 가까운 같은 이름으로 맞춘다.
 fn fix_col(line: &str, col: u32, name: &str) -> u32 {
     if name.is_empty()
         || line
@@ -2045,7 +1930,6 @@ mod tests {
     fn parses_certutil_output() {
         let ko = "SHA256의 C:\\x.zip 해시:\r\n23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810\r\nCertUtil: -hashfile 명령이 성공적으로 완료되었습니다.\r\n";
         assert_eq!(parse_certutil_hash(ko).as_deref(), Some(DOWNLOAD_SHA256));
-        // 예전 Windows는 두 자리마다 띄운다.
         let spaced = "SHA256 hash of x:\n23 41 2a 24 07 56 a1 62 e7 b9 8a 28 2f 36 aa 2a 23 a8 8d b5 ce 16 a0 cb c4 fe f7 25 37 68 c8 10\n";
         assert_eq!(
             parse_certutil_hash(spaced).as_deref(),
@@ -2094,7 +1978,6 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("b.cpp"), "int b;").unwrap();
         std::fs::write(base.join("c.cpp"), "int c;").unwrap();
-        // a.pb.cc는 아직 생성되지 않은 파일: 건너뛴다.
         let cdb = json!([
             {"directory": base.to_string_lossy(), "file": "a.pb.cc", "command": "cl a.pb.cc"},
             {"directory": base.to_string_lossy(), "file": "b.cpp", "command": "cl b.cpp"},
@@ -2120,7 +2003,6 @@ mod tests {
             identifier_at("a\n  player->Update(dt);", 2, 13).as_deref(),
             Some("Update")
         );
-        // 한글 주석 때문에 clangd 열(CP949 바이트)이 우리 열(UTF-8)보다 작게 온 경우.
         let line = "/* 한글 */ Send(x); Send2();";
         let ours = line.find("Send(").unwrap() as u32;
         assert_eq!(fix_col(line, ours - 2, "Send"), ours);
@@ -2136,8 +2018,6 @@ mod tests {
         assert!(args.contains(&"--limit-references=0".to_string()));
     }
 
-    // ── 실제 clangd 시험 (clangd가 있을 때: cargo test -p ide-core -- --ignored clangd) ──
-
     use crate::build::BuildSettings;
     use crate::compdb::{CdbRequest, generate_into};
     use crate::project::Project;
@@ -2151,7 +2031,6 @@ mod tests {
         events: mpsc::Receiver<ClangdEvent>,
     }
 
-    /// 샘플 복사본 + 대략 컴파일 명령(.vcxproj) + 색인 + clangd.
     fn live_sample() -> Live {
         let binary = find(&ClangdSettings::default()).expect("clangd가 없어요");
         let tmp = tempfile::tempdir().unwrap();
@@ -2162,7 +2041,6 @@ mod tests {
         let root = project.root().to_path_buf();
         let sln = crate::solution::load(&root, Path::new("GameServer.sln")).unwrap();
         let settings = BuildSettings::default();
-        // Windows는 Visual Studio가 있으면 MSBuild 명령, 아니면(macOS 등) .vcxproj 대략.
         let vs = crate::build::find_visual_studio().into_iter().next();
         let cdb = generate_into(
             &CdbRequest {
@@ -2263,7 +2141,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // `player->Update(deltaTime)`: 지금 엔진은 auto*라 확실하지 않음. clangd는 Player::Update로.
         let (line, col) = pos_of(&text, "Update(deltaTime);\n    }");
         let lookup = live
             .clangd
@@ -2282,7 +2159,6 @@ mod tests {
         assert_eq!(t.path, Path::new("src/game/Player.cpp"), "{lookup:?}");
         assert_eq!(t.qualified_name(), "Player::Update");
 
-        // 참조: Player::Update의 호출이 PacketHandler.cpp에서 확실한 호출로 나온다.
         let usages = live
             .clangd
             .usages(
@@ -2320,7 +2196,6 @@ mod tests {
                     && u.kind == UsageKind::Definition)
         );
 
-        // 정의 위에서 F12 → 선언으로 (Player.cpp 정의 → Player.h).
         let player_cpp = Path::new("src/game/Player.cpp");
         let ptext = crate::text::load(&live.root.join(player_cpp)).unwrap().text;
         let (dl, dc) = pos_of(&ptext, "Update(float deltaTime) {");
@@ -2343,7 +2218,6 @@ mod tests {
             "{back:?}"
         );
 
-        // 부르는 곳: PacketHandler::Update. 부르는 대상(PacketHandler::OnLogin): Send, Id, AttachPlayer...
         let incoming = live
             .clangd
             .calls(
@@ -2418,7 +2292,6 @@ mod tests {
     fn clangd_live_restarts_after_kill_and_reports_missing_include() {
         let live = live_sample();
         wait_for(&live.events, |e| *e == ClangdEvent::Ready);
-        // 없는 생성 헤더를 include한 편집 (저장 안 함).
         let main = Path::new("src/main.cpp");
         let text = crate::text::load(&live.root.join(main)).unwrap().text;
         let edited = format!("#include \"proto/Login.pb.h\"\n{text}");
@@ -2438,7 +2311,6 @@ mod tests {
             }
         });
 
-        // 프로세스를 죽이면 다시 뜨고 열린 파일을 다시 보낸다.
         {
             let st = live.clangd.state();
             let p = st.proc.as_ref().unwrap();
@@ -2460,17 +2332,12 @@ mod tests {
         );
         assert!(live.clangd.status().running);
 
-        // 멈추면 프로세스가 남지 않는다.
         let child = live.clangd.state().proc.as_ref().unwrap().child.clone();
         live.clangd.stop();
         assert!(lock(&child).try_wait().unwrap().is_some());
         assert!(!live.clangd.status().running);
     }
 
-    /// 실제 프로젝트: 화면과 같은 길(컴파일 명령 만들기 → clangd → 참조 찾기)로 clangd 시험 답과 견준다.
-    /// 처음 열기와 다시 열기(디스크 색인) 시간도 잰다. 이름은 출력하지 않는다.
-    /// `IDE_PERF_ROOT=<폴더> IDE_CLANGD_ANSWERS=<clangd-answers.json> cargo test -p ide-core --release clangd_live_compare -- --ignored --nocapture`
-    /// 답 파일은 `tools/spike/lsp_bench.py`가 만든다 (0부터 센 줄·열, 루트 기준 경로).
     #[test]
     #[ignore]
     fn clangd_live_compare_from_env() {
@@ -2531,7 +2398,6 @@ mod tests {
             .unwrap();
             (clangd, events)
         };
-        // 이벤트 순서와 시간 (파일 이름은 출력하지 않음). 색인이 시작해 끝나거나, 90초 동안 시작하지 않을 때까지.
         let open = |label: &str| {
             let t = Instant::now();
             let (clangd, events) = start();
@@ -2615,7 +2481,6 @@ mod tests {
                 .collect();
             let is_ref =
                 |u: &&Usage| !matches!(u.kind, UsageKind::Definition | UsageKind::Declaration);
-            // 4단계 엔진(화면 기본: 내 코드, 확실한 것)이 놓치는 줄.
             let engine: HashSet<(String, u32)> = index
                 .usages_in(&target, UsageScope::Project)
                 .items
@@ -2639,8 +2504,6 @@ mod tests {
             };
             times.push(t.elapsed());
             unsure += usages.items.iter().filter(|u| !u.sure).count();
-            // 시험 답의 줄은 종류와 상관없이 나오면 된다 (기반 클래스의 가상 함수 선언은 "선언"으로 나옴).
-            // 더 나온 줄은 대상 자신의 선언·정의를 빼고 센다.
             let ours: HashSet<(String, u32)> =
                 usages.items.iter().map(|u| key(&u.path, u.line)).collect();
             let ours_refs: HashSet<(String, u32)> = usages
@@ -2652,7 +2515,6 @@ mod tests {
             same += ours.intersection(&truth).count();
             missed += truth.difference(&ours).count();
             extra += ours_refs.difference(&truth).count();
-            // 자세히 (이름이 나옴, 로컬에서만): 놓친 줄이 clangd 날 답에는 있었는지.
             if std::env::var("IDE_COMPARE_DETAIL").is_ok() && truth.difference(&ours).count() > 0 {
                 let raw: HashSet<(String, u32)> = clangd
                     .ask_at(
@@ -2691,14 +2553,11 @@ mod tests {
         );
     }
 
-    /// Windows: 공식 배포본 받기 (약 30MB, 인터넷 필요). 따로 돌린다:
-    /// `cargo test -p ide-core -- --ignored clangd_download --test-threads=1`
     #[test]
     #[ignore]
     #[cfg(windows)]
     fn clangd_download_official_release() {
         let tmp = tempfile::tempdir().unwrap();
-        // SAFETY: 이 시험은 혼자 돌린다 (위 명령).
         unsafe { std::env::set_var("IDE_APP_DATA_DIR", tmp.path()) };
         let mut last = (0, 0);
         let bin = download(|got, total| last = (got, total)).unwrap();
@@ -2706,7 +2565,6 @@ mod tests {
         assert_eq!(bin.version, DOWNLOAD_VERSION);
         assert!(bin.path.starts_with(tmp.path()));
         assert_eq!(find(&ClangdSettings::default()).unwrap().path, bin.path);
-        // 받은 압축 파일은 지운다.
         assert!(
             !tmp.path()
                 .join("clangd-bin")

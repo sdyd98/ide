@@ -1,8 +1,3 @@
-//! 큰 폴더에서 파일 목록 만들기와 빠른 파일 열기 검색 속도를 잰다.
-//!
-//! 사용: cargo run --release -p ide-core --example scan_bench -- <폴더> [검색어...]
-//! 실제 게임 서버 폴더로 재서 docs/plan.md 7장 성능 목표와 비교한다.
-
 use std::time::Instant;
 
 use ide_core::project::Project;

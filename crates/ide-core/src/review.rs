@@ -1,15 +1,3 @@
-//! 검토 기준점과 바뀐 파일 목록 (docs/stage2-contract.md 3-1).
-//!
-//! 프로젝트 안 `.ide/shadow.git`에 IDE 전용 "그림자 저장소"를 두고, 작업 폴더는 프로젝트 폴더를 그대로 쓴다
-//! (`git --git-dir=.ide/shadow.git --work-tree=<프로젝트>`). 사용자의 실제 저장소(git, SVN, Perforce)는
-//! 건드리지 않는다. 그림자 저장소의 인덱스는 계속 남아 있어서 두 번째 찍기부터는 바뀐 파일만 다시 읽는다.
-//!
-//! - 기준점: `refs/ide/baseline` (그 시점 작업 폴더의 tree). 지난 기준점은 `refs/ide/reviewed/<초>`에 20개까지.
-//! - 무시: 프로젝트 `.gitignore`(git이 읽음) + [`ALWAYS_IGNORED`] + 5MB 넘는 파일 (그림자 저장소 `info/exclude`).
-//! - 쓰기 잠금: 그림자 저장소에 쓰는 git 명령은 `ide-write-guard` 파일의 OS 파일 잠금을 잡고 돌린다. 이 잠금은
-//!   IDE가 갑자기 꺼지면 OS가 풀어 주므로, 잠금을 잡은 뒤에도 남아 있는 git 잠금 파일(`index.lock` 등)은
-//!   꺼진 IDE가 남긴 것으로 보고 지운다. 남은 `index.lock` 하나 때문에 기준점 준비가 계속 실패하던 문제를 막는다.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -21,22 +9,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::project::{ALWAYS_IGNORED, Project};
 use crate::text::{self, Encoding};
 
-/// 이보다 큰 파일은 기준점에 넣지 않는다.
 pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
-/// 지난 기준점을 몇 개까지 남길지.
 const KEEP_REVIEWED: usize = 20;
 const BASELINE_REF: &str = "refs/ide/baseline";
 const REVIEWED_PREFIX: &str = "refs/ide/reviewed/";
-/// 기준점을 찍은 시각을 적어 두는 파일 (그림자 저장소 안).
 const BASELINE_TIME_FILE: &str = "ide-baseline-time";
 const LARGE_FILES_BEGIN: &str = "# >>> ide: 큰 파일 (자동 생성)";
 const LARGE_FILES_END: &str = "# <<< ide: 큰 파일";
-/// 그림자 저장소에 쓰는 동안 OS 파일 잠금을 거는 파일 (그림자 저장소 안). git은 이 파일을 쓰지 않는다.
 const WRITE_GUARD_FILE: &str = "ide-write-guard";
-/// 쓰기 잠금을 잡은 뒤 남아 있으면 지우는 git 잠금 파일 (그림자 저장소 기준). `refs/` 아래 `*.lock`도 지운다.
 const GIT_LOCK_FILES: &[&str] = &["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock"];
 
-/// 그림자 저장소. 복제해도 같은 저장소를 가리킨다.
 #[derive(Debug, Clone)]
 pub struct ReviewRepo {
     inner: Arc<Inner>,
@@ -46,39 +28,30 @@ pub struct ReviewRepo {
 struct Inner {
     project: Project,
     git_dir: PathBuf,
-    /// 이 프로세스 안에서 쓰는 git 명령(add, write-tree, update-ref)이 겹치지 않게 한다.
-    /// 다른 프로세스와는 [`WRITE_GUARD_FILE`]의 OS 잠금으로 막는다.
     index_lock: Mutex<()>,
 }
 
-/// 그림자 저장소 쓰기 잠금. 놓으면(drop) 프로세스 안 잠금과 OS 파일 잠금이 함께 풀린다.
 struct WriteGuard<'a> {
     _in_process: MutexGuard<'a, ()>,
-    /// 닫히면 OS가 잠금을 푼다 (프로세스가 갑자기 꺼져도).
     _file: std::fs::File,
 }
 
-/// 검토 기준점: 그 시점 작업 폴더의 git tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Baseline {
     pub tree: String,
     pub created_at: SystemTime,
 }
 
-/// 기준점 이후 바뀐 파일들.
 #[derive(Debug, Clone)]
 pub struct ChangeSet {
     pub baseline: Baseline,
     pub current_tree: String,
-    /// 경로 이름순.
     pub files: Vec<FileChange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
-    /// 프로젝트 기준 상대 경로 (바뀐 뒤 이름).
     pub path: PathBuf,
-    /// 이름이 바뀌었으면 원래 이름.
     pub old_path: Option<PathBuf>,
     pub status: ChangeStatus,
     pub additions: u32,
@@ -107,27 +80,20 @@ impl ChangeStatus {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DiffOptions {
-    /// 공백 차이 무시.
     pub ignore_whitespace: bool,
-    /// CRLF/LF 차이 무시.
     pub ignore_line_endings: bool,
 }
 
-/// 파일 하나의 패치.
 #[derive(Debug, Clone)]
 pub struct FilePatch {
-    /// unified diff (git 형식). 줄바꿈은 LF.
     pub patch: String,
     pub encoding: Encoding,
-    /// true면 patch는 비어 있다.
     pub binary: bool,
 }
 
 #[derive(Debug)]
 pub enum ReviewError {
-    /// git 실행 파일을 찾지 못함.
     GitMissing,
-    /// git 명령 실패 (git이 낸 메시지).
     Git(String),
     Io(io::Error),
 }
@@ -152,12 +118,10 @@ impl From<io::Error> for ReviewError {
     }
 }
 
-/// git이 출력하는 경로(항상 `/`)를 이 OS의 경로로.
 fn git_path(s: &str) -> PathBuf {
     s.split('/').collect()
 }
 
-/// 이 OS의 상대 경로를 git pathspec(`/`)으로.
 fn to_git_path(p: &Path) -> String {
     p.components()
         .map(|c| c.as_os_str().to_string_lossy())
@@ -166,7 +130,6 @@ fn to_git_path(p: &Path) -> String {
 }
 
 impl ReviewRepo {
-    /// `.ide/shadow.git`을 열거나 만든다. 처음 만들 때는 지금 상태를 기준점으로 잡는다.
     pub fn open(project: &Project) -> Result<ReviewRepo, ReviewError> {
         let git_dir = project.root().join(".ide").join("shadow.git");
         let repo = ReviewRepo {
@@ -192,7 +155,6 @@ impl ReviewRepo {
         self.inner.project.root()
     }
 
-    /// 그림자 저장소에 git 명령을 실행하고 stdout을 돌려준다.
     fn git<I, S>(&self, args: I) -> Result<Vec<u8>, ReviewError>
     where
         I: IntoIterator<Item = S>,
@@ -203,7 +165,6 @@ impl ReviewRepo {
             .arg(&self.inner.git_dir)
             .arg("--work-tree")
             .arg(self.root())
-            // 사용자 설정(autocrlf 등)이 기준점 내용을 바꾸지 않게 이 저장소 설정만 쓴다.
             .args([
                 "-c",
                 "core.autocrlf=false",
@@ -274,13 +235,11 @@ impl ReviewRepo {
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
             ));
         }
-        // 작업 폴더를 쓰는 저장소로 바꾸고, 자동 정리는 git 기본값에 맡긴다.
         self.git(["config", "core.bare", "false"])?;
         self.write_exclude(&[])?;
         Ok(())
     }
 
-    /// 그림자 저장소 `info/exclude`: 항상 무시 목록 + 큰 파일 목록.
     fn write_exclude(&self, large_files: &[String]) -> Result<(), ReviewError> {
         let info = self.inner.git_dir.join("info");
         std::fs::create_dir_all(&info)?;
@@ -292,7 +251,6 @@ impl ReviewRepo {
         s.push_str(LARGE_FILES_BEGIN);
         s.push('\n');
         for f in large_files {
-            // 맨 앞 `/`로 프로젝트 맨 위 기준 경로임을 나타낸다.
             s.push('/');
             s.push_str(f);
             s.push('\n');
@@ -303,7 +261,6 @@ impl ReviewRepo {
         Ok(())
     }
 
-    /// 5MB 넘는 파일을 찾아 무시 목록을 새로 쓴다. 기준점을 새로 잡을 때만 부른다 (전체 폴더를 훑는다).
     fn refresh_large_file_excludes(&self) -> Result<(), ReviewError> {
         let root = self.root();
         let large: Vec<String> = self
@@ -318,7 +275,6 @@ impl ReviewRepo {
         self.write_exclude(&large)
     }
 
-    /// 프로젝트가 git 저장소면 그 저장소의 `.git/info/exclude`에 `.ide/`를 넣는다 (한 번만).
     fn exclude_ide_from_user_git(&self) {
         let dot_git = self.root().join(".git");
         if !dot_git.is_dir() {
@@ -341,10 +297,6 @@ impl ReviewRepo {
         let _ = std::fs::write(&exclude, next);
     }
 
-    /// 쓰기 잠금을 잡고, 꺼진 IDE가 남긴 git 잠금 파일을 지운다.
-    ///
-    /// 같은 프로젝트를 연 다른 IDE가 쓰는 중이면 끝날 때까지 기다린다. 잠금을 잡았다면 이 저장소에 쓰는
-    /// 살아 있는 IDE는 없으므로 남은 git 잠금 파일은 버려진 것이다. 블로킹 (백그라운드에서만 부른다).
     fn write_guard(&self) -> Result<WriteGuard<'_>, ReviewError> {
         let in_process = self
             .inner
@@ -364,7 +316,6 @@ impl ReviewRepo {
         })
     }
 
-    /// 지금 작업 폴더를 tree로 찍는다.
     fn snapshot(&self) -> Result<String, ReviewError> {
         let _guard = self.write_guard()?;
         self.git(["add", "--all", "--", "."])?;
@@ -374,7 +325,6 @@ impl ReviewRepo {
     fn read_ref(&self, name: &str) -> Result<Option<String>, ReviewError> {
         match self.git(["rev-parse", "--verify", "--quiet", name]) {
             Ok(out) => Ok(Some(String::from_utf8_lossy(&out).trim().to_string())),
-            // 없는 ref면 git은 실패 코드만 낸다.
             Err(ReviewError::Git(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -391,8 +341,6 @@ impl ReviewRepo {
             format!("{tree} {secs}\n"),
         )?;
         self.prune_reviewed()?;
-        // 느슨한 객체가 쌓였으면 git이 알아서 묶는다 (필요 없으면 바로 끝남). 실패해도 기준점에는 영향 없음.
-        // 뒤로 빠져 돌면 쓰기 잠금을 놓은 뒤에도 git 잠금 파일을 쥐고 있을 수 있어 앞에서 끝까지 돌린다.
         let _ = self.git(["-c", "gc.autoDetach=false", "gc", "--auto", "--quiet"]);
         Ok(Baseline {
             tree: tree.to_string(),
@@ -428,14 +376,12 @@ impl ReviewRepo {
         Ok(Baseline { tree, created_at })
     }
 
-    /// "검토 완료": 지금 상태를 새 기준점으로.
     pub fn mark_reviewed(&self) -> Result<Baseline, ReviewError> {
         self.refresh_large_file_excludes()?;
         let tree = self.snapshot()?;
         self.set_baseline(&tree)
     }
 
-    /// 기준점 이후 바뀐 파일. 지금 상태를 찍어서 비교한다.
     pub fn changes(&self) -> Result<ChangeSet, ReviewError> {
         let baseline = self.baseline()?;
         let current_tree = self.snapshot()?;
@@ -475,7 +421,6 @@ impl ReviewRepo {
         Ok(files)
     }
 
-    /// 파일 하나의 패치. 파일 인코딩에 맞춰 글자로 바꿔 준다.
     pub fn file_patch(
         &self,
         changes: &ChangeSet,
@@ -505,7 +450,6 @@ impl ReviewRepo {
         args.push(to_git_path(path));
         let raw = self.git(&args)?;
 
-        // 인코딩: 지금 파일(지웠으면 기준점의 파일)에서 알아낸다.
         let sample = match std::fs::read(self.root().join(path)) {
             Ok(bytes) => bytes,
             Err(_) => self
@@ -535,7 +479,6 @@ impl ReviewRepo {
                 .into_owned(),
             _ => String::from_utf8_lossy(&raw).into_owned(),
         };
-        // CRLF 파일의 패치 줄 끝 \r을 지운다. BOM 글자도 화면에 보이지 않게 뺀다.
         let patch = decoded.replace("\r\n", "\n").replace('\u{FEFF}', "");
         Ok(FilePatch {
             patch,
@@ -545,8 +488,6 @@ impl ReviewRepo {
     }
 }
 
-/// 그림자 저장소에 남은 git 잠금 파일을 지운다. 쓰기 잠금을 잡은 뒤에만 부른다.
-/// 지우지 못하면(아직 그 파일을 연 git이 돌고 있는 경우 등) 오류를 돌려준다.
 fn remove_stale_git_locks(git_dir: &Path) -> Result<(), ReviewError> {
     let mut found: Vec<PathBuf> = GIT_LOCK_FILES
         .iter()
@@ -572,7 +513,6 @@ fn remove_stale_git_locks(git_dir: &Path) -> Result<(), ReviewError> {
     Ok(())
 }
 
-/// `dir` 아래(하위 폴더 포함)의 `*.lock` 파일을 모은다.
 fn collect_lock_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -587,7 +527,6 @@ fn collect_lock_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `git diff-tree --name-status -z` 결과를 읽는다.
 fn parse_name_status(out: &[u8]) -> Vec<FileChange> {
     let mut fields = out
         .split(|&b| b == 0)
@@ -632,7 +571,6 @@ fn parse_name_status(out: &[u8]) -> Vec<FileChange> {
     files
 }
 
-/// `git diff-tree --numstat -z` 결과를 읽는다. 경로(바뀐 뒤 이름) → (추가, 삭제, 바이너리).
 fn parse_numstat(out: &[u8]) -> BTreeMap<PathBuf, (u32, u32, bool)> {
     let mut map = BTreeMap::new();
     let mut fields = out.split(|&b| b == 0);
@@ -646,7 +584,6 @@ fn parse_numstat(out: &[u8]) -> BTreeMap<PathBuf, (u32, u32, bool)> {
         let del = parts.next().unwrap_or("0");
         let rest = parts.next().unwrap_or("");
         let path = if rest.is_empty() {
-            // 이름 바뀜: 경로가 비어 있고 다음 두 칸이 원래 이름과 바뀐 이름.
             let _old = fields.next();
             String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned()
         } else {
@@ -665,7 +602,6 @@ fn parse_numstat(out: &[u8]) -> BTreeMap<PathBuf, (u32, u32, bool)> {
 pub(crate) mod tests {
     use super::*;
 
-    /// 샘플 게임 서버를 임시 폴더에 복사한다 (샘플 폴더에 `.ide/`가 생기지 않게).
     pub(crate) fn copy_sample() -> tempfile::TempDir {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/game-server");
         let dir = tempfile::tempdir().unwrap();
@@ -760,7 +696,6 @@ pub(crate) mod tests {
         let next = repo.mark_reviewed().unwrap();
         assert_ne!(first.tree, next.tree);
         assert!(repo.changes().unwrap().files.is_empty());
-        // 다시 열어도 기준점이 유지된다.
         let reopened = ReviewRepo::open(&project).unwrap();
         assert_eq!(reopened.baseline().unwrap().tree, next.tree);
         assert!(next.created_at > UNIX_EPOCH);
@@ -768,7 +703,6 @@ pub(crate) mod tests {
 
     #[test]
     fn stale_git_locks_from_crashed_ide_are_removed() {
-        // 기준점을 만들다 IDE가 꺼져 잠금 파일만 남은 상태: 다시 열면 지우고 기준점을 만든다.
         let dir = copy_sample();
         let git_dir = dir.path().join(".ide/shadow.git");
         let (project, repo) = open(&dir);
@@ -781,7 +715,6 @@ pub(crate) mod tests {
         assert!(!git_dir.join("index.lock").exists());
         assert!(!git_dir.join("refs/ide/baseline.lock").exists());
 
-        // 열려 있는 동안 남은 잠금 파일도 다음 갱신 때 지운다.
         std::fs::write(git_dir.join("index.lock"), b"").unwrap();
         std::fs::write(project.root().join("src/new.cpp"), "int x;\n").unwrap();
         assert_eq!(repo.changes().unwrap().files.len(), 1);
@@ -790,7 +723,6 @@ pub(crate) mod tests {
 
     #[test]
     fn write_guard_excludes_other_handles() {
-        // 다른 프로세스(여기서는 다른 파일 핸들)는 쓰기 잠금을 잡는 동안 잠그지 못한다.
         let dir = copy_sample();
         let (_project, repo) = open(&dir);
         let path = repo.inner.git_dir.join(WRITE_GUARD_FILE);
@@ -802,8 +734,6 @@ pub(crate) mod tests {
                 Err(std::fs::TryLockError::WouldBlock)
             ));
         }
-        // 놓은 뒤에는 잡을 수 있다. 다른 시험이 띄우는 자식 프로세스가 실행 직전 잠깐 핸들을 나눠 가질 수
-        // 있어 바로 잡기(try_lock) 대신 기다려 잡는다.
         other.lock().unwrap();
     }
 
@@ -867,7 +797,6 @@ pub(crate) mod tests {
     fn line_ending_only_change_can_be_ignored() {
         let dir = copy_sample();
         let (project, repo) = open(&dir);
-        // Config.h는 CRLF 파일. LF로 바꾼다.
         let path = project.root().join("src/legacy/Config.h");
         let bytes = std::fs::read(&path).unwrap();
         let lf: Vec<u8> = String::from_utf8(bytes)
@@ -897,7 +826,6 @@ pub(crate) mod tests {
         let root = project.root();
         std::fs::create_dir_all(root.join("x64/Debug")).unwrap();
         std::fs::write(root.join("x64/Debug/GameServer.obj"), "obj").unwrap();
-        // 5MB 넘는 파일은 기준점을 새로 잡을 때 무시 목록에 들어간다.
         std::fs::write(
             root.join("big.dat"),
             vec![b'a'; (MAX_FILE_BYTES + 1) as usize],
@@ -912,7 +840,6 @@ pub(crate) mod tests {
         std::fs::write(root.join("x64/Debug/GameServer.obj"), "obj2").unwrap();
         let set = repo.changes().unwrap();
         assert!(set.files.is_empty(), "{:?}", set.files);
-        // IDE 자기 폴더도 목록에 없다.
         assert!(set.files.iter().all(|f| !f.path.starts_with(".ide")));
     }
 
@@ -929,7 +856,6 @@ pub(crate) mod tests {
         let _again = ReviewRepo::open(&project).unwrap();
         let exclude = std::fs::read_to_string(project.root().join(".git/info/exclude")).unwrap();
         assert_eq!(exclude.matches("/.ide/").count(), 1, "{exclude}");
-        // 사용자 저장소의 상태에는 손대지 않는다 (staging 비어 있음).
         let staged = Command::new("git")
             .args(["diff", "--cached", "--name-only"])
             .current_dir(project.root())

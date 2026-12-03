@@ -1,12 +1,3 @@
-//! 0.5단계 스파이크: `gpui-component` 코드 에디터로 C++ 파일을 열어 본다.
-//!
-//! 사용:
-//!   cargo run -p ide-app --example spike_editor -- <파일>          (CRLF를 LF로 바꿔서 넣음)
-//!   cargo run -p ide-app --example spike_editor -- <파일> --raw    (CRLF를 그대로 넣음)
-//!
-//! 확인할 것: C++ 강조, CP949/BOM 파일, CRLF 처리, 큰 파일(10만 줄) 여는 시간과 스크롤, 한글 입력.
-//! 결과는 docs/spike-0.5.md에 적는다. 이 파일은 시험용이라 1단계에서 지운다.
-
 use std::time::Instant;
 
 #[path = "../src/syntax.rs"]
@@ -18,7 +9,6 @@ mod theme;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{prelude::*, *};
 
-/// 바이트를 글자로 바꾼다. UTF-8 BOM → UTF-8 → CP949 순서로 본다.
 fn decode(bytes: &[u8]) -> (String, &'static str) {
     if let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
         return (String::from_utf8_lossy(rest).into_owned(), "UTF-8 BOM");
@@ -26,7 +16,6 @@ fn decode(bytes: &[u8]) -> (String, &'static str) {
     match std::str::from_utf8(bytes) {
         Ok(s) => (s.to_owned(), "UTF-8"),
         Err(_) => {
-            // WHATWG의 EUC-KR은 Windows CP949(UHC)를 포함한다.
             let (text, _, had_errors) = encoding_rs::EUC_KR.decode(bytes);
             let label = if had_errors {
                 "CP949 (깨진 글자 있음)"
@@ -76,7 +65,6 @@ fn main() {
         .unwrap_or_else(|| "samples/game-server/src/net/PacketHandler.cpp".into());
     let rest: Vec<String> = args.collect();
     let raw = rest.iter().any(|a| a == "--raw");
-    // --stock: 라이브러리 기본 C++ 규칙 그대로 (비교용)
     if !rest.iter().any(|a| a == "--stock") {
         syntax::register_cpp();
     }
@@ -127,7 +115,6 @@ fn main() {
                     .default_value(text)
             });
             let state_ms = built.elapsed().as_secs_f64() * 1000.0;
-            // 다음 프레임 두 번을 지나면 첫 화면이 그려진 뒤다.
             window.on_next_frame(move |window, _| {
                 window.on_next_frame(move |_, _| {
                     eprintln!(

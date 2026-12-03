@@ -1,14 +1,3 @@
-//! 빌드 파일 짝 검사 (docs/stage2-contract.md 3-2, plan 3-6).
-//!
-//! 기준점 이후 추가·삭제·이름 바뀐 C++ 파일이 Windows(.vcxproj, .vcxproj.filters)와
-//! Linux(CMakeLists.txt) 빌드 파일 양쪽에 반영됐는지 본다.
-//!
-//! - 어느 빌드 파일을 볼지: 그 C++ 파일에서 위로 올라가며 처음 만나는 `.vcxproj`가 있는 폴더(그 폴더의
-//!   모든 `.vcxproj`와 짝 `.filters`)와, 처음 만나는 `CMakeLists.txt`.
-//! - `file(GLOB ...)`을 쓰는 `CMakeLists.txt`는 그 폴더 아래를 전부 포함하는 것으로 본다.
-//! - `.vcxproj` 경로는 Windows처럼 대소문자를 무시하고, `CMakeLists.txt` 경로는 Linux처럼 대소문자를 지킨다.
-//! - 한쪽 플랫폼 전용 파일 예외: `.ide/build-pairs-ignore.txt` (gitignore 문법, 예: `**/Iocp*.cpp`).
-
 use std::path::{Component, Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -17,30 +6,24 @@ use crate::project::Project;
 use crate::review::{ChangeSet, ChangeStatus};
 use crate::text;
 
-/// 예외 목록 파일 (프로젝트 기준).
 pub const IGNORE_FILE: &str = ".ide/build-pairs-ignore.txt";
 
 const CPP_EXTENSIONS: &[&str] = &["cpp", "cc", "cxx", "c", "h", "hpp", "hxx", "inl", "ipp"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildFileIssue {
-    /// 문제의 C++ 파일 (상대 경로).
     pub source: PathBuf,
-    /// 어느 빌드 파일 (상대 경로).
     pub build_file: PathBuf,
     pub kind: IssueKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueKind {
-    /// 새 파일인데 이 빌드 파일에 없음.
     Missing,
-    /// 지운 파일인데 이 빌드 파일에 아직 있음.
     StillListed,
 }
 
 impl BuildFileIssue {
-    /// 예: "GameServer.vcxproj에 없음".
     pub fn message(&self) -> String {
         let name = self
             .build_file
@@ -60,7 +43,6 @@ fn is_cpp(path: &Path) -> bool {
         .is_some_and(|e| CPP_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// `a/./b/../c` → `a/c`. 프로젝트 밖으로 나가는 `..`는 그대로 남는다.
 fn normalize(path: &Path) -> PathBuf {
     let mut out: Vec<Component> = Vec::new();
     for c in path.components() {
@@ -79,7 +61,6 @@ fn normalize(path: &Path) -> PathBuf {
     out.iter().collect()
 }
 
-/// 빌드 파일에 적힌 경로(`\` 또는 `/`)를 프로젝트 기준 상대 경로로.
 fn resolve(build_dir: &Path, entry: &str) -> PathBuf {
     let entry = entry.trim().replace('\\', "/");
     let relative: PathBuf = entry.split('/').filter(|s| !s.is_empty()).collect();
@@ -90,7 +71,6 @@ fn same_path_ignore_case(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
-/// `.vcxproj` / `.vcxproj.filters`에서 항목 경로(`Include="..."`)를 뽑는다.
 fn vcxproj_items(text: &str) -> Vec<String> {
     const ITEMS: &[&str] = &["ClCompile", "ClInclude", "None", "Text", "CustomBuild"];
     let mut found = Vec::new();
@@ -113,7 +93,6 @@ fn vcxproj_items(text: &str) -> Vec<String> {
     found
 }
 
-/// `CMakeLists.txt`에서 C++ 파일 경로처럼 보이는 낱말을 뽑는다. GLOB을 쓰면 `None`.
 fn cmake_items(text: &str) -> Option<Vec<String>> {
     let mut items = Vec::new();
     for line in text.lines() {
@@ -134,11 +113,8 @@ fn cmake_items(text: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
-/// 한 빌드 파일과, 그 파일이 가리키는 C++ 파일 목록.
 struct BuildFile {
-    /// 프로젝트 기준 상대 경로.
     path: PathBuf,
-    /// `None`이면 GLOB: 그 폴더 아래 전부 포함.
     entries: Option<Vec<PathBuf>>,
     ignore_case: bool,
 }
@@ -184,7 +160,6 @@ impl BuildFile {
     }
 }
 
-/// `source`에서 위로 올라가며 가장 가까운 빌드 파일들을 찾는다. (Windows 쪽, Linux 쪽)
 fn nearest_build_files(root: &Path, source: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
     let mut vcxprojs: Vec<PathBuf> = Vec::new();
     let mut cmake: Option<PathBuf> = None;
@@ -218,7 +193,6 @@ fn nearest_build_files(root: &Path, source: &Path) -> (Vec<PathBuf>, Option<Path
     (vcxprojs, cmake)
 }
 
-/// 기준점 이후 바뀐 C++ 파일의 빌드 파일 짝을 검사한다.
 pub fn check(project: &Project, changes: &ChangeSet) -> Vec<BuildFileIssue> {
     let root = project.root();
     let ignore = load_ignore(root);
@@ -269,7 +243,6 @@ fn check_one(root: &Path, source: &Path, kind: IssueKind) -> Vec<BuildFileIssue>
     }
 
     let mut issues = Vec::new();
-    // 같은 폴더에 .vcxproj가 여러 개면 그중 하나에만 있어도 된다 (filters도 마찬가지).
     let vcx: Vec<&BuildFile> = build_files.iter().filter(|b| is_vcxproj(&b.path)).collect();
     let filters: Vec<&BuildFile> = build_files.iter().filter(|b| is_filters(&b.path)).collect();
     let cmakes: Vec<&BuildFile> = build_files
@@ -455,7 +428,6 @@ mod tests {
         std::fs::create_dir_all(root.join(".ide")).unwrap();
         std::fs::write(root.join(IGNORE_FILE), "**/EpollPoller.cpp\n").unwrap();
         let issues = check(&project, &repo.changes().unwrap());
-        // GLOB이라 CMake 쪽은 문제 없음, EpollPoller는 예외, IocpPoller만 vcxproj 쪽 문제.
         assert_eq!(
             messages(&issues),
             [
