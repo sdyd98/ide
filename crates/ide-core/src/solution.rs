@@ -38,6 +38,23 @@ pub struct SolutionProject {
     pub items: Vec<ProjectItem>,
     /// `.vcxproj`를 못 읽으면 false (트리에 "(읽지 못함)").
     pub loaded: bool,
+    /// 솔루션 구성 → 이 프로젝트가 실제로 쓰는 구성 (`.sln`의 `ProjectConfigurationPlatforms`, `ActiveCfg`).
+    /// 예: `("Release|x64", "ReleaseLib|Win32")`. [`SolutionProject::configuration_for`]로 찾는다.
+    pub configuration_map: Vec<(String, String)>,
+}
+
+impl SolutionProject {
+    /// 솔루션 구성(`"Release|x64"`)을 골랐을 때 이 프로젝트가 쓰는 구성.
+    ///
+    /// 프로젝트마다 다를 수 있다: 같은 이름의 구성이 없는 프로젝트는 `.sln`이 다른 구성을 지정한다
+    /// (Visual Studio 구성 관리자). 지정이 없으면 솔루션 구성 이름 그대로.
+    pub fn configuration_for(&self, solution_configuration: &str) -> String {
+        self.configuration_map
+            .iter()
+            .find(|(sln, _)| sln.eq_ignore_ascii_case(solution_configuration))
+            .map(|(_, project)| project.clone())
+            .unwrap_or_else(|| solution_configuration.to_string())
+    }
 }
 
 /// 프로젝트에 들어 있는 파일 하나.
@@ -154,6 +171,11 @@ pub fn load(root: &Path, sln: &Path) -> io::Result<Solution> {
             solution_folder,
             items,
             loaded,
+            configuration_map: parsed
+                .project_configs
+                .get(&p.guid)
+                .cloned()
+                .unwrap_or_default(),
         });
     }
 
@@ -287,12 +309,15 @@ struct ParsedSln {
     configurations: Vec<String>,
     /// 자식 GUID → 부모(솔루션 폴더) GUID. 모두 대문자, 중괄호 없이.
     nested: HashMap<String, String>,
+    /// 프로젝트 GUID → (솔루션 구성, 프로젝트 구성) 목록. `ActiveCfg` 줄만.
+    project_configs: HashMap<String, Vec<(String, String)>>,
 }
 
 fn parse_sln(text: &str) -> ParsedSln {
     let mut projects = Vec::new();
     let mut configurations = Vec::new();
     let mut nested = HashMap::new();
+    let mut project_configs: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut section: Option<String> = None;
 
     for line in text.lines() {
@@ -324,6 +349,23 @@ fn parse_sln(text: &str) -> ParsedSln {
             Some("NestedProjects") => {
                 nested.insert(guid_key(left), guid_key(right));
             }
+            // `{GUID}.Release|x64.ActiveCfg = ReleaseLib|Win32` (`Build.0`·`Deploy.0` 줄은 빌드 여부라 안 본다).
+            Some("ProjectConfigurationPlatforms") => {
+                let Some(key) = left.trim().strip_suffix(".ActiveCfg") else {
+                    continue;
+                };
+                let Some((guid, sln_config)) = key.split_once('.') else {
+                    continue;
+                };
+                let project_config = right.trim();
+                if sln_config.is_empty() || project_config.is_empty() {
+                    continue;
+                }
+                project_configs
+                    .entry(guid_key(guid))
+                    .or_default()
+                    .push((sln_config.to_string(), project_config.to_string()));
+            }
             _ => {}
         }
     }
@@ -331,6 +373,7 @@ fn parse_sln(text: &str) -> ParsedSln {
         projects,
         configurations,
         nested,
+        project_configs,
     }
 }
 
@@ -1131,6 +1174,26 @@ mod tests {
                 "readme.md"
             ]
         );
+    }
+
+    #[test]
+    fn reads_project_configuration_map() {
+        // 같은 이름의 구성이 없는 프로젝트는 `.sln`이 다른 구성(플랫폼까지)을 지정한다.
+        let text = "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Tools\", \"Tools\\Tools.vcxproj\", \"{22222222-2222-2222-2222-222222222222}\"\r\nEndProject\r\nGlobal\r\n\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\r\n\t\tDebug|x64 = Debug|x64\r\n\t\tRelease|x64 = Release|x64\r\n\tEndGlobalSection\r\n\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\r\n\t\t{22222222-2222-2222-2222-222222222222}.Debug|x64.ActiveCfg = ToolDebug|Win32\r\n\t\t{22222222-2222-2222-2222-222222222222}.Debug|x64.Build.0 = ToolDebug|Win32\r\n\t\t{22222222-2222-2222-2222-222222222222}.Release|x64.ActiveCfg = ToolDebug|Win32\r\n\tEndGlobalSection\r\nEndGlobal\r\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("All.sln"), text).unwrap();
+        let sln = load(dir.path(), Path::new("All.sln")).unwrap();
+        let tools = &sln.projects[0];
+        assert_eq!(
+            tools.configuration_map,
+            [
+                ("Debug|x64".to_string(), "ToolDebug|Win32".to_string()),
+                ("Release|x64".to_string(), "ToolDebug|Win32".to_string()),
+            ]
+        );
+        assert_eq!(tools.configuration_for("release|X64"), "ToolDebug|Win32");
+        // 지정이 없으면 솔루션 구성 이름 그대로.
+        assert_eq!(tools.configuration_for("Profile|x64"), "Profile|x64");
     }
 
     #[test]

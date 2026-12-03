@@ -1026,6 +1026,7 @@ mod tests {
             solution_folder: vec!["Libs".into()],
             items: vec![],
             loaded: true,
+            configuration_map: Vec::new(),
         };
         assert_eq!(project_target(&project), r"Libs\Core_Net");
     }

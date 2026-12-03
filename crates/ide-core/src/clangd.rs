@@ -545,6 +545,8 @@ impl Clangd {
         cfg: ClangdConfig,
         on_event: impl FnMut(ClangdEvent) + Send + 'static,
     ) -> io::Result<Clangd> {
+        // 명령이 바뀐 파일의 지난 색인은 버린다 (clangd가 스스로 다시 색인하지 않음, `compdb::forget_index`).
+        crate::compdb::forget_index(&cfg.cdb.dir, &cfg.cdb.stale_index);
         let clangd = Clangd {
             inner: Arc::new(Inner {
                 root: cfg.root,
@@ -580,7 +582,7 @@ impl Clangd {
     pub fn restart(&self, cdb: CdbReport) {
         let old = {
             let mut st = self.state();
-            st.cdb_dir = cdb.dir;
+            st.cdb_dir = cdb.dir.clone();
             st.stopped = false;
             st.gave_up = false;
             st.crashes.clear();
@@ -590,6 +592,8 @@ impl Clangd {
         if let Some(p) = old {
             p.shutdown(Duration::from_secs(1));
         }
+        // 지난 clangd가 멈춘 뒤에 지워야 다시 쓰이지 않는다.
+        crate::compdb::forget_index(&cdb.dir, &cdb.stale_index);
         if let Err(e) = self.spawn_process() {
             self.give_up(format!("clangd를 다시 띄우지 못했어요: {e}"));
         }

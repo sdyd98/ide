@@ -370,6 +370,7 @@ mod tests {
             dir: PathBuf::from("/tmp/cdb"),
             file_count: 42,
             failed_projects: Vec::new(),
+            stale_index: Vec::new(),
         }
     }
 

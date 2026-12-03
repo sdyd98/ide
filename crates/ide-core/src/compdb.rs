@@ -5,6 +5,10 @@
 //! 2. Windows + Visual Studio: 프로젝트마다 MSBuild `/t:_PrintIntellisenseInfo` (IntelliSense와 같은 값).
 //! 3. 그 밖: `.vcxproj`를 직접 읽어 대략 만든다.
 //!
+//!
+//! 2·3번은 프로젝트마다 `.sln`이 지정한 구성으로 읽는다 ([`SolutionProject::configuration_for`]). 솔루션에서
+//! "Release|x64"를 골라도 같은 이름의 구성이 없는 프로젝트는 다른 구성(플랫폼까지)을 쓰기 때문이다.
+//!
 //! 결과는 프로젝트 밖 앱 데이터의 clangd 작업 폴더에 쓴다 ([`work_dir`]). 블로킹이므로 화면은 백그라운드에서 부른다.
 
 use std::ffi::OsString;
@@ -60,6 +64,9 @@ pub struct CdbReport {
     pub file_count: usize,
     /// 명령을 못 뽑은 프로젝트 (이름, 한 줄 이유). 나머지 프로젝트로는 계속한다.
     pub failed_projects: Vec<(String, String)>,
+    /// 지난번과 명령이 달라진 파일 이름 (소문자). clangd를 띄우기 바로 전에 [`forget_index`]로
+    /// 이 파일들의 색인 조각을 지운다 (돌고 있는 clangd가 다시 쓰지 않게, 멈춘 뒤에).
+    pub stale_index: Vec<String>,
 }
 
 /// compile_commands.json 한 줄.
@@ -87,12 +94,13 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
         let bytes = std::fs::read(req.root.join(&found))?;
         let entries: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_file(&dir, &bytes)?;
+        let stale_index = write_file(&dir, &bytes)?;
         return Ok(CdbReport {
             source: CdbSource::Existing(found),
             dir,
             file_count: entries.len(),
             failed_projects: Vec::new(),
+            stale_index,
         });
     }
 
@@ -115,12 +123,13 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
     {
         let (entries, failed) = from_msbuild(req.root, solution, vs, req.settings, &configuration);
         if !entries.is_empty() {
-            write_entries(&dir, &entries)?;
+            let stale_index = write_entries(&dir, &entries)?;
             return Ok(CdbReport {
                 source: CdbSource::MsBuild,
                 dir,
                 file_count: entries.len(),
                 failed_projects: failed,
+                stale_index,
             });
         }
         failed_first = failed;
@@ -136,12 +145,13 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
             .unwrap_or_else(|| "C/C++ 소스 파일이 없어요".to_string());
         return Err(io::Error::other(why));
     }
-    write_entries(&dir, &entries)?;
+    let stale_index = write_entries(&dir, &entries)?;
     Ok(CdbReport {
         source: CdbSource::Vcxproj,
         dir,
         file_count: entries.len(),
         failed_projects: failed,
+        stale_index,
     })
 }
 
@@ -482,12 +492,13 @@ fn from_msbuild(
             let handles: Vec<_> = chunk
                 .iter()
                 .map(|p| {
+                    // 솔루션 구성이 아니라 `.sln`이 이 프로젝트에 지정한 구성으로 묻는다.
                     let args = intellisense_command(
                         vs,
                         root,
                         solution,
                         p,
-                        configuration,
+                        &p.configuration_for(configuration),
                         toolset.as_deref(),
                     );
                     let dir = root
@@ -841,13 +852,14 @@ fn from_vcxproj(
         }
         match crate::text::load(&root.join(&project.path)) {
             Ok(decoded) => {
-                let settings = read_vcxproj_settings(&decoded.text, configuration);
+                let configuration = project.configuration_for(configuration);
+                let settings = read_vcxproj_settings(&decoded.text, &configuration);
                 entries.extend(vcxproj_entries(
                     root,
                     solution,
                     project,
                     &settings,
-                    configuration,
+                    &configuration,
                 ));
             }
             Err(e) => failed.push((project.name.clone(), e.to_string())),
@@ -858,18 +870,93 @@ fn from_vcxproj(
 
 // ───────────────────────────── 쓰기 ─────────────────────────────
 
-fn write_entries(dir: &Path, entries: &[Entry]) -> io::Result<()> {
+fn write_entries(dir: &Path, entries: &[Entry]) -> io::Result<Vec<String>> {
     let json = serde_json::to_vec_pretty(entries).map_err(io::Error::other)?;
     write_file(dir, &json)
 }
 
 /// 임시 파일에 쓰고 바꿔치기 (clangd가 반쯤 쓴 파일을 읽지 않게).
-fn write_file(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+/// 지난번 파일과 견줘 명령이 달라진 파일 이름을 돌려준다 ([`changed_files`]).
+fn write_file(dir: &Path, bytes: &[u8]) -> io::Result<Vec<String>> {
+    let changed = std::fs::read(dir.join(FILE_NAME))
+        .map(|old| changed_files(&old, bytes))
+        .unwrap_or_default();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
     tmp.persist(dir.join(FILE_NAME)).map_err(|e| e.error)?;
-    Ok(())
+    Ok(changed)
+}
+
+/// 컴파일 명령 폴더 안에서 clangd가 배경 색인을 저장하는 곳.
+fn index_dir(dir: &Path) -> PathBuf {
+    dir.join(".cache").join("clangd").join("index")
+}
+
+/// 파일(절대 경로) → 그 파일의 명령 한 줄. 읽지 못하면 빈 목록.
+fn commands_by_file(bytes: &[u8]) -> std::collections::HashMap<String, serde_json::Value> {
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(bytes).unwrap_or_default();
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let file = Path::new(entry.get("file")?.as_str()?);
+            let dir = Path::new(entry.get("directory")?.as_str()?);
+            let key = dir.join(file).to_string_lossy().into_owned();
+            Some((key, entry))
+        })
+        .collect()
+}
+
+/// 지난번과 명령이 달라진(새로 생긴) 파일 이름 (소문자, 이름순, 중복 없음).
+fn changed_files(old: &[u8], new: &[u8]) -> Vec<String> {
+    let old = commands_by_file(old);
+    let mut changed: Vec<String> = commands_by_file(new)
+        .into_iter()
+        .filter(|(file, entry)| old.get(file) != Some(entry))
+        .filter_map(|(file, _)| {
+            Path::new(&file)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+        })
+        .collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
+/// 이 파일들(이름, 소문자, 이름순)의 clangd 색인 조각을 지운다. 지운 조각 수를 돌려준다.
+/// clangd가 멈춰 있을 때 부른다 (돌고 있으면 다시 써 버릴 수 있다).
+///
+/// clangd는 파일 내용이 그대로면 명령이 바뀌어도 다시 색인하지 않아, 틀린 명령(include 경로 없음 등)으로
+/// 만든 색인이 남는다 (실제 clangd로 확인). 조각이 없으면 clangd가 다음에 띄울 때 그 파일을 다시 색인한다.
+/// 조각 이름은 `<파일 이름>.<경로 해시>.idx`인데 해시는 clangd 판마다 다를 수 있어 파일 이름으로만 고른다.
+/// 그래서 다른 폴더의 같은 이름 파일 조각도 지워질 수 있다 (다시 색인될 뿐 틀리지 않는다).
+pub fn forget_index(dir: &Path, files: &[String]) -> usize {
+    if files.is_empty() {
+        return 0;
+    }
+    let Ok(shards) = std::fs::read_dir(index_dir(dir)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for shard in shards.flatten() {
+        let name = shard.file_name().to_string_lossy().to_lowercase();
+        // `<파일 이름>.<16자리 해시>.idx`
+        let Some((stem, hash)) = name
+            .strip_suffix(".idx")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if hash.len() == 16
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && files.binary_search_by(|f| f.as_str().cmp(stem)).is_ok()
+            && std::fs::remove_file(shard.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -1129,6 +1216,114 @@ mod tests {
             assert!(args.contains(&"-DGAME_EXPORTS"), "{args:?}");
             assert!(args.contains(&"-DUNICODE"), "{args:?}");
         }
+    }
+
+    #[test]
+    fn uses_project_configuration_from_solution() {
+        // 솔루션 "Release|x64"에서 Tools 프로젝트는 같은 이름의 구성이 없어 `.sln`이 "ToolDebug|Win32"를
+        // 지정한다. 그 구성의 include 경로·define이 명령에 들어가야 한다 (전에는 하나도 안 들어갔다).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Tools/inc")).unwrap();
+        std::fs::write(root.join("Tools/a.cpp"), "int a;\n").unwrap();
+        std::fs::write(
+            root.join("Tools/Tools.vcxproj"),
+            r#"<Project>
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="ToolDebug|Win32"><Configuration>ToolDebug</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='ToolDebug|Win32'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>TOOLS_ON;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup><ClCompile Include="a.cpp" /></ItemGroup>
+</Project>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("All.sln"),
+            "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Tools\", \"Tools\\Tools.vcxproj\", \"{22222222-2222-2222-2222-222222222222}\"\nEndProject\nGlobal\n\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\n\t\tRelease|x64 = Release|x64\n\tEndGlobalSection\n\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\n\t\t{22222222-2222-2222-2222-222222222222}.Release|x64.ActiveCfg = ToolDebug|Win32\n\tEndGlobalSection\nEndGlobal\n",
+        )
+        .unwrap();
+        let root = crate::project::Project::open(root)
+            .unwrap()
+            .root()
+            .to_path_buf();
+        let sln = crate::solution::load(&root, Path::new("All.sln")).unwrap();
+        let (entries, failed) = from_vcxproj(&root, &sln, "Release|x64");
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(entries.len(), 1);
+        let args = entries[0].arguments.clone().unwrap();
+        let inc = root
+            .join("Tools")
+            .join("inc")
+            .to_string_lossy()
+            .into_owned();
+        let (i, d) = if cfg!(windows) {
+            ("/I", "/D")
+        } else {
+            ("-I", "-D")
+        };
+        assert!(args.contains(&format!("{i}{inc}")), "{args:?}");
+        assert!(args.contains(&format!("{d}TOOLS_ON")), "{args:?}");
+    }
+
+    #[test]
+    fn changed_commands_drop_their_clangd_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = index_dir(dir.path());
+        std::fs::create_dir_all(&index).unwrap();
+        for name in [
+            "a.cpp.0A88107055DFA5A2.idx",
+            "b.cpp.1111111111111111.idx",
+            "c.cpp.2222222222222222.idx",
+            "a.cpp.notes",
+        ] {
+            std::fs::write(index.join(name), b"").unwrap();
+        }
+        let entry = |file: &str, flags: &str| {
+            format!(
+                r#"{{"directory":"/p","file":"{file}","arguments":["clang++",{flags}"-c","{file}"]}}"#
+            )
+        };
+        let old = format!(
+            "[{},{},{}]",
+            entry("a.cpp", ""),
+            entry("b.cpp", r#""-I/p/inc","#),
+            entry("c.cpp", "")
+        );
+        // 처음 쓸 때(지난 파일 없음)는 바뀐 것이 없다.
+        assert!(write_file(dir.path(), old.as_bytes()).unwrap().is_empty());
+
+        // a.cpp만 명령이 바뀜(include 경로가 생김), b·c는 그대로.
+        let new = format!(
+            "[{},{},{}]",
+            entry("a.cpp", r#""-I/p/inc","#),
+            entry("b.cpp", r#""-I/p/inc","#),
+            entry("c.cpp", "")
+        );
+        let stale = write_file(dir.path(), new.as_bytes()).unwrap();
+        assert_eq!(stale, ["a.cpp"]);
+        assert_eq!(std::fs::read_dir(&index).unwrap().count(), 4);
+        assert_eq!(forget_index(dir.path(), &stale), 1);
+        let mut left: Vec<String> = std::fs::read_dir(&index)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "a.cpp.notes",
+                "b.cpp.1111111111111111.idx",
+                "c.cpp.2222222222222222.idx"
+            ]
+        );
+        // 같은 내용을 다시 쓰면 바뀐 것이 없다.
+        assert!(write_file(dir.path(), new.as_bytes()).unwrap().is_empty());
     }
 
     #[test]
