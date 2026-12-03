@@ -521,6 +521,7 @@ fn is_vcxproj(path: &Path) -> bool {
 struct VcxSettings {
     include_dirs: Vec<String>,
     defines: Vec<String>,
+    forced_includes: Vec<String>,
     language_standard: Option<String>,
     unicode: bool,
 }
@@ -606,6 +607,9 @@ fn read_vcxproj_settings(xml: &str, configuration: &str) -> VcxSettings {
             for v in element_values(cl, "PreprocessorDefinitions") {
                 s.defines.extend(split_list(&unescape(&v)));
             }
+            for v in element_values(cl, "ForcedIncludeFiles") {
+                s.forced_includes.extend(split_list(&unescape(&v)));
+            }
             for v in element_values(cl, "LanguageStandard") {
                 if !v.is_empty() {
                     s.language_standard = Some(v);
@@ -616,12 +620,12 @@ fn read_vcxproj_settings(xml: &str, configuration: &str) -> VcxSettings {
     s
 }
 
-fn expand_dir(
+fn expand_vars(
     entry: &str,
     project_dir: &Path,
     sln_dir: &Path,
     vars: &[(&str, String)],
-) -> Option<PathBuf> {
+) -> Option<String> {
     let mut s = entry.trim().to_string();
     if s.is_empty() {
         return None;
@@ -648,6 +652,16 @@ fn expand_dir(
     if s.contains("$(") || s.contains("%(") {
         return None;
     }
+    Some(s)
+}
+
+fn expand_dir(
+    entry: &str,
+    project_dir: &Path,
+    sln_dir: &Path,
+    vars: &[(&str, String)],
+) -> Option<PathBuf> {
+    let mut s = expand_vars(entry, project_dir, sln_dir, vars)?;
     if looks_absolute_windows(&s) {
         return cfg!(windows).then(|| crate::solution::normalize(Path::new(&s)));
     }
@@ -658,6 +672,24 @@ fn expand_dir(
         return Some(crate::solution::normalize(Path::new(&s)));
     }
     Some(crate::solution::join_entry(project_dir, &s))
+}
+
+fn resolve_forced_include(
+    name: &str,
+    source_dir: &Path,
+    include_dirs: &[PathBuf],
+    project_dir: &Path,
+) -> String {
+    if Path::new(name).is_absolute() {
+        return name.to_string();
+    }
+    std::iter::once(source_dir)
+        .chain(include_dirs.iter().map(PathBuf::as_path))
+        .chain(std::iter::once(project_dir))
+        .map(|d| crate::solution::join_entry(d, name))
+        .find(|c| c.is_file())
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string())
 }
 
 fn std_flag(language_standard: Option<&str>) -> &'static str {
@@ -709,16 +741,28 @@ fn vcxproj_entries(
     ];
     let mut flags: Vec<String> = Vec::new();
     let windows = cfg!(windows);
-    for d in &settings.include_dirs {
-        if let Some(p) = expand_dir(d, &project_dir, &sln_dir, &vars) {
-            let p = p.to_string_lossy().into_owned();
-            flags.push(if windows {
-                format!("/I{p}")
-            } else {
-                format!("-I{p}")
-            });
-        }
+    let include_dirs: Vec<PathBuf> = settings
+        .include_dirs
+        .iter()
+        .filter_map(|d| expand_dir(d, &project_dir, &sln_dir, &vars))
+        .collect();
+    for p in &include_dirs {
+        let p = p.to_string_lossy();
+        flags.push(if windows {
+            format!("/I{p}")
+        } else {
+            format!("-I{p}")
+        });
     }
+    let forced: Vec<String> = settings
+        .forced_includes
+        .iter()
+        .filter_map(|f| expand_vars(f, &project_dir, &sln_dir, &vars))
+        .filter(|f| windows || !looks_absolute_windows(f))
+        .map(|f| if windows { f } else { f.replace('\\', "/") })
+        .collect();
+    let mut forced_by_dir: std::collections::HashMap<PathBuf, Vec<String>> =
+        std::collections::HashMap::new();
     let mut defines: Vec<&str> = settings
         .defines
         .iter()
@@ -767,6 +811,21 @@ fn vcxproj_entries(
                 a
             };
             args.extend(flags.iter().cloned());
+            let source_dir = file.parent().unwrap_or(&project_dir).to_path_buf();
+            let resolved = forced_by_dir.entry(source_dir).or_insert_with_key(|dir| {
+                forced
+                    .iter()
+                    .map(|f| resolve_forced_include(f, dir, &include_dirs, &project_dir))
+                    .collect()
+            });
+            for f in resolved.iter() {
+                if windows {
+                    args.push(format!("/FI{f}"));
+                } else {
+                    args.push("-include".into());
+                    args.push(f.clone());
+                }
+            }
             args.push("-c".into());
             args.push(file.to_string_lossy().into_owned());
             Entry {
@@ -1191,6 +1250,70 @@ mod tests {
         };
         assert!(args.contains(&format!("{i}{inc}")), "{args:?}");
         assert!(args.contains(&format!("{d}TOOLS_ON")), "{args:?}");
+    }
+
+    #[test]
+    fn passes_forced_include_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Game/src/net")).unwrap();
+        std::fs::create_dir_all(root.join("Game/common")).unwrap();
+        std::fs::write(root.join("Game/src/net/a.cpp"), "int a = PCH_VALUE;\n").unwrap();
+        std::fs::write(root.join("Game/src/net/pch.h"), "#define PCH_VALUE 1\n").unwrap();
+        std::fs::write(root.join("Game/common/force.h"), "\n").unwrap();
+        std::fs::write(root.join("Game/top.h"), "\n").unwrap();
+        std::fs::write(
+            root.join("Game/Game.vcxproj"),
+            r#"<Project>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <ForcedIncludeFiles>pch.h;force.h;$(ProjectDir)top.h;missing.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup><ClCompile Include="src\net\a.cpp" /></ItemGroup>
+</Project>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Game.sln"),
+            "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Game\", \"Game\\Game.vcxproj\", \"{33333333-3333-3333-3333-333333333333}\"\nEndProject\n",
+        )
+        .unwrap();
+        let root = crate::project::Project::open(root)
+            .unwrap()
+            .root()
+            .to_path_buf();
+        let sln = crate::solution::load(&root, Path::new("Game.sln")).unwrap();
+        let (entries, failed) = from_vcxproj(&root, &sln, "Debug|x64");
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(entries.len(), 1);
+        let args = entries[0].arguments.clone().unwrap();
+        let path = |p: &str| {
+            crate::solution::join_entry(&root, p)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let expected = [
+            path("Game/src/net/pch.h"),
+            path("Game/common/force.h"),
+            path("Game/top.h"),
+            "missing.h".to_string(),
+        ];
+        let forced: Vec<String> = if cfg!(windows) {
+            args.iter()
+                .filter_map(|a| a.strip_prefix("/FI").map(str::to_string))
+                .collect()
+        } else {
+            args.windows(2)
+                .filter(|w| w[0] == "-include")
+                .map(|w| w[1].clone())
+                .collect()
+        };
+        assert_eq!(forced, expected, "{args:?}");
+        let c = args.iter().position(|a| a == "-c").unwrap();
+        assert!(args[..c].iter().any(|a| a.ends_with("top.h")), "{args:?}");
     }
 
     #[test]

@@ -26,8 +26,8 @@
   - 심볼 검색(어디서나 검색, 심볼로 이동)·구조 창·헤더↔소스·"바뀐 함수" 칩은 지금 엔진 그대로.
 - **컴파일 명령 (compile_commands.json) 만드는 순서** (`compdb::generate`):
   1. 이미 있는 `compile_commands.json` (루트, `build*/` 한 단계 아래, CMake 등). 그대로 옮겨 쓴다.
-  2. Windows + Visual Studio: 프로젝트마다 MSBuild `/t:_PrintIntellisenseInfo` (Visual Studio IntelliSense와 같은 값). 빌드 설정(`.ide/build.json`)의 구성·도구 집합 대신 쓰기를 따른다. 미리 컴파일된 헤더 옵션(`/Yu /Yc /Fp`)은 뺀다. 시험에서 프로젝트 6개 2초.
-  3. 그 밖(Visual Studio 없음, macOS): `.vcxproj`를 직접 읽어 **대략** 만든다 (구성에 맞는 include 경로·`#define`·C++ 버전, `$(ProjectDir)` 같은 기본 변수만 풀고 모르는 변수가 든 경로는 버린다). Windows 전용 헤더는 없으니 그 헤더를 쓰는 파일은 답이 덜 정확하다.
+  2. Windows + Visual Studio: 프로젝트마다 MSBuild `/t:_PrintIntellisenseInfo` (Visual Studio IntelliSense와 같은 값). 빌드 설정(`.ide/build.json`)의 구성·도구 집합 대신 쓰기를 따른다. 미리 컴파일된 헤더 옵션(`/Yu /Yc /Fp`)은 뺀다 (clangd는 외부 PCH를 쓰지 않고 무시한다. 2026-12-04 Apple clangd 21에서 `-include-pch`만 주면 PCH 내용이 안 보이고, 없는 PCH 파일을 줘도 오류 없음을 확인). 시험에서 프로젝트 6개 2초.
+  3. 그 밖(Visual Studio 없음, macOS): `.vcxproj`를 직접 읽어 **대략** 만든다 (구성에 맞는 include 경로·`#define`·C++ 버전·강제 include(`ForcedIncludeFiles`, 소스 폴더 → include 경로 → 프로젝트 폴더 순으로 찾음), `$(ProjectDir)` 같은 기본 변수만 풀고 모르는 변수가 든 경로는 버린다). Windows 전용 헤더는 없으니 그 헤더를 쓰는 파일은 답이 덜 정확하다.
 - **clangd 작업 폴더는 프로젝트 밖** (앱 로컬 데이터 아래 `clangd/<루트 폴더 이름>-<해시 8자>/`. Windows `%LOCALAPPDATA%\ide`, macOS `~/Library/Application Support/ide`). 여기에 만든 `compile_commands.json`을 두고 `--compile-commands-dir`로 넘긴다. clangd 색인(`.cache/clangd/index`)도 여기 생기므로 사용자 저장소를 더럽히지 않는다. 두 번째 열기부터 색인 약 1초.
 - **clangd 찾기·받기:** 설정한 경로 → 앱이 받아 둔 것 → `PATH`(macOS는 Xcode 명령줄 도구의 `/usr/bin/clangd` 포함) 순. 버전 15 미만은 쓰지 않는다 (UTF-8 위치, 호출 관계).
   - Windows에서 없으면 화면이 "clangd 받기"를 보여 주고, 누르면 공식 배포본(github.com/clangd/clangd 23.1.0, 약 30MB, SHA-256 확인)을 앱 로컬 데이터의 `clangd-bin/`에 받는다. 시스템 `curl.exe`·`tar.exe`(Windows 10 이상 기본) 사용. **누르기 전에는 받지 않는다.**
