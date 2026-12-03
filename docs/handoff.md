@@ -4,6 +4,29 @@
 
 ---
 
+## 2026-12-04 · Claude · 고친 clangd로 배경 색인에 PCH 쓰기 (`clangd-pch`)
+
+사용자가 고름: "clangd 직접 고쳐 빌드" (`decisions.md` 2026-12-04). 자세한 것은 `docs/clangd-pch.md`.
+
+### 한 일
+- `tools/clangd-pch/`: LLVM 23.1.0 clangd 패치, macOS·Windows 빌드·설치 스크립트. 설치 위치는 앱 로컬 데이터의 `clangd-pch/`.
+- `ide-core::pch`(새 모듈), `compdb`: `/Yu`·`/Yc`와 `.vcxproj` `PrecompiledHeader` 설정을 읽어 PCH를 만들고 쓰는 파일 명령에 붙인다. 의존 파일이 그대로면 다시 만들지 않는다. PCH 옵션만 바뀐 것은 색인을 지우지 않는다.
+- `ide-core::clangd`: 설정 경로 다음에 고친 clangd를 찾고, `--help`에 옵션이 있으면 `--background-index-pch`로 띄운다. `Clangd::binary()`.
+- `ide-app`: 컴파일 명령 만들 때 PCH clangd를 넘김(두 곳), 상태 줄 설명에 "미리 컴파일된 헤더로 색인: N개".
+- 고친 clangd를 이 Mac(`~/Library/Application Support/ide/clangd-pch`)과 winbox(`%LOCALAPPDATA%\ide\clangd-pch`)에 설치했다. 빌드 폴더는 Mac `~/ai-project/clangd-pch`, winbox `%USERPROFILE%\clangd-pch`.
+
+### 확인한 것
+- macOS: fmt·clippy·전체 테스트, 실제 PCH 만들기 시험(`emits_pch_with_patched_clangd_from_env`), 시험 프로젝트 속도(9.6초 → 1.3초, 결과 같음, 낡은 PCH·pch.h 안 쓰는 파일은 PCH 없이 색인).
+- macOS 실제 창: PCH 시험 솔루션(82개 파일)을 열면 PCH 1개를 만들고 "정밀 탐색"까지, 상태 줄 설명에 "미리 컴파일된 헤더로 색인: 1개".
+- winbox: fmt·clippy·전체 테스트, 실제 PCH 만들기 시험, 사용자 프로젝트 복사본 첫 색인 70~72초 → 43~48초(+PCH 만들기 5~8초), 참조 53줄 모두 같음.
+
+### 확인 못 한 것
+- Windows 실제 창에서 상태 줄 설명.
+- 편집 중 pch.h를 저장하면 그 세션에서는 PCH가 낡아 PCH 없이 색인된다(결과는 같고 느리기만 함). 다음에 열 때 다시 만든다.
+
+### 다음 할 일 (제안)
+- 프로젝트 설정은 PCH를 안 쓰지만 파일 첫 줄이 같은 헤더를 include하는 경우(사용자 프로젝트 GameServer)에도 색인용 PCH를 쓰면 더 빨라질 수 있다.
+
 ## 2026-12-04 · Claude · .vcxproj 대략 읽기에서 강제 include 넘기기, clangd PCH 확인 (`vcxproj-forced-include`)
 
 사용자 질문: clangd가 색인할 때 PCH를 쓰는가. 쓸 수 있게 해야 한다(LLVM).
