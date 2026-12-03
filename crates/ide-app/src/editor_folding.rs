@@ -1,8 +1,3 @@
-//! C/C++ 코드 접기 하이라이터 (`#include` 묶음 자동 접기 포함).
-//!
-//! `gpui-component` 기본 하이라이터는 여러 줄짜리 AST 노드만 접기 후보로 올리므로,
-//! Rider처럼 연속된 `#include` 지시어 묶음도 함께 접을 수 있게 커스텀 `InputHighlighter`를 제공한다.
-
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
@@ -14,8 +9,6 @@ use gpui_kit::component::highlighter::{LanguageRegistry, SyntaxHighlighter};
 use gpui_kit::{Context, HighlightStyle, SharedString, Window};
 use tree_sitter::{InputEdit, Point};
 
-/// 편집기용 커스텀 하이라이터 팩토리.
-/// C/C++ 파일에서 기존 구문 블록 접기에 더해 연속된 `#include` 묶음 접기 범위를 함께 돌려준다.
 pub fn editor_highlighter_factory() -> InputHighlighterFactory {
     Rc::new(|language| {
         LanguageRegistry::singleton()
@@ -25,13 +18,6 @@ pub fn editor_highlighter_factory() -> InputHighlighterFactory {
     })
 }
 
-/// C/C++ 소스에서 2줄 이상 이어진 `#include` 묶음의 `(start_row, end_row_exclusive)` 목록을 찾는다.
-///
-/// - 두 `#include` 사이의 빈 줄과 `//` 한 줄 주석은 같은 묶음으로 포함한다.
-/// - 묶음 끝 뒤의 빈 줄·주석은 포함하지 않는다.
-/// - `#ifdef`/`#endif`/`#pragma` 등 다른 전처리 지시어나 코드가 나오면 묶음을 끊는다.
-/// - 반환되는 `end_row_exclusive`는 `FoldRange::new(start, end_exclusive)`에 바로 넘길 수 있다
-///   (`gpui-base` `FoldMap`이 `start + 1 .. end_exclusive` 줄을 숨김).
 pub fn find_include_groups(text: &str) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
     let mut group_start: Option<usize> = None;
@@ -45,7 +31,6 @@ pub fn find_include_groups(text: &str) -> Vec<(usize, usize)> {
             }
             last_include = row;
         } else if group_start.is_some() && (trimmed.is_empty() || trimmed.starts_with("//")) {
-            // 묶음 중간의 빈 줄·한 줄 주석은 다음 `#include`가 이어질 수 있으므로 보류한다.
         } else if let Some(start) = group_start.take()
             && last_include > start
         {
@@ -60,7 +45,6 @@ pub fn find_include_groups(text: &str) -> Vec<(usize, usize)> {
     groups
 }
 
-/// 줄 앞 공백을 뗀 문자열이 `#include` 지시어인지 판별한다.
 pub fn is_include_line(trimmed: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix('#') else {
         return false;
@@ -75,7 +59,6 @@ pub fn is_include_line(trimmed: &str) -> bool {
         || after.starts_with('"')
 }
 
-/// `Rope`에서 2줄 이상 이어진 `#include` 묶음의 `FoldRange` 목록을 뽑는다.
 fn find_include_fold_ranges_rope(text: &Rope) -> Vec<FoldRange> {
     let mut groups = Vec::new();
     let mut group_start: Option<usize> = None;
@@ -91,7 +74,6 @@ fn find_include_fold_ranges_rope(text: &Rope) -> Vec<FoldRange> {
             }
             last_include = row;
         } else if group_start.is_some() && (trimmed.is_empty() || trimmed.starts_with("//")) {
-            // 중간 빈 줄·주석 보류
         } else if let Some(start) = group_start.take()
             && last_include > start
         {
@@ -190,7 +172,6 @@ fn to_tree_sitter_edit(edit: BaseInputEdit) -> InputEdit {
     }
 }
 
-/// AST의 여러 줄 노드를 접기 후보로 뽑는다 (`gpui-component` 기본 규칙과 동일).
 fn extract_fold_ranges_in_rows(
     tree: &tree_sitter::Tree,
     text: &Rope,

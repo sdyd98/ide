@@ -1,11 +1,3 @@
-//! 하단 "찾기" 도구 창 (`Entity<FindPanel>`, `⌥3` / `Alt+3`).
-//!
-//! - 참조 찾기(`⇧F12`): 호출 / 정의·선언 / 그 밖의 사용 / 확실하지 않음(기본 접힘) 4묶음으로 보여 준다.
-//! - 부르는 곳(`⌥⌘F`): 먼저 `SymbolIndex`의 `UsageKind::Call`을 `container`별로 즉시 보여 주고,
-//!   `clangd` 답(`Calls(Incoming)`)이 도착하면 통째로 바꿔 머리에 `"정확"` 칩을 붙인다.
-//! - 부르는 대상: `clangd`의 `Calls(Outgoing)` 전용. 항목 = 불리는 함수, 펼치면 호출 줄들, 누르면 이동.
-//! - 맨 위에 `"다른 클래스의 같은 이름 N건은 뺐어요"` 안내를 표시한다 (`clangd` 정확 답에는 숨김).
-
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
@@ -20,34 +12,29 @@ use crate::keymap::{self, ShortcutId};
 use crate::symbols_ui::{format_symbol_location, symbol_kind_visual, usage_kind_visual};
 use crate::theme::*;
 
-/// 찾기 도구 창 표시 모드.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindViewMode {
-    /// 참조 전체 (호출 / 정의·선언 / 그 밖의 사용 / 확실하지 않음).
     Usages,
-    /// 부르는 곳 (이 함수를 부르는 함수들).
     IncomingCalls,
-    /// 부르는 대상 (이 함수가 부르는 함수들, clangd 전용).
     OutgoingCalls,
 }
 
-/// 찾기 도구 창에서 워크벤치로 알리는 이벤트.
 pub enum FindPanelEvent {
-    /// 결과 항목을 눌러 해당 파일·줄·열로 이동.
-    JumpTo { path: PathBuf, line: u32, col: u32 },
-    /// 현재 대상 심볼·모드를 다시 검색.
+    JumpTo {
+        path: PathBuf,
+        line: u32,
+        col: u32,
+    },
     Refresh {
         target: Symbol,
         mode: FindViewMode,
         query_pos: Option<(PathBuf, u32, u32)>,
     },
-    /// "라이브러리 포함" 토글 또는 `[포함해서 찾기]` 클릭으로 검색 범위가 바뀜.
     ScopeChanged {
         target: Option<Symbol>,
         mode: FindViewMode,
         query_pos: Option<(PathBuf, u32, u32)>,
     },
-    /// 머리글 모드 전환("참조 전체" / "부르는 곳" / "부르는 대상") 클릭.
     ModeChanged {
         target: Option<Symbol>,
         mode: FindViewMode,
@@ -55,7 +42,6 @@ pub enum FindPanelEvent {
     },
 }
 
-/// 참조 전체 모드에서 나눈 4개 묶음.
 #[derive(Debug, Default)]
 pub struct UsageGroups<'a> {
     pub calls: Vec<&'a Usage>,
@@ -70,12 +56,9 @@ impl<'a> UsageGroups<'a> {
     }
 }
 
-/// 호출하는 곳 모드에서 `container`(부른 함수)별로 묶은 결과.
 #[derive(Debug, Default)]
 pub struct IncomingCallGroups<'a> {
-    /// `(부른 함수 이름, 호출 목록)` 정렬 목록.
     pub callers: Vec<(String, Vec<&'a Usage>)>,
-    /// 확실하지 않은 호출(`!sure && Call`).
     pub uncertain_calls: Vec<&'a Usage>,
 }
 
@@ -85,7 +68,6 @@ impl<'a> IncomingCallGroups<'a> {
     }
 }
 
-/// 참조 목록을 계약서 4-3 순서(호출 / 정의·선언 / 그 밖의 사용 / 확실하지 않음)로 묶는다.
 pub fn group_usages(items: &[Usage]) -> UsageGroups<'_> {
     let mut groups = UsageGroups::default();
     for item in items {
@@ -102,7 +84,6 @@ pub fn group_usages(items: &[Usage]) -> UsageGroups<'_> {
     groups
 }
 
-/// 참조 목록에서 호출(`UsageKind::Call`)만 골라 `container`(부른 함수)별로 묶는다.
 pub fn group_incoming_calls(items: &[Usage]) -> IncomingCallGroups<'_> {
     let mut by_caller: BTreeMap<String, Vec<&Usage>> = BTreeMap::new();
     let mut uncertain_calls = Vec::new();
@@ -126,7 +107,6 @@ pub fn group_incoming_calls(items: &[Usage]) -> IncomingCallGroups<'_> {
     }
 }
 
-/// `Calls` 결과의 표시 건수 (호출 위치 총합, 호출 위치가 비어 있는 간선만 있으면 간선 수).
 pub fn calls_result_count(calls: &Calls) -> usize {
     let sites: usize = calls.edges.iter().map(|e| e.sites.len()).sum();
     if sites > 0 { sites } else { calls.edges.len() }
@@ -135,33 +115,21 @@ pub fn calls_result_count(calls: &Calls) -> usize {
 const GROUP_UNCERTAIN: &str = "group:uncertain";
 const GROUP_UNCERTAIN_CALLS: &str = "group:uncertain-calls";
 
-/// 하단 "찾기" 도구 창 독립 엔티티.
 pub struct FindPanel {
     project_opened: bool,
     mode: FindViewMode,
-    /// "라이브러리 포함" 토글 상태 (기본 false = 내 코드만). 창을 닫아도 마지막 선택을 기억한다.
     include_libraries: bool,
-    /// 현재 로딩 중이거나 표시 중인 대상 심볼 (로딩 중 토글·모드 변경 시에도 재검색 가능).
     current_target: Option<Symbol>,
-    /// clangd 질의에 재사용할 원래 커서 또는 심볼 이름 자리 `(경로, 1-based 줄, 0-based 바이트 열)`.
     current_query_pos: Option<(PathBuf, u32, u32)>,
     loading_name: Option<String>,
-    /// 6단계: `clangd` 정밀 질의가 백그라운드에서 진행 중인지 여부 (`"clangd 확인 중…"` 표시).
     clangd_checking: bool,
-    /// 6단계: 현재 표시 중인 결과가 `clangd` 정밀 답인지 여부 (`"정확"` 칩 표시).
     is_exact: bool,
     usages: Option<Usages>,
-    /// 6단계: `clangd::calls`로 받은 부르는 곳 / 부르는 대상 결과.
     calls: Option<Calls>,
-    /// 준비 전 안내 등 빈 결과 메시지 (예: `"정밀 탐색이 준비되면 보여요"`).
     status_message: Option<String>,
-    /// 현재 결과를 검색할 때 적용한 범위.
     result_scope: UsageScope,
-    /// `UsageScope::Project`로 찾았을 때 같은 이름이 언급된 라이브러리 파일 수.
     library_mentions: usize,
-    /// 접혀 있는 그룹 키 집합. 확실하지 않은 묶음은 기본으로 접어 둔다.
     collapsed_groups: HashSet<String>,
-    /// 마지막으로 클릭한 항목 식별자(강조 표시용).
     selected_key: Option<(PathBuf, u32, u32)>,
 }
 
@@ -192,7 +160,6 @@ impl FindPanel {
         self.is_exact
     }
 
-    /// 현재 "라이브러리 포함" 토글에 대응하는 `UsageScope` (기본 `UsageScope::Project`).
     pub fn usage_scope(&self) -> UsageScope {
         if self.include_libraries {
             UsageScope::All
@@ -201,7 +168,6 @@ impl FindPanel {
         }
     }
 
-    /// 외부(예: 사용처 팝업의 `[포함해서 찾기]`)에서 "라이브러리 포함" 토글 상태를 바꾼다.
     pub fn set_include_libraries(&mut self, include: bool, cx: &mut Context<Self>) {
         if self.include_libraries != include {
             self.include_libraries = include;
@@ -266,7 +232,6 @@ impl FindPanel {
         cx.notify();
     }
 
-    /// 참조 목록(`SymbolIndex` 빠른 답 또는 `clangd::usages` 정확 답)을 반영한다.
     #[allow(clippy::too_many_arguments)]
     pub fn set_result(
         &mut self,
@@ -298,7 +263,6 @@ impl FindPanel {
         cx.notify();
     }
 
-    /// `clangd::calls` 정밀 호출 관계(부르는 곳 / 부르는 대상) 결과를 반영한다.
     pub fn set_calls_result(
         &mut self,
         calls: Calls,
@@ -327,7 +291,6 @@ impl FindPanel {
         cx.notify();
     }
 
-    /// `clangd` 확인 중 표시만 바꾼다 (실패·시간 초과 시 지금 엔진 답을 유지하면서 표시만 제거).
     pub fn set_clangd_checking(&mut self, checking: bool, cx: &mut Context<Self>) {
         if self.clangd_checking != checking {
             self.clangd_checking = checking;
@@ -335,7 +298,6 @@ impl FindPanel {
         }
     }
 
-    /// 준비 전("정밀 탐색이 준비되면 보여요")이나 빈 결과 안내를 표시한다.
     pub fn set_status_message(
         &mut self,
         target: Option<Symbol>,
@@ -676,7 +638,6 @@ impl FindPanel {
                 .child(div().text_color(rgb(MUTED)).child(msg.clone()));
         }
 
-        // clangd 정밀 호출 관계 (`Calls`: Incoming / Outgoing)
         if let Some(calls) = &self.calls {
             return self.render_calls_body(calls, cx);
         }

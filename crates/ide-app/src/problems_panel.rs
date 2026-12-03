@@ -1,9 +1,3 @@
-//! 하단 "문제" 도구 창 (`Entity<ProblemsPanel>`).
-//!
-//! - 2단계에서는 빌드 파일 짝 검사(`ide_core::buildfiles::BuildFileIssue`) 결과를 보여 준다.
-//! - 항목을 누르면 해당 빌드 파일(`.vcxproj`, `.vcxproj.filters`, `CMakeLists.txt`)을 편집 탭으로 연다.
-//! - 5단계에서 실제 빌드 오류·경고 목록이 같은 창에 합쳐진다.
-
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
@@ -15,15 +9,11 @@ use ide_core::buildfiles::{BuildFileIssue, IssueKind};
 use crate::changes_panel::normalize_rel_path;
 use crate::theme::*;
 
-/// 문제 도구 창에서 워크벤치로 알리는 이벤트.
 pub enum ProblemsPanelEvent {
-    /// 문제 항목을 눌러 해당 빌드 파일 열기 요청.
     OpenBuildFile(PathBuf),
-    /// 보조 버튼으로 원인 C++ 파일 열기 요청.
     OpenSourceFile(PathBuf),
 }
 
-/// 하단 "문제" 도구 창 독립 엔티티.
 pub struct ProblemsPanel {
     project_opened: bool,
     issues: Vec<BuildFileIssue>,

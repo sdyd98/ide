@@ -1,17 +1,9 @@
-//! 파일 읽기·저장: 인코딩 감지와 줄바꿈 보존 (docs/stage1-contract.md 2-1, plan 3-7).
-//!
-//! - 인코딩 감지 순서: BOM(UTF-8 / UTF-16 LE / UTF-16 BE) → UTF-8 → CP949.
-//! - 변환 중 깨진 글자가 생기면 `is_lossy()`. 그런 파일은 저장하지 않는다 (원본 바이트 보호).
-//! - 줄바꿈은 읽을 때 LF로 바꾸고, 저장할 때 되돌린다. CRLF·LF가 섞인 파일은 고치지 않은 줄의
-//!   원래 줄바꿈을 지킨다 (그래야 git diff에 손대지 않은 줄이 섞이지 않는다).
-
 use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// 파일 인코딩.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     Utf8,
@@ -22,7 +14,6 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    /// 상태바에 보여 줄 이름.
     pub fn label(self) -> &'static str {
         match self {
             Encoding::Utf8 => "UTF-8",
@@ -34,17 +25,14 @@ impl Encoding {
     }
 }
 
-/// 파일 줄바꿈.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineEnding {
     Lf,
     Crlf,
-    /// CRLF와 LF가 섞여 있다. 저장할 때 고치지 않은 줄은 원래 줄바꿈을 지킨다.
     Mixed,
 }
 
 impl LineEnding {
-    /// 상태바에 보여 줄 이름.
     pub fn label(self) -> &'static str {
         match self {
             LineEnding::Lf => "LF",
@@ -54,16 +42,13 @@ impl LineEnding {
     }
 }
 
-/// 혼합 줄바꿈 파일의 원래 상태: LF로 바꾼 원래 줄들과, 줄마다 CRLF였는지.
 #[derive(Debug)]
 struct MixedLines {
     lines: Vec<String>,
     crlf: Vec<bool>,
-    /// 새로 생긴 줄에 쓸 줄바꿈 (더 많이 쓰인 쪽).
     crlf_for_new: bool,
 }
 
-/// 읽은 파일의 형식. 저장할 때 그대로 돌려준다.
 #[derive(Debug, Clone)]
 pub struct TextFormat {
     encoding: Encoding,
@@ -81,25 +66,20 @@ impl TextFormat {
         self.line_ending
     }
 
-    /// 변환 중 깨진 글자가 생긴 파일. 화면은 읽기 전용으로 연다.
     pub fn is_lossy(&self) -> bool {
         self.lossy
     }
 }
 
-/// 읽은 결과.
 #[derive(Debug, Clone)]
 pub struct Decoded {
-    /// 줄바꿈은 항상 LF.
     pub text: String,
     pub format: TextFormat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
-    /// 원래 인코딩으로 쓸 수 없는 글자가 있다. 줄 번호는 1부터.
     Unmappable { line: usize, ch: char },
-    /// 깨진 글자가 생긴 파일은 저장하지 않는다.
     LossySource,
 }
 
@@ -150,7 +130,6 @@ impl From<EncodeError> for SaveError {
     }
 }
 
-/// 바이트를 글자로 바꾼다.
 pub fn decode(bytes: &[u8]) -> Decoded {
     let (raw, encoding, lossy) = decode_raw(bytes);
     let (text, line_ending, mixed) = normalize_line_endings(&raw);
@@ -180,12 +159,10 @@ fn decode_raw(bytes: &[u8]) -> (String, Encoding, bool) {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return (text.to_owned(), Encoding::Utf8, false);
     }
-    // WHATWG의 EUC-KR은 Windows CP949(UHC)를 포함한다.
     let (text, had_errors) = encoding_rs::EUC_KR.decode_without_bom_handling(bytes);
     (text.into_owned(), Encoding::Cp949, had_errors)
 }
 
-/// CRLF를 LF로 바꾸고, 원래 줄바꿈 상태를 알아낸다. 홀로 있는 CR은 글자로 둔다.
 fn normalize_line_endings(raw: &str) -> (String, LineEnding, Option<Arc<MixedLines>>) {
     let crlf_count = raw.matches("\r\n").count();
     let lf_count = raw.matches('\n').count() - crlf_count;
@@ -196,7 +173,6 @@ fn normalize_line_endings(raw: &str) -> (String, LineEnding, Option<Arc<MixedLin
     if lf_count == 0 {
         return (text, LineEnding::Crlf, None);
     }
-    // 혼합: 줄마다 원래 줄바꿈을 기억한다.
     let mut lines = Vec::new();
     let mut crlf = Vec::new();
     for piece in raw.split('\n') {
@@ -211,13 +187,11 @@ fn normalize_line_endings(raw: &str) -> (String, LineEnding, Option<Arc<MixedLin
             }
         }
     }
-    // 마지막 조각은 줄바꿈 뒤의 나머지라서 줄바꿈 정보가 없다.
     crlf.pop();
-    if let Some(last) = lines.last_mut() {
-        // split 결과의 마지막 조각에 붙은 \r은 줄바꿈이 아니라 글자였으므로 되돌린다.
-        if raw.ends_with('\r') {
-            last.push('\r');
-        }
+    if let Some(last) = lines.last_mut()
+        && raw.ends_with('\r')
+    {
+        last.push('\r');
     }
     let mixed = MixedLines {
         lines,
@@ -227,12 +201,10 @@ fn normalize_line_endings(raw: &str) -> (String, LineEnding, Option<Arc<MixedLin
     (text, LineEnding::Mixed, Some(Arc::new(mixed)))
 }
 
-/// 파일을 읽는다.
 pub fn load(path: &Path) -> io::Result<Decoded> {
     Ok(decode(&std::fs::read(path)?))
 }
 
-/// 원래 인코딩과 줄바꿈으로 되돌려 바이트로 만든다.
 pub fn encode(text: &str, format: &TextFormat) -> Result<Vec<u8>, EncodeError> {
     if format.lossy {
         return Err(EncodeError::LossySource);
@@ -266,7 +238,6 @@ pub fn encode(text: &str, format: &TextFormat) -> Result<Vec<u8>, EncodeError> {
     Ok(bytes)
 }
 
-/// CP949로 쓸 수 없는 첫 글자와 그 줄 번호.
 fn first_unmappable(text: &str) -> EncodeError {
     let mut buf = [0u8; 4];
     for (i, line) in text.split('\n').enumerate() {
@@ -277,7 +248,6 @@ fn first_unmappable(text: &str) -> EncodeError {
             }
         }
     }
-    // encode가 실패했다고 했으니 여기 오지 않는다.
     EncodeError::Unmappable { line: 0, ch: '?' }
 }
 
@@ -290,7 +260,6 @@ fn restore_line_endings<'a>(text: &'a str, format: &TextFormat) -> Cow<'a, str> 
     }
 }
 
-/// 혼합 줄바꿈 복원: 원래 줄과 같은 줄은 원래 줄바꿈, 새로 생긴 줄은 더 많이 쓰인 줄바꿈.
 fn restore_mixed(text: &str, mixed: &MixedLines) -> String {
     let new_lines: Vec<&str> = text.split('\n').collect();
     let old_lines: Vec<&str> = mixed.lines.iter().map(String::as_str).collect();
@@ -320,7 +289,6 @@ fn restore_mixed(text: &str, mixed: &MixedLines) -> String {
     out
 }
 
-/// 임시 파일에 쓰고 바꿔치기한다. 원래 파일 권한은 그대로 둔다.
 pub fn save(path: &Path, text: &str, format: &TextFormat) -> Result<(), SaveError> {
     let bytes = encode(text, format)?;
     let dir = path
@@ -404,7 +372,6 @@ mod tests {
 
     #[test]
     fn broken_bytes_are_lossy_and_not_saved() {
-        // 0xFF 0xFF는 UTF-8도 CP949도 아니다.
         let d = decode(b"int a; \xFF\xFF\n");
         assert!(d.format.is_lossy());
         assert_eq!(encode(&d.text, &d.format), Err(EncodeError::LossySource));
@@ -425,18 +392,14 @@ mod tests {
 
     #[test]
     fn mixed_line_endings_keep_untouched_lines() {
-        // 1, 3번째 줄은 CRLF, 2번째 줄은 LF. CRLF가 더 많다.
         let bytes = b"a();\r\nb();\nc();\r\n";
         let d = decode(bytes);
         assert_eq!(d.format.line_ending(), LineEnding::Mixed);
         assert_eq!(d.text, "a();\nb();\nc();\n");
-        // 그대로 저장하면 바이트도 그대로.
         assert_eq!(round_trip(bytes), bytes);
 
-        // b() 아래에 새 줄을 넣고 c()를 고친다.
         let edited = "a();\nb();\nnew();\nc2();\n";
         let out = encode(edited, &d.format).unwrap();
-        // a, b는 원래 줄바꿈 그대로, 새 줄과 고친 줄은 더 많이 쓰인 CRLF.
         assert_eq!(out, b"a();\r\nb();\nnew();\r\nc2();\r\n");
     }
 

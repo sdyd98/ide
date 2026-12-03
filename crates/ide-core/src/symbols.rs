@@ -1,11 +1,3 @@
-//! 심볼 색인과 탐색: 정의로 이동, 참조 찾기, 파일 구조, 헤더↔소스 (docs/stage4-contract.md 3장).
-//!
-//! - 빌드 설정 없이 `tree-sitter-cpp`로 파일마다 클래스·함수·멤버를 뽑는다.
-//! - 파싱 전에 매크로를 같은 길이의 공백으로 바꾼다 (자동 규칙 + `.ide/macros.txt`).
-//! - 참조 찾기는 단어 검색 → 구문 노드로 걸러 흔한 이름의 잡음을 줄인다.
-//!
-//! 줄은 1부터, 열(`col`)은 0부터 그 줄 안의 UTF-8 바이트 위치.
-
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,7 +11,6 @@ use tree_sitter::{Node, Parser, Tree};
 use crate::project::{FileIndex, Project};
 use crate::text;
 
-/// 이보다 큰 파일은 색인하지 않는다 (생성된 표 같은 것).
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MACROS_FILE: &str = "macros.txt";
 const HEADER_EXTS: &[&str] = &["h", "hpp", "hxx", "hh", "inl", "ipp"];
@@ -39,7 +30,6 @@ pub enum SymbolKind {
     Variable,
     TypeAlias,
     Macro,
-    /// 지역 변수·매개변수. 색인에는 없고 `lookup`이 그 파일에서 찾아 준다.
     Local,
 }
 
@@ -80,12 +70,10 @@ impl SymbolKind {
         )
     }
 
-    /// 클래스 멤버 (객체를 통해서만 쓸 수 있는 것).
     fn is_member(self) -> bool {
         matches!(self, SymbolKind::Method | SymbolKind::Field)
     }
 
-    /// 정의·선언을 짝지을 때 같은 무리로 보는 종류.
     fn family(self) -> u8 {
         match self {
             SymbolKind::Function | SymbolKind::Method => 1,
@@ -98,27 +86,18 @@ impl SymbolKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Symbol {
-    /// 예: "OnLogin".
     pub name: String,
-    /// 예: "PacketHandler", "game::Player" (네임스페이스::클래스). `Local`이면 속한 함수.
     pub scope: Option<String>,
     pub kind: SymbolKind,
-    /// 프로젝트 기준 상대 경로.
     pub path: PathBuf,
-    /// 이름이 있는 줄 (1부터).
     pub line: u32,
-    /// 이름 시작 (0부터, UTF-8 바이트).
     pub col: u32,
-    /// 본문 끝 줄. 본문이 없으면 `line`과 같다. `Local`이면 속한 함수의 끝 줄.
     pub end_line: u32,
-    /// 함수 본문·클래스 본문이 있음.
     pub is_definition: bool,
-    /// `.ide/macros.txt` 규칙으로 찾음.
     pub from_macro: bool,
 }
 
 impl Symbol {
-    /// 예: "PacketHandler::OnLogin".
     pub fn qualified_name(&self) -> String {
         match &self.scope {
             Some(s) => format!("{s}::{}", self.name),
@@ -126,7 +105,6 @@ impl Symbol {
         }
     }
 
-    /// 같은 대상의 정의·선언인지 (헤더 선언과 소스 정의를 짝짓는다).
     fn same_entity(&self, other: &Symbol) -> bool {
         self.name == other.name
             && self.kind.family() == other.kind.family()
@@ -139,12 +117,9 @@ impl Symbol {
     }
 }
 
-/// 파싱 전에 지울 매크로 (`.ide/macros.txt`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MacroRules {
-    /// 이름만 지운다.
     names: HashSet<String>,
-    /// 이름과 괄호 안까지 지운다. 값이 있으면 n번째(1부터) 값을 그 종류의 심볼로 색인한다.
     calls: HashMap<String, Option<(SymbolKind, usize)>>,
 }
 
@@ -162,7 +137,6 @@ const MACROS_TEMPLATE: &str = "\
 ";
 
 impl MacroRules {
-    /// 파일이 없으면 기본값 (자동 규칙만). 두 번째 값은 잘못된 줄 경고.
     pub fn load(project: &Project) -> io::Result<(MacroRules, Vec<String>)> {
         let path = macros_path(project);
         match std::fs::read(&path) {
@@ -193,7 +167,6 @@ impl MacroRules {
         (rules, warnings)
     }
 
-    /// 파일이 없으면 설명 주석이 든 파일을 만들고 경로(절대)를 돌려준다.
     pub fn ensure_file(project: &Project) -> io::Result<PathBuf> {
         let path = macros_path(project);
         if !path.exists() {
@@ -246,15 +219,12 @@ fn macros_path(project: &Project) -> PathBuf {
     project.root().join(".ide").join(MACROS_FILE)
 }
 
-/// 심볼 검색 범위.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolFilter {
     All,
-    /// 클래스·구조체·공용체·열거형·타입 별칭만 (클래스로 이동).
     Types,
 }
 
-/// 파일 구조 한 항목. 파일 안 순서, `depth` 0이 맨 바깥.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineItem {
     pub symbol: Symbol,
@@ -265,46 +235,32 @@ pub struct OutlineItem {
 pub struct SymbolMatch {
     pub symbol: Symbol,
     pub score: u32,
-    /// `qualified_name()` 안에서 맞은 글자 위치.
     pub indices: Vec<usize>,
 }
 
-/// 커서 아래 이름을 찾은 결과.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lookup {
     pub name: String,
-    /// 좋은 순. 사용처 → 정의, 정의 → 선언, 선언 → 정의.
     pub targets: Vec<Symbol>,
-    /// 커서가 정의나 선언 그 자체 위에 있음.
     pub on_declaration: bool,
-    /// 커서가 선언·정의 위일 때 그 심볼. `targets`가 비었을 때 참조 찾기 대상.
     pub here: Option<Symbol>,
-    /// 같은 이름이 여러 클래스에 있어 좁히지 못함.
     pub ambiguous: bool,
 }
 
-/// 참조 찾기 범위.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UsageScope {
-    /// 내 코드만 (기본). 라이브러리 파일은 빼고 찾는다 ([`SymbolIndex::is_library`]).
     #[default]
     Project,
-    /// 라이브러리까지 전부.
     All,
 }
 
-/// 내 코드로 보는 범위 (솔루션 기준).
 #[derive(Debug, Clone, Default)]
 struct ProjectScope {
-    /// 솔루션 프로젝트에 적힌 파일 (`solution::path_key`).
     files: HashSet<String>,
-    /// 프로젝트 파일이 있는 폴더 (그 아래 파일은 프로젝트에 안 적혀 있어도 내 코드). 루트는 빼고.
     dirs: Vec<PathBuf>,
-    /// 루트에 바로 있는 프로젝트가 있음. 그러면 적히지 않은 파일은 폴더 이름으로 가른다.
     root_project: bool,
 }
 
-/// 솔루션이 없을 때 라이브러리로 보는 폴더 이름 (대소문자 무시, 경로 어느 마디든).
 pub(crate) const LIBRARY_DIRS: &[&str] = &[
     "thirdparty",
     "third_party",
@@ -336,11 +292,6 @@ impl ProjectScope {
     }
 }
 
-/// 라이브러리 파일인지.
-///
-/// - 솔루션이 있으면: 프로젝트에 적힌 파일이나 (루트가 아닌) 프로젝트 폴더 안이면 내 코드.
-///   그 밖은 라이브러리. 다만 루트에 바로 있는 프로젝트가 있으면 그 밖도 폴더 이름으로 가른다.
-/// - 솔루션이 없으면: 경로에 라이브러리 폴더 이름(`LIBRARY_DIRS`)이 있으면 라이브러리.
 fn is_library_path(scope: Option<&ProjectScope>, path: &Path) -> bool {
     let in_library_dir = || {
         path.components().any(|c| match c {
@@ -391,37 +342,26 @@ pub struct Usage {
     pub path: PathBuf,
     pub line: u32,
     pub col: u32,
-    /// 이름 길이 (바이트).
     pub len: u32,
     pub kind: UsageKind,
-    /// false: 다른 클래스의 같은 이름일 수 있음.
     pub sure: bool,
-    /// 그 줄 (앞뒤 공백 뺌).
     pub line_text: String,
-    /// 이 사용이 들어 있는 함수. 예: "PacketHandler::OnLogin".
     pub container: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Usages {
     pub target: Symbol,
-    /// 파일 경로 → 줄 순.
     pub items: Vec<Usage>,
-    /// 다른 클래스의 같은 이름이라 뺀 개수.
     pub hidden_other_class: usize,
 }
 
-// ───────────────────────────── 색인 ─────────────────────────────
-
-/// 심볼 색인. 복제해도 같은 색인을 가리킨다.
 #[derive(Debug, Clone)]
 pub struct SymbolIndex {
     inner: Arc<RwLock<IndexState>>,
-    /// 클래스 관계표 캐시: (만든 때의 `IndexState::version`, 표). 색인이 바뀌면 처음 쓸 때 다시 만든다.
     relations: Arc<Mutex<RelationsCache>>,
 }
 
-/// (만든 때의 색인 버전, 관계표).
 type RelationsCache = Option<(u64, Arc<Relations>)>;
 
 #[derive(Debug)]
@@ -429,29 +369,21 @@ struct IndexState {
     project: Project,
     rules: MacroRules,
     ready: bool,
-    /// `build`를 부를 때마다 늘어난다. 예전 `build`가 늦게 넣는 결과를 막는다.
     generation: u64,
-    /// 쓰기 잠금을 잡을 때마다 늘어난다. 캐시가 낡았는지 본다.
     version: u64,
     files: HashMap<PathBuf, FileEntry>,
-    /// 솔루션이 있으면 내 코드 범위. 없으면 라이브러리 폴더 이름으로 가른다.
     project_scope: Option<ProjectScope>,
 }
 
-/// 파일 하나의 색인 결과.
 #[derive(Debug, Clone, Default)]
 struct FileEntry {
     symbols: Vec<Symbol>,
-    /// 클래스 이름(마지막 마디) → 부모 클래스 이름들(마지막 마디).
     bases: Vec<(String, Vec<String>)>,
-    /// (속한 클래스 마지막 마디, 변수 이름) → 타입 이름(마지막 마디). 전역 변수는 클래스가 "".
     var_types: Vec<(String, String, String)>,
-    /// 파일에 나오는 단어. 참조 찾기 때 읽을 파일을 고른다.
     words: HashSet<Box<str>>,
 }
 
 impl SymbolIndex {
-    /// 빈 색인. 바로 돌아온다.
     pub fn new(project: &Project, rules: MacroRules) -> SymbolIndex {
         SymbolIndex {
             inner: Arc::new(RwLock::new(IndexState {
@@ -467,12 +399,10 @@ impl SymbolIndex {
         }
     }
 
-    /// 지금 매크로 규칙 (6단계 clangd 답 채우기용).
     pub(crate) fn rules(&self) -> MacroRules {
         self.read().rules.clone()
     }
 
-    /// 그 자리(이름 시작)에 색인된 심볼 (6단계: clangd가 준 위치를 이름·종류가 있는 심볼로).
     pub(crate) fn symbol_at(&self, path: &Path, line: u32, col: u32) -> Option<Symbol> {
         let st = self.read();
         let entry = st.files.get(path)?;
@@ -499,7 +429,6 @@ impl SymbolIndex {
         st
     }
 
-    /// 클래스 관계표. 색인이 그대로면 만들어 둔 것을 쓴다 (심볼 수십만 개에서 만들면 수십 ms).
     fn relations_for(&self, st: &IndexState) -> Arc<Relations> {
         let mut cache = self.relations.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((version, r)) = cache.as_ref()
@@ -512,7 +441,6 @@ impl SymbolIndex {
         r
     }
 
-    /// 전체 색인 (블로킹). `progress(끝난 파일 수, 전체)`. 이미 있던 내용은 지우고 다시 만든다.
     pub fn build(&self, mut progress: impl FnMut(usize, usize)) {
         let (project, rules, generation) = {
             let mut st = self.write();
@@ -575,7 +503,6 @@ impl SymbolIndex {
                 done += 1;
                 progress(done, total);
             }
-            // 취소되면 rx가 여기서 버려져 남은 일꾼도 곧 멈춘다.
         });
         if !cancelled {
             let mut st = self.write();
@@ -585,17 +512,14 @@ impl SymbolIndex {
         }
     }
 
-    /// 전체 색인이 한 번 끝났는지.
     pub fn is_ready(&self) -> bool {
         self.read().ready
     }
 
-    /// 규칙을 바꾼다. 다음 `build`부터 모든 파일에 적용된다.
     pub fn set_rules(&self, rules: MacroRules) {
         self.write().rules = rules;
     }
 
-    /// 파일 하나를 디스크에서 다시 읽어 색인 (상대 경로). 없어졌거나 C/C++ 파일이 아니면 뺀다.
     pub fn update_file(&self, path: &Path) {
         let (root, rules) = {
             let st = self.read();
@@ -629,7 +553,6 @@ impl SymbolIndex {
         self.read().files.values().map(|f| f.symbols.len()).sum()
     }
 
-    /// 파일 구조. 넘긴 텍스트를 바로 파싱한다 (저장 안 한 편집 반영, 색인 전에도 됨).
     pub fn outline(&self, path: &Path, file_text: &str) -> Vec<OutlineItem> {
         let rules = self.read().rules.clone();
         let Some(mut parser) = new_parser() else {
@@ -646,12 +569,10 @@ impl SymbolIndex {
             .collect()
     }
 
-    /// 심볼 이름 퍼지 검색. 점수 높은 순.
     pub fn search(&self, query: &str, filter: SymbolFilter, limit: usize) -> Vec<SymbolMatch> {
         let st = self.read();
         let wanted = |s: &&Symbol| filter == SymbolFilter::All || s.kind.is_type();
         let query = query.trim();
-        // (점수, 심볼, 맞은 글자 위치)
         let mut hits: Vec<(u32, &Symbol, Vec<usize>)> = if query.is_empty() {
             st.files
                 .values()
@@ -663,7 +584,6 @@ impl SymbolIndex {
             let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
             let entries: Vec<&FileEntry> = st.files.values().collect();
             let total: usize = entries.iter().map(|e| e.symbols.len()).sum();
-            // 심볼이 많을 때만 나눠서 센다 (적으면 스레드 만드는 값이 더 든다).
             let threads = if total < 20_000 {
                 1
             } else {
@@ -707,15 +627,12 @@ impl SymbolIndex {
                     .then_with(|| by_name(a.1, b.1))
             }
         };
-        // 다 정렬하지 않고 앞쪽만 골라 정렬한다. 같은 대상의 선언·정의는 정렬하면 붙어 있으므로,
-        // 넉넉히(8배) 남겨 두면 아래에서 하나로 합친 뒤에도 `limit`개가 찬다.
         let room = limit.saturating_mul(8).max(64);
         if hits.len() > room {
             hits.select_nth_unstable_by(room, order);
             hits.truncate(room);
         }
         hits.sort_by(order);
-        // 함수의 선언·정의처럼 같은 대상은 한 항목으로 (정의가 대표).
         let mut best: HashMap<(String, u8, Option<SymbolKind>), usize> = HashMap::new();
         let mut keep: Vec<(u32, &Symbol, Vec<usize>)> = Vec::new();
         for hit in hits {
@@ -744,7 +661,6 @@ impl SymbolIndex {
             .collect()
     }
 
-    /// 커서 아래 이름의 정의·선언 후보. 이름 위가 아니면 None.
     pub fn lookup(&self, path: &Path, file_text: &str, line: u32, col: u32) -> Option<Lookup> {
         let offset = byte_offset(file_text, line, col)?;
         let (start, end) = ident_at(file_text, offset)?;
@@ -773,7 +689,6 @@ impl SymbolIndex {
             .descendant_for_byte_range(start, end)
             .filter(|n| n.start_byte() == start && n.end_byte() == end);
 
-        // 지역 변수·매개변수
         if here.is_none()
             && let Some(node) = node
             && let Some(local) = find_local(node, src, &name, path)
@@ -792,7 +707,6 @@ impl SymbolIndex {
             });
         }
 
-        // 후보: 색인 + 지금 파일은 넘긴 텍스트로 새로 뽑은 것 (저장 안 한 편집 반영).
         let (mut candidates, relations) = {
             let st = self.read();
             let c: Vec<Symbol> = st
@@ -823,14 +737,12 @@ impl SymbolIndex {
         };
 
         if let Some(here) = here {
-            // 클래스 정의 위에서는 앞선 선언(`class X;`)으로 가지 않는다 (참조 찾기로).
             let class_def = here.is_definition && here.kind.family() == 2;
             let mut others: Vec<Symbol> = candidates
                 .into_iter()
                 .filter(|s| s != &here && s.same_entity(&here))
                 .filter(|s| !class_def || s.is_definition)
                 .collect();
-            // 정의 위 → 선언 먼저, 선언 위 → 정의 먼저.
             others.sort_by_key(|s| {
                 (
                     s.is_definition == here.is_definition,
@@ -857,7 +769,6 @@ impl SymbolIndex {
         let (mut targets, forced_ambiguous) = filter_candidates(candidates, &ctx, &relations);
         targets.sort_by_key(|s| {
             let kind_pref = if is_call {
-                // 생성자 호출(`Player(...)`)도 있으니 타입은 그다음.
                 if s.kind.is_callable() {
                     0
                 } else if s.kind.is_type() {
@@ -889,12 +800,10 @@ impl SymbolIndex {
         })
     }
 
-    /// 참조 찾기 (라이브러리까지 전부). 파일을 읽으므로 느릴 수 있다. Local은 그 함수 안에서만 찾는다.
     pub fn usages_of(&self, target: &Symbol) -> Usages {
         self.usages_filtered(target, |_| true)
     }
 
-    /// 범위를 정해 참조 찾기. [`UsageScope::Project`]면 라이브러리 파일은 읽지 않는다.
     pub fn usages_in(&self, target: &Symbol, scope: UsageScope) -> Usages {
         match scope {
             UsageScope::All => self.usages_of(target),
@@ -905,19 +814,14 @@ impl SymbolIndex {
         }
     }
 
-    /// 내 코드 범위를 솔루션으로 정한다 (프로젝트에 적힌 파일과 프로젝트 폴더 안).
-    /// `None`이면 라이브러리 폴더 이름(ThirdParty, external, vendor 등)으로 가른다. 바로 돌아온다.
     pub fn set_solution(&self, solution: Option<&crate::solution::Solution>) {
         self.write().project_scope = solution.map(ProjectScope::from_solution);
     }
 
-    /// 라이브러리 파일인지 (참조 찾기 기본 범위에서 빠지는 파일).
     pub fn is_library(&self, path: &Path) -> bool {
         is_library_path(self.read().project_scope.as_ref(), path)
     }
 
-    /// 같은 이름이 나오는 라이브러리 파일 수. 찾기 창의 "라이브러리 N개 파일에도 있어요" 안내용.
-    /// 단어 목록만 보므로 바로 돌아온다.
     pub fn library_files_mentioning(&self, target: &Symbol) -> usize {
         if target.kind == SymbolKind::Local {
             return 0;
@@ -932,7 +836,6 @@ impl SymbolIndex {
             .count()
     }
 
-    /// 참조 찾기를 `keep`이 true인 파일에서만 한다.
     fn usages_filtered(&self, target: &Symbol, keep: impl Fn(&Path) -> bool) -> Usages {
         let (root, rules, paths, relations) = {
             let st = self.read();
@@ -958,7 +861,6 @@ impl SymbolIndex {
             items: Vec::new(),
             hidden_other_class: 0,
         };
-        // 후보 파일을 여러 스레드가 나눠 읽고 분석한다. 큰 파일이 한쪽에 몰리지 않게 하나씩 집어 간다.
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -1008,7 +910,6 @@ impl SymbolIndex {
             result.items.extend(part.items);
             result.hidden_other_class += part.hidden_other_class;
         }
-        // 매크로로 만든 심볼은 정의 자리가 지워져 있어 따로 넣는다.
         if target.from_macro
             && !result
                 .items
@@ -1051,7 +952,6 @@ impl SymbolIndex {
         result
     }
 
-    /// 바뀐 줄 범위(1부터, 포함)에 걸친 함수·클래스. 안쪽 것만.
     pub fn symbols_in_lines(
         &self,
         path: &Path,
@@ -1094,16 +994,11 @@ impl SymbolIndex {
     }
 }
 
-/// 클래스 사이 관계와 멤버 타입 (참조 거르기용). 색인 전체에서 모은다.
 #[derive(Debug, Default)]
 struct Relations {
-    /// 클래스 → 부모들 (마지막 마디).
     bases: HashMap<String, Vec<String>>,
-    /// (클래스, 변수) → 타입. 전역은 클래스 "".
     var_types: HashMap<(String, String), String>,
-    /// 클래스 → 멤버 이름들.
     members: HashMap<String, HashSet<String>>,
-    /// 클래스로 알려진 이름 (마지막 마디).
     classes: HashSet<String>,
 }
 
@@ -1142,10 +1037,8 @@ impl Relations {
         r
     }
 
-    /// `class_name`과 부모·자식 관계인 클래스들 (자기 포함).
     fn related(&self, class_name: &str) -> HashSet<String> {
         let mut out = HashSet::new();
-        // 부모 쪽
         let mut stack = vec![class_name.to_string()];
         while let Some(c) = stack.pop() {
             if out.insert(c.clone())
@@ -1154,7 +1047,6 @@ impl Relations {
                 stack.extend(bs.iter().cloned());
             }
         }
-        // 자식 쪽
         let mut changed = true;
         let mut down: HashSet<String> = HashSet::from([class_name.to_string()]);
         while changed {
@@ -1170,7 +1062,6 @@ impl Relations {
         out
     }
 
-    /// 클래스(또는 부모)에 이 이름의 멤버가 있는지.
     fn has_member(&self, class_name: &str, member: &str) -> bool {
         let mut stack = vec![class_name.to_string()];
         let mut seen = HashSet::new();
@@ -1188,7 +1079,6 @@ impl Relations {
         false
     }
 
-    /// 클래스(또는 부모)의 멤버 변수 타입.
     fn member_type(&self, class_name: &str, member: &str) -> Option<String> {
         let mut stack = vec![class_name.to_string()];
         let mut seen = HashSet::new();
@@ -1207,9 +1097,6 @@ impl Relations {
     }
 }
 
-// ───────────────────────────── 파싱과 추출 ─────────────────────────────
-
-/// 심볼 이름(범위 포함)에 퍼지 점수를 매긴다. 맞은 것만 글자 위치를 구한다.
 fn score_symbols<'a>(
     entries: &[&'a FileEntry],
     pattern: &Pattern,
@@ -1238,7 +1125,6 @@ fn score_symbols<'a>(
         };
         indices.sort_unstable();
         indices.dedup();
-        // 이름 부분에서 맞으면 조금 더 높게 (클래스 이름만 맞은 멤버보다 앞에).
         let name_start = qualified.chars().count() - s.name.chars().count();
         let in_name = indices
             .iter()
@@ -1287,9 +1173,7 @@ fn index_file(
     })
 }
 
-/// 매크로를 지우고 파싱해 심볼을 뽑은 결과.
 struct Parsed {
-    /// 매크로를 지운 텍스트 (원래와 바이트 위치가 같다).
     text: String,
     tree: Tree,
     extracted: Extracted,
@@ -1391,7 +1275,6 @@ impl Extractor<'_> {
         }
     }
 
-    /// `direct`: 컨테이너 바로 아래 (몸통 없는 `class X;`를 앞선 선언으로 볼 때 쓴다).
     fn visit(&mut self, node: Node, scope: &[String], in_class: bool, depth: u32, direct: bool) {
         match node.kind() {
             "namespace_definition" => {
@@ -1518,7 +1401,6 @@ impl Extractor<'_> {
             _ => SymbolKind::Class,
         };
         let Some(body) = body else {
-            // 앞선 선언 `class Session;`만 색인한다 (`struct X* p;` 같은 쓰임은 뺀다).
             if direct && let (Some(n), Some(name)) = (name_node, name) {
                 self.push(n, &name, scope, kind, node, false, depth);
             }
@@ -1634,7 +1516,6 @@ impl Extractor<'_> {
                 let Some(name_node) = func.child_by_field_name("declarator") else {
                     continue;
                 };
-                // 함수 포인터 변수 `void (*fp)()`는 건너뛴다.
                 if name_node.kind() == "parenthesized_declarator" {
                     continue;
                 }
@@ -1667,23 +1548,20 @@ impl Extractor<'_> {
     }
 }
 
-/// 포인터·참조 선언자를 벗겨 함수 선언자를 찾는다.
 fn find_function_declarator(mut node: Node) -> Option<Node> {
     loop {
         match node.kind() {
             "function_declarator" => return Some(node),
             "pointer_declarator" | "reference_declarator" | "attributed_declarator" => {
-                node = node.child_by_field_name("declarator").or_else(|| {
-                    // reference_declarator는 이름 붙은 필드가 없다.
-                    named_children(node).into_iter().last()
-                })?;
+                node = node
+                    .child_by_field_name("declarator")
+                    .or_else(|| named_children(node).into_iter().last())?;
             }
             _ => return None,
         }
     }
 }
 
-/// 변수 선언자에서 이름 노드 (`*p`, `&r`, `a[3]`, `x = 1`).
 fn innermost_name(mut node: Node) -> Option<Node> {
     loop {
         match node.kind() {
@@ -1703,7 +1581,6 @@ fn innermost_name(mut node: Node) -> Option<Node> {
     }
 }
 
-/// 함수 이름: (한정자 마디들, 이름, 이름 노드). `A::B::f` → (["A","B"], "f").
 fn decl_name<'t>(node: Node<'t>, src: &[u8]) -> Option<(Vec<String>, String, Node<'t>)> {
     match node.kind() {
         "identifier" | "field_identifier" | "type_identifier" | "destructor_name"
@@ -1725,7 +1602,6 @@ fn decl_name<'t>(node: Node<'t>, src: &[u8]) -> Option<(Vec<String>, String, Nod
     }
 }
 
-/// 타입 이름의 마지막 마디 (템플릿 인자 뺌). `std::vector<int>` → "vector".
 fn type_last_name(node: Node, src: &[u8]) -> String {
     match node.kind() {
         "template_type" | "template_function" => node
@@ -1744,7 +1620,6 @@ fn type_last_name(node: Node, src: &[u8]) -> String {
     }
 }
 
-/// 변수 타입에서 멤버 접근에 쓸 클래스 이름. 스마트 포인터는 안쪽 타입. 모르면 None.
 fn type_base(node: Node, src: &[u8]) -> Option<String> {
     match node.kind() {
         "type_identifier"
@@ -1781,11 +1656,8 @@ fn type_base(node: Node, src: &[u8]) -> Option<String> {
     }
 }
 
-// ───────────────────────────── 매크로 지우기 ─────────────────────────────
-
 struct Blanked {
     text: String,
-    /// (종류, 이름, 원래 텍스트에서의 바이트 위치)
     macro_symbols: Vec<(SymbolKind, String, usize)>,
 }
 
@@ -1802,18 +1674,15 @@ fn is_ident(s: &str) -> bool {
     !b.is_empty() && is_ident_start(b[0]) && b.iter().all(|&c| is_ident_byte(c))
 }
 
-/// `GAME_API`처럼 매크로로 보이는 대문자 이름.
 fn looks_like_macro(s: &str) -> bool {
     s.len() >= 2
         && s.bytes().any(|b| b.is_ascii_uppercase())
         && !s.bytes().any(|b| b.is_ascii_lowercase())
 }
 
-/// 주석·문자열·전처리 줄을 건너뛰며 식별자를 하나씩 돌려준다: (시작, 끝).
 struct IdentScanner<'a> {
     b: &'a [u8],
     i: usize,
-    /// 전처리 줄(`#define` 등)도 건너뛴다.
     skip_preproc: bool,
 }
 
@@ -1838,7 +1707,6 @@ impl Iterator for IdentScanner<'_> {
                 }
                 b'"' => self.i = skip_string(b, self.i),
                 b'\'' => {
-                    // 숫자 구분자 `1'000`
                     if self.i > 0 && b[self.i - 1].is_ascii_alphanumeric() {
                         self.i += 1;
                     } else {
@@ -1846,7 +1714,6 @@ impl Iterator for IdentScanner<'_> {
                     }
                 }
                 b'#' if self.skip_preproc && at_line_start(b, self.i) => {
-                    // 줄 끝 `\`로 이어지는 줄까지
                     while self.i < b.len() {
                         if b[self.i] == b'\n' {
                             let mut j = self.i;
@@ -1867,7 +1734,6 @@ impl Iterator for IdentScanner<'_> {
                     while self.i < b.len() && is_ident_byte(b[self.i]) {
                         self.i += 1;
                     }
-                    // 문자열 접두어 (u8"…", R"(…)", L'x')
                     if self.i < b.len() && (b[self.i] == b'"' || b[self.i] == b'\'') {
                         let prefix = &b[start..self.i];
                         if matches!(
@@ -1880,7 +1746,6 @@ impl Iterator for IdentScanner<'_> {
                     return Some((start, self.i));
                 }
                 _ if c >= 0x80 || c.is_ascii_digit() => {
-                    // 숫자 리터럴 안의 글자(0x1F, 1e5)는 식별자로 보지 않는다.
                     self.i += 1;
                     while self.i < b.len() && (is_ident_byte(b[self.i]) || b[self.i] == b'.') {
                         self.i += 1;
@@ -1905,7 +1770,6 @@ fn at_line_start(b: &[u8], i: usize) -> bool {
     true
 }
 
-/// `"…"` 또는 raw string `R"d(…)d"`를 건너뛴 위치.
 fn skip_string(b: &[u8], i: usize) -> usize {
     if i > 0 && b[i - 1] == b'R' {
         let Some(open) = b[i + 1..].iter().position(|&c| c == b'(') else {
@@ -1939,7 +1803,6 @@ fn skip_quoted(b: &[u8], i: usize, q: u8) -> usize {
     b.len()
 }
 
-/// 괄호 짝 찾기: `open`은 `(` 위치. 닫는 `)` 다음 위치.
 fn matching_paren(b: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = open;
@@ -1990,7 +1853,6 @@ fn blank_macros(src: &str, rules: &MacroRules) -> Blanked {
         let (s, e) = idents[k];
         let word = &src[s..e];
         k += 1;
-        // 자동: `class GAME_API Foo`
         if matches!(word, "class" | "struct" | "union") {
             let mut j = k;
             while j + 1 < idents.len() {
@@ -2043,13 +1905,11 @@ fn blank_macros(src: &str, rules: &MacroRules) -> Blanked {
         }
     }
     Blanked {
-        // 지운 자리는 ASCII 공백이라 UTF-8이 깨지지 않는다.
         text: String::from_utf8(out).unwrap_or_else(|_| src.to_string()),
         macro_symbols,
     }
 }
 
-/// 괄호 안 n번째(1부터) 값의 범위 (앞뒤 공백 뺌).
 fn nth_arg(b: &[u8], open: usize, close: usize, n: usize) -> Option<(usize, usize)> {
     let mut depth = 0usize;
     let mut start = open + 1;
@@ -2097,8 +1957,6 @@ fn collect_words(text: &str) -> HashSet<Box<str>> {
     .collect()
 }
 
-// ───────────────────────────── 위치 계산 ─────────────────────────────
-
 fn line_starts(text: &str) -> Vec<usize> {
     let mut v = vec![0];
     v.extend(
@@ -2132,7 +1990,6 @@ fn byte_offset(text: &str, line: u32, col: u32) -> Option<usize> {
     (off <= line_end).then_some(off)
 }
 
-/// 커서 위치의 식별자 범위. 식별자 바로 뒤에 있어도 잡는다.
 fn ident_at(text: &str, offset: usize) -> Option<(usize, usize)> {
     let b = text.as_bytes();
     let mut pos = offset.min(b.len());
@@ -2165,7 +2022,6 @@ fn last_segment(s: &str) -> &str {
     s.rsplit("::").next().unwrap_or(s)
 }
 
-/// 두 범위가 같은 곳을 가리키는지: 한쪽이 다른 쪽의 뒷부분이면 같다 (`game::Player` ~ `Player`).
 fn scopes_match(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -2280,20 +2136,13 @@ fn is_keyword(s: &str) -> bool {
     KEYWORDS.contains(&s)
 }
 
-// ───────────────────────────── 쓰임 해석 ─────────────────────────────
-
-/// 이름이 쓰인 자리의 문맥.
 #[derive(Debug, Default)]
 struct UsageCtx {
-    /// `A::B::name`의 "A::B".
     qualifier: Option<String>,
-    /// `x.name` / `x->name`이면 Some. 안쪽은 x의 타입(모르면 None).
     receiver: Option<Option<String>>,
-    /// 이름이 쓰인 곳을 감싼 클래스 (클래스 몸통 안이거나 `C::f` 정의 안).
     class: Option<String>,
 }
 
-/// 감싼 함수 정의와 그 클래스 이름.
 fn enclosing_function_and_class<'t>(
     node: Node<'t>,
     src: &[u8],
@@ -2328,7 +2177,6 @@ fn enclosing_function_and_class<'t>(
     (func, class)
 }
 
-/// 감싼 함수 이름. 예: "PacketHandler::OnLogin".
 fn container_name(node: Node, src: &[u8]) -> Option<String> {
     let (func, class) = enclosing_function_and_class(node, src);
     let func = func?;
@@ -2346,8 +2194,6 @@ fn container_name(node: Node, src: &[u8]) -> Option<String> {
     }
 }
 
-/// 함수 안에서 `name`을 선언한 지역 변수·매개변수 (커서보다 앞에 있는 것 중 가장 가까운 것).
-/// 반환: (이름 노드, 선언 타입 노드)
 fn local_declaration<'t>(
     func: Node<'t>,
     src: &[u8],
@@ -2372,7 +2218,6 @@ fn local_declaration<'t>(
                 .children_by_field_name("declarator", &mut cursor)
                 .collect();
             for d in decls {
-                // 함수 선언(`void f();`)은 지역 변수가 아니다.
                 if find_function_declarator(d).is_some() {
                     continue;
                 }
@@ -2385,14 +2230,12 @@ fn local_declaration<'t>(
                 }
             }
         }
-        // 안쪽 람다·함수 정의는 따로 보지 않고 같이 훑는다 (가장 가까운 것을 고르므로 충분).
         stack.extend(named_children(n));
     }
     best
 }
 
 fn find_local(node: Node, src: &[u8], name: &str, path: &Path) -> Option<Symbol> {
-    // 멤버 접근(`x.name`)이나 한정 이름(`A::name`)은 지역 변수가 아니다.
     if let Some(p) = node.parent() {
         let is_field = p.kind() == "field_expression"
             && p.child_by_field_name("field")
@@ -2427,7 +2270,6 @@ fn find_local(node: Node, src: &[u8], name: &str, path: &Path) -> Option<Symbol>
     })
 }
 
-/// 멤버 접근 `x.f`의 `x` 타입 (클래스 이름 마지막 마디).
 fn receiver_type(
     argument: Node,
     src: &[u8],
@@ -2457,12 +2299,8 @@ fn receiver_type(
                 .get(&(String::new(), name.to_string()))
                 .cloned()
         }
-        "field_identifier" => {
-            // `this->member_.f`처럼 멤버를 통해 접근
-            class.and_then(|c| rel.member_type(c, text_of(argument, src)))
-        }
+        "field_identifier" => class.and_then(|c| rel.member_type(c, text_of(argument, src))),
         "field_expression" => {
-            // `a.b.f`: a의 타입에서 b의 타입
             let obj = argument.child_by_field_name("argument")?;
             let field = argument.child_by_field_name("field")?;
             let owner = receiver_type(obj, src, rel, class)?;
@@ -2487,7 +2325,6 @@ fn usage_context(node: Node, src: &[u8], rel: &Relations) -> UsageCtx {
                 .child_by_field_name("name")
                 .is_some_and(|n| n.id() == node.id()) =>
         {
-            // 바깥으로 올라가며 한정자를 모은다: A::B::name
             let mut parts = Vec::new();
             let mut cur = parent;
             loop {
@@ -2528,7 +2365,6 @@ fn usage_context(node: Node, src: &[u8], rel: &Relations) -> UsageCtx {
     ctx
 }
 
-/// 문맥으로 후보를 거른다. (남은 후보, 좁히지 못해 다 남겼는지)
 fn filter_candidates(
     candidates: Vec<Symbol>,
     ctx: &UsageCtx,
@@ -2590,7 +2426,6 @@ fn filter_candidates(
     }
 }
 
-/// 이름이 호출로 쓰였는지 (`f()`, `x.f()`, `A::f()`, `f<T>()`, `new T(...)`).
 fn is_call_site(node: Node) -> bool {
     let mut cur = node;
     loop {
@@ -2668,7 +2503,6 @@ fn collect_usages(
         let p = node.start_position();
         let (line, col) = (p.row as u32 + 1, p.column as u32);
 
-        // Local: 그 함수 안에서만, 같은 선언을 가리키는 것만
         if target.kind == SymbolKind::Local {
             if line < target.line || line > target.end_line {
                 continue;
@@ -2697,7 +2531,6 @@ fn collect_usages(
             continue;
         }
 
-        // 선언·정의 자리
         if let Some(sym) = decls.get(&(line, col))
             && sym.name == target.name
         {
@@ -2725,15 +2558,12 @@ fn collect_usages(
             continue;
         }
 
-        // 지역 변수가 같은 이름을 가리면 뺀다.
         if node.kind() == "identifier" && find_local(node, src, &target.name, path).is_some() {
             continue;
         }
 
         let ctx = usage_context(node, src, rel);
         let verdict: Option<bool> = if let Some(q) = &ctx.qualifier {
-            // `A::name`: A가 대상의 범위와 맞아야 한다.
-            // 부모·자식 클래스로 한정해 불러도 같은 멤버다 (`Base::F()`).
             if scopes_match(target.scope.as_deref(), Some(q))
                 || related
                     .as_ref()
@@ -2761,17 +2591,14 @@ fn collect_usages(
                     if related.as_ref().is_some_and(|r| r.contains(c)) {
                         Some(true)
                     } else if rel.has_member(c, &target.name) {
-                        // 다른 클래스 안에서 그 클래스 멤버를 부름
                         out.hidden_other_class += 1;
                         None
                     } else {
                         Some(false)
                     }
                 }
-                // 클래스 밖에서 멤버 이름만 쓰면 그 멤버일 수 없다.
                 (Some(_), None) => None,
                 (None, Some(c)) => {
-                    // 감싼 클래스에 같은 이름 멤버가 있으면 그쪽을 가리킨다.
                     if !target.kind.is_type()
                         && rel.has_member(c, &target.name)
                         && target.kind != SymbolKind::Macro
@@ -2843,8 +2670,6 @@ fn push_usage(
     });
 }
 
-/// 6단계: clangd가 준 위치들의 사용 종류와 속한 함수. `positions`는 (줄 1부터, 열 UTF-8 바이트).
-/// 결과는 `positions`와 같은 순서. 파싱하지 못하면 모두 (그 밖의 사용, 없음).
 pub(crate) fn describe_positions(
     rel: &Path,
     text: &str,
@@ -2899,9 +2724,6 @@ pub(crate) fn describe_positions(
         .collect()
 }
 
-// ───────────────────────────── 헤더↔소스 ─────────────────────────────
-
-/// 헤더↔소스 짝. 좋은 순 (같은 폴더 먼저).
 pub fn counterparts(files: &FileIndex, path: &Path) -> Vec<PathBuf> {
     let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else {
         return Vec::new();
@@ -2948,7 +2770,6 @@ pub fn counterparts(files: &FileIndex, path: &Path) -> Vec<PathBuf> {
     found.into_iter().cloned().collect()
 }
 
-/// 색인 대상 확장자인지.
 pub fn is_cpp_file(path: &Path) -> bool {
     path.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -2960,7 +2781,6 @@ mod tests {
     use super::*;
     use crate::review::tests::copy_sample;
 
-    /// 샘플 복사본 + `DECLARE_PACKET(struct 1)` 규칙으로 전체 색인.
     fn setup() -> (tempfile::TempDir, Project, SymbolIndex) {
         let dir = copy_sample();
         let project = Project::open(dir.path()).unwrap();
@@ -2979,7 +2799,6 @@ mod tests {
         text::load(&project.root().join(rel)).unwrap().text
     }
 
-    /// `needle`이 처음 나오는 곳에서 `word`의 (줄, 열).
     fn pos(text: &str, needle: &str, word: &str) -> (u32, u32) {
         let at = text
             .find(needle)
@@ -3018,7 +2837,6 @@ mod tests {
         let (rules, warnings) = MacroRules::load(&project).unwrap();
         assert!(warnings.is_empty());
         assert!(rules.names.contains("GAME_API"));
-        // 설명만 있는 기본 파일은 경고가 없다.
         assert!(MacroRules::parse(MACROS_TEMPLATE).1.is_empty());
     }
 
@@ -3030,7 +2848,6 @@ mod tests {
         assert_eq!(b.text.len(), src.len());
         assert_eq!(b.text.matches('\n').count(), src.matches('\n').count());
         assert!(b.text.starts_with("class          Foo : public Bar {};"));
-        // 전처리 줄은 그대로 (매크로 정의를 색인하려고)
         assert!(b.text.contains("#define GAME_API __declspec(dllexport)"));
         assert!(!b.text.contains("DECLARE_PACKET(CS_Ping"));
         assert!(b.text.contains("// DECLARE_PACKET(InComment, 1)"));
@@ -3039,7 +2856,6 @@ mod tests {
         let (kind, name, off) = &b.macro_symbols[0];
         assert_eq!((*kind, name.as_str()), (SymbolKind::Struct, "CS_Ping"));
         assert_eq!(&src[*off..*off + 7], "CS_Ping");
-        // 대문자 구조체 이름은 지우지 않는다.
         let b2 = blank_macros("struct FOO { int a; };", &MacroRules::default());
         assert_eq!(b2.text, "struct FOO { int a; };");
     }
@@ -3068,7 +2884,6 @@ mod tests {
         let fwd = find("Session");
         assert_eq!(fwd.symbol.kind, SymbolKind::Class);
         assert!(!fwd.symbol.is_definition);
-        // 파일 안 순서
         assert!(items.windows(2).all(|w| (w[0].symbol.line, w[0].symbol.col) <= (w[1].symbol.line, w[1].symbol.col)));
     }
 
@@ -3102,7 +2917,6 @@ mod tests {
         let (_dir, project, index) = setup();
         let p = rel("src/net/PacketHandler.cpp");
         let text = read(&project, "src/net/PacketHandler.cpp");
-        // session_은 Session& 멤버 → Session::Send
         let (line, col) = pos(&text, "session_.Send(", "Send");
         let lk = index.lookup(&p, &text, line, col).unwrap();
         assert!(!lk.ambiguous, "{lk:#?}");
@@ -3115,7 +2929,6 @@ mod tests {
         let (_dir, project, index) = setup();
         let p = rel("src/net/PacketHandler.cpp");
         let text = read(&project, "src/net/PacketHandler.cpp");
-        // auto* player = ... → 타입을 모름
         let (line, col) = pos(&text, "player->Update(", "Update");
         let lk = index.lookup(&p, &text, line, col).unwrap();
         assert!(lk.ambiguous);
@@ -3139,7 +2952,6 @@ mod tests {
         assert_eq!(lk.targets[0].path, rel("src/net/PacketHandler.h"));
         assert!(!lk.targets[0].is_definition);
 
-        // 헤더 선언에서 → 정의로
         let h = rel("src/net/PacketHandler.h");
         let htext = read(&project, "src/net/PacketHandler.h");
         let (line, col) = pos(&htext, "void OnLogin", "OnLogin");
@@ -3148,11 +2960,9 @@ mod tests {
         assert_eq!(lk.targets[0].path, cpp);
         assert!(lk.targets[0].is_definition);
 
-        // 클래스 정의 위 → 앞선 선언(Session.h의 `class PacketHandler;`)으로 가지 않는다
         let (line, col) = pos(&htext, "class GAME_API PacketHandler", "PacketHandler");
         let lk = index.lookup(&h, &htext, line, col).unwrap();
         assert!(lk.on_declaration && lk.targets.is_empty(), "{lk:#?}");
-        // 앞선 선언 위 → 정의로
         let s = rel("src/net/Session.h");
         let stext = read(&project, "src/net/Session.h");
         let (line, col) = pos(&stext, "class PacketHandler;", "PacketHandler");
@@ -3160,7 +2970,6 @@ mod tests {
         assert_eq!(lk.targets[0].path, h);
         assert!(lk.targets[0].is_definition);
 
-        // 반대쪽이 없는 멤버 변수 → targets 비고 here로 참조 찾기
         let (line, col) = pos(&htext, "Session& session_", "session_");
         let lk = index.lookup(&h, &htext, line, col).unwrap();
         assert!(lk.on_declaration && lk.targets.is_empty());
@@ -3184,7 +2993,6 @@ mod tests {
             pos(&packets, "DECLARE_PACKET(CS_Login", "CS_Login")
         );
 
-        // 쓰임: 정의(매크로 자리) + 헤더·소스의 쓰임
         let usages = index.usages_of(t);
         assert!(
             usages
@@ -3237,13 +3045,11 @@ mod tests {
                 .any(|u| u.kind == UsageKind::Declaration
                     && u.path == rel("src/net/PacketHandler.h"))
         );
-        // session_.Send, Session::Send 선언, Session::Send 정의
         assert!(
             usages.hidden_other_class >= 3,
             "{}",
             usages.hidden_other_class
         );
-        // 파일 → 줄 순
         assert!(
             usages
                 .items
@@ -3280,7 +3086,6 @@ mod tests {
                 .iter()
                 .all(|u| u.container.as_deref() == Some("PacketHandler::OnLogin"))
         );
-        // 매개변수
         let (line, col) = pos(&text, "packet.account[0]", "packet");
         let lk = index.lookup(&p, &text, line, col).unwrap();
         assert_eq!(lk.targets[0].kind, SymbolKind::Local);
@@ -3386,13 +3191,10 @@ mod tests {
         );
     }
 
-    /// 성능 확인 (기본으로는 돌지 않음):
-    /// `cargo test -p ide-core --release perf_with_large_generated_file -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn perf_with_large_generated_file() {
         let dir = copy_sample();
-        // samples/game-server/make_large_file.py와 같은 모양 (10만 줄)
         let mut lines = vec![
             "// 자동 생성 파일".to_string(),
             "#include <cstdint>".into(),
@@ -3458,7 +3260,6 @@ mod tests {
             let n = index.search(q, SymbolFilter::All, 50).len();
             println!("검색 {q:?}: {:?} ({n}건)", t.elapsed());
         }
-        // 큰 파일 안 이름의 참조
         let target = found[0].symbol.clone();
         let t = std::time::Instant::now();
         let u = index.usages_of(&target);
@@ -3469,8 +3270,6 @@ mod tests {
         );
     }
 
-    /// 실제 프로젝트 속도: `IDE_PERF_ROOT=<폴더> cargo test -p ide-core --release real_project_perf -- --ignored --nocapture`
-    /// 프로젝트에는 아무것도 쓰지 않는다. 심볼 이름은 출력하지 않고 시간과 건수만 낸다.
     #[test]
     #[ignore]
     fn real_project_perf_from_env() {
@@ -3508,7 +3307,6 @@ mod tests {
         let index = SymbolIndex::new(&project, rules);
         index.build(|_, _| {});
 
-        // 검색 (어디서나 검색·심볼로 이동에서 한 글자씩 칠 때)
         let all = index.search("", SymbolFilter::All, 100_000);
         let mut search_times = Vec::new();
         let mut queries: Vec<String> = ["", "a", "Ma", "Ser", "Get", "Upd"]
@@ -3527,7 +3325,6 @@ mod tests {
         }
         stats("심볼 검색", search_times);
 
-        // 참조 찾기: 함수·메서드 정의를 고르게 골라서
         let mut seen = std::collections::HashSet::new();
         let targets: Vec<Symbol> = all
             .iter()
@@ -3555,7 +3352,6 @@ mod tests {
                     .map(|i| (i.path.clone(), i.line, i.col)),
             );
         }
-        // 기본 범위(내 코드만): 솔루션이 있으면 그것으로 가른다.
         let root_path = project.root().to_path_buf();
         if let Some(sln) = crate::solution::find_solutions(&root_path).first() {
             let solution = crate::solution::load(&root_path, sln).unwrap();
@@ -3607,7 +3403,6 @@ mod tests {
         );
         stats("참조 찾기", usage_times);
 
-        // 정의로 이동: 실제 호출 위치에서 F12
         let mut texts: std::collections::HashMap<PathBuf, String> = Default::default();
         let mut lookup_times = Vec::new();
         let mut found = 0;
@@ -3629,8 +3424,6 @@ mod tests {
         stats("정의로 이동", lookup_times);
     }
 
-    /// clangd 답과 비교: `IDE_PERF_ROOT=<폴더> IDE_CLANGD_ANSWERS=<clangd-answers.json> cargo test -p ide-core --release clangd_compare -- --ignored --nocapture`
-    /// 답 파일은 clangd 시험 스크립트가 만든다 (0부터 센 줄·열, 루트 기준 경로). 이름은 출력하지 않는다.
     #[test]
     #[ignore]
     fn clangd_compare_from_env() {
@@ -3667,7 +3460,6 @@ mod tests {
                 .clone()
         };
 
-        // 참조 찾기: clangd 참조(선언 빼고)를 정답으로 보고 우리 결과와 견준다.
         let (mut same, mut missed, mut extra, mut no_target, mut targets) = (0, 0, 0, 0, 0);
         let mut unsure_total = 0;
         for m in answers["methods"].as_array().unwrap() {
@@ -3694,7 +3486,6 @@ mod tests {
                     )
                 })
                 .collect();
-            // 화면 기본과 같게: 내 코드만, 확실한 것만 (확실하지 않은 것은 따로 센다).
             let usages = index.usages_in(&target, UsageScope::Project);
             unsure_total += usages.items.iter().filter(|u| !u.sure).count();
             let ours: HashSet<(String, u32)> = usages
@@ -3742,7 +3533,6 @@ mod tests {
             "참조 찾기(내 코드, 확실한 것): 대상 {targets}개(못 잡은 대상 {no_target}), clangd와 같은 줄 {same}, 우리가 놓친 줄 {missed}, 우리만 낸 줄 {extra}, 확실하지 않음으로 따로 둔 줄 {unsure_total}"
         );
 
-        // 지역 변수: 사용 위치에서 정의로 → clangd가 준 선언 줄과 같은가
         let (mut ok, mut wrong, mut none) = (0, 0, 0);
         for l in answers["locals"].as_array().unwrap() {
             let path = rel(l["file"].as_str().unwrap());
@@ -3810,7 +3600,6 @@ mod tests {
             v
         };
 
-        // 솔루션 없음: 라이브러리 폴더 이름으로 가른다
         assert_eq!(
             files(&index.usages_in(&foo, UsageScope::All)),
             [
@@ -3827,7 +3616,6 @@ mod tests {
         assert_eq!(index.library_files_mentioning(&foo), 1);
         assert!(index.is_library(Path::new("ThirdParty/lib/x.cpp")));
 
-        // 솔루션: 프로젝트(App)에 적힌 파일과 프로젝트 폴더 안만 내 코드
         write(
             "App.sln",
             "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"App\", \"App\\App.vcxproj\", \"{11111111-1111-1111-1111-111111111111}\"\nEndProject\n",
@@ -3846,7 +3634,6 @@ mod tests {
         assert!(!index.is_library(Path::new("App/foo.cpp")));
         assert!(index.is_library(Path::new("Tools/t.cpp")));
 
-        // 루트에 바로 있는 프로젝트: 적히지 않은 파일은 폴더 이름으로
         write(
             "Root.sln",
             "Project(\"{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}\") = \"Root\", \"Root.vcxproj\", \"{22222222-2222-2222-2222-222222222222}\"\nEndProject\n",
@@ -3883,7 +3670,6 @@ mod tests {
             .unwrap();
         assert!(index.is_ready());
         assert!(index.symbol_count() > 20);
-        // 규칙 없이 색인하면 매크로 패킷은 없다.
         assert!(
             index
                 .search("CS_Login", SymbolFilter::Types, 5)

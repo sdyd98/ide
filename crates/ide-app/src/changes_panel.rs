@@ -1,10 +1,3 @@
-//! 왼쪽 막대 "변경" 도구 창 (`Entity<ChangesPanel>`).
-//!
-//! - 검토 기준점 이후 바뀐 파일 목록(추가·수정·삭제·이름 바뀜, +/- 줄 수)을 보여 준다.
-//! - 빌드 파일 짝 검사 경고(`BuildFileIssue`)가 걸린 파일에는 경고 표시와 메시지를 함께 띄운다.
-//! - "검토 완료" 버튼, 공백 무시 / 줄바꿈 무시 토글, 새로고침 버튼을 제공한다.
-//! - 실제 git 실행과 빌드 파일 검사는 워크벤치가 백그라운드에서 수행해 결과만 내려 준다.
-
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -17,7 +10,6 @@ use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange};
 
 use crate::theme::*;
 
-/// 2단계 기본 비교 옵션: 공백 무시 끔, 줄바꿈 무시 켬 (docs/stage2-contract.md 4-5).
 pub fn default_diff_options() -> DiffOptions {
     DiffOptions {
         ignore_whitespace: false,
@@ -25,12 +17,10 @@ pub fn default_diff_options() -> DiffOptions {
     }
 }
 
-/// Windows(`\`)와 macOS(`/`) 상대 경로 구분자를 `/`로 통일한다.
 pub fn normalize_rel_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// 변경 상태별 짧은 약어·색·아이콘.
 pub fn status_visual(status: ChangeStatus) -> (&'static str, u32, IconName) {
     match status {
         ChangeStatus::Added => ("A", SUCCESS, IconName::FilePlus),
@@ -40,27 +30,18 @@ pub fn status_visual(status: ChangeStatus) -> (&'static str, u32, IconName) {
     }
 }
 
-/// 변경 도구 창에서 워크벤치로 알리는 이벤트.
 pub enum ChangesPanelEvent {
-    /// 파일 행을 눌러 비교 탭 열기 요청.
     OpenDiff(FileChange),
-    /// 파일 아래 빌드 파일 경고를 눌러 해당 빌드 파일 열기 요청.
     OpenBuildFile(PathBuf),
-    /// "검토 완료" 버튼 클릭.
     MarkReviewed,
-    /// 새로고침 버튼 클릭.
     Refresh,
-    /// 공백 무시 / 줄바꿈 무시 옵션 변경.
     DiffOptionsChanged(DiffOptions),
 }
 
-/// 왼쪽 "변경" 도구 창 독립 엔티티.
 pub struct ChangesPanel {
     project_opened: bool,
     loading: bool,
-    /// 프로젝트를 처음 열어 전체 검토 기준점을 찍는 중인지 여부.
     initializing_baseline: bool,
-    /// 실수로 "검토 완료"를 누르는 것을 막는 2단계 확인 막대 표시 여부.
     confirming_review: bool,
     marking_reviewed: bool,
     error: Option<String>,
@@ -722,7 +703,6 @@ fn diff_stat_badge(change: &FileChange) -> Div {
         })
 }
 
-/// 경로를 `(파일 이름, 상위 폴더)`로 나눈다.
 pub fn split_name_and_dir(path: &Path) -> (String, Option<String>) {
     let norm = normalize_rel_path(path);
     match norm.rsplit_once('/') {
@@ -742,7 +722,6 @@ fn change_subtitle(change: &FileChange, parent_dir: Option<&str>) -> Option<Stri
     parent_dir.map(str::to_string)
 }
 
-/// 한 파일 변경(`path` 또는 이름 바뀜의 `old_path`)에 해당하는 빌드 파일 문제를 모은다.
 pub fn issues_for_change<'a>(
     change: &FileChange,
     issues: &'a [BuildFileIssue],
@@ -758,7 +737,6 @@ pub fn issues_for_change<'a>(
         .collect()
 }
 
-/// 기준점 생성 시각을 한국어 상대 시각으로 바꾼다.
 pub fn format_baseline_age(created_at: SystemTime, now: SystemTime) -> String {
     let secs = now
         .duration_since(created_at)

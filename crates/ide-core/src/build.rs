@@ -1,10 +1,3 @@
-//! 빌드 (5단계): Visual Studio 찾기, MSBuild 명령 만들기·실행·취소, 빌드 출력에서 오류 읽기.
-//!
-//! 약속은 `docs/stage5-contract.md` 3장. 프로세스를 돌리는 함수는 블로킹이므로 화면은 백그라운드에서 부른다.
-//!
-//! - 빌드 출력 언어는 강제하지 않는다. MSVC·MSBuild·링커(한글·영어)와 gcc/clang 형식을 모두 읽는다.
-//! - 출력은 UTF-8로 읽고, UTF-8이 아니면 CP949로 읽는다 (콘솔 코드 페이지가 949인 한글 Windows).
-
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read};
@@ -18,27 +11,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::solution::{Solution, SolutionProject};
 
-/// 빌드 설정 파일 (프로젝트 기준).
 pub const SETTINGS_FILE: &str = ".ide/build.json";
 
-/// 이 PC에 설치된 Visual Studio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VsInstall {
-    /// 예: "Visual Studio Community 2026".
     pub name: String,
-    /// `installationVersion` (예: "18.0.11111.16").
     pub version: String,
-    /// 설치 폴더.
     pub path: PathBuf,
-    /// `MSBuild\Current\Bin\amd64\MSBuild.exe` (없으면 `Bin\MSBuild.exe`).
     pub msbuild: PathBuf,
-    /// 설치된 x64 플랫폼 도구 집합 ("v143", "v145", "ClangCL" 등), 이름순.
     pub toolsets: Vec<String>,
     pub prerelease: bool,
 }
 
-/// `vswhere -all -prerelease -products * -format json`으로 찾는다. 새 버전 먼저.
-/// Windows가 아니거나 vswhere가 없으면 빈 목록.
 pub fn find_visual_studio() -> Vec<VsInstall> {
     let Some(vswhere) = vswhere_path() else {
         return Vec::new();
@@ -94,7 +78,6 @@ struct VswhereEntry {
     is_prerelease: bool,
 }
 
-/// vswhere JSON → 설치 목록. MSBuild가 없는 설치(예: 편집기만)는 뺀다.
 fn installs_from_json(json: &str) -> Vec<VsInstall> {
     let Ok(entries) = serde_json::from_str::<Vec<VswhereEntry>>(json) else {
         return Vec::new();
@@ -131,7 +114,6 @@ fn version_key(v: &str) -> Vec<u64> {
     v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
 
-/// `MSBuild\Microsoft\VC\<버전>\Platforms\x64\PlatformToolsets\<도구 집합>` 폴더 이름들.
 fn installed_toolsets(install: &Path) -> Vec<String> {
     let vc = install.join("MSBuild").join("Microsoft").join("VC");
     let mut found: Vec<String> = std::fs::read_dir(&vc)
@@ -157,7 +139,6 @@ fn installed_toolsets(install: &Path) -> Vec<String> {
     found
 }
 
-/// 솔루션 프로젝트들이 쓰는 `PlatformToolset` (중복 없이, 이름순). 매크로로 적힌 값은 뺀다.
 pub fn required_toolsets(root: &Path, solution: &Solution) -> Vec<String> {
     let mut found: Vec<String> = solution
         .projects
@@ -172,7 +153,6 @@ pub fn required_toolsets(root: &Path, solution: &Solution) -> Vec<String> {
     found
 }
 
-/// 프로젝트가 쓰는 도구 집합 중 이 Visual Studio에 없는 것.
 pub fn missing_toolsets(required: &[String], vs: &VsInstall) -> Vec<String> {
     required
         .iter()
@@ -181,7 +161,6 @@ pub fn missing_toolsets(required: &[String], vs: &VsInstall) -> Vec<String> {
         .collect()
 }
 
-/// `<Name>값</Name>`의 값들 (조건 속성이 붙은 `<Name Condition="..">`도).
 pub(crate) fn element_values(xml: &str, name: &str) -> Vec<String> {
     let open = format!("<{name}");
     let close = format!("</{name}>");
@@ -189,7 +168,6 @@ pub(crate) fn element_values(xml: &str, name: &str) -> Vec<String> {
     let mut rest = xml;
     while let Some(i) = rest.find(&open) {
         rest = &rest[i + open.len()..];
-        // `<PlatformToolsetVersion>` 같은 다른 이름은 건너뛴다.
         if !rest.starts_with('>') && !rest.starts_with(char::is_whitespace) {
             continue;
         }
@@ -206,22 +184,16 @@ pub(crate) fn element_values(xml: &str, name: &str) -> Vec<String> {
     out
 }
 
-/// 빌드 설정 (`.ide/build.json`). 사용자가 고른 것을 기억한다.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BuildSettings {
-    /// 솔루션이 여러 개일 때 고른 것 (루트 기준).
     pub solution: Option<PathBuf>,
-    /// "Debug|x64".
     pub configuration: Option<String>,
-    /// 프로젝트 도구 집합이 없을 때 대신 쓸 것 ("v145").
     pub toolset_override: Option<String>,
-    /// MSBuild에 더 줄 인자.
     pub extra_args: Vec<String>,
 }
 
 impl BuildSettings {
-    /// 없으면 기본값.
     pub fn load(root: &Path) -> io::Result<BuildSettings> {
         match std::fs::read(root.join(SETTINGS_FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -250,19 +222,14 @@ pub enum BuildAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildRequest {
-    /// 루트 기준 `.sln`.
     pub solution: PathBuf,
-    /// 솔루션 구성 "Debug|x64".
     pub configuration: String,
     pub action: BuildAction,
-    /// 이 프로젝트만. [`project_target`]으로 만든 MSBuild 대상 이름. None이면 솔루션 전체.
     pub project: Option<String>,
     pub toolset_override: Option<String>,
     pub extra_args: Vec<String>,
 }
 
-/// 솔루션 빌드에서 프로젝트 하나를 고를 때 쓰는 MSBuild 대상 이름.
-/// 솔루션 폴더 안이면 `폴더\이름`, 이름의 `.` 등은 `_`로 바뀐다 (MSBuild 규칙).
 pub fn project_target(project: &SolutionProject) -> String {
     project
         .solution_folder
@@ -283,9 +250,8 @@ pub fn project_target(project: &SolutionProject) -> String {
         .join("\\")
 }
 
-/// MSBuild 명령 (실행 파일 + 인자). 실행하지 않는다.
 pub fn msbuild_command(vs: &VsInstall, root: &Path, req: &BuildRequest) -> Vec<OsString> {
-    let _ = root; // 명령은 루트에서 돌리므로 솔루션은 상대 경로로 준다.
+    let _ = root;
     let mut args: Vec<OsString> = vec![
         vs.msbuild.clone().into_os_string(),
         windows_path(&req.solution).into(),
@@ -324,8 +290,6 @@ pub(crate) fn windows_path(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\")
 }
 
-// ───────────────────────────── 출력 읽기 ─────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Severity {
     Error,
@@ -336,20 +300,14 @@ pub enum Severity {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Diagnostic {
     pub severity: Severity,
-    /// "C2065", "MSB8020", "LNK2019".
     pub code: Option<String>,
     pub message: String,
-    /// 루트 안이면 루트 기준 상대 경로, 밖이면 적힌 그대로. 링커 오류 등은 None.
     pub path: Option<PathBuf>,
-    /// 1부터.
     pub line: Option<u32>,
-    /// 1부터.
     pub col: Option<u32>,
-    /// 줄 끝 `[...\X.vcxproj]`의 X.
     pub project: Option<String>,
 }
 
-/// 심각도 낱말 (긴 것 먼저: "fatal error"가 "error"보다 먼저 맞게).
 const SEVERITY_WORDS: &[(&str, Severity)] = &[
     ("fatal error", Severity::Error),
     ("심각한 오류", Severity::Error),
@@ -366,10 +324,6 @@ const SOURCE_EXTENSIONS: &[&str] = &[
     "props", "targets", "vcxproj", "sln", "cmake", "txt",
 ];
 
-/// 빌드 출력 한 줄을 읽는다. 진단이 아니면 None.
-///
-/// MSVC·MSBuild·링커: `file(l,c): error C1234: 메시지 [proj.vcxproj]`, `LINK : fatal error LNK1104: ..`,
-/// `x.obj : error LNK2019: ..`. gcc/clang: `file:l:c: error: 메시지`. 한글(`오류`·`경고`)도.
 pub fn parse_line(line: &str, root: &Path) -> Option<Diagnostic> {
     let line = line.trim_end_matches(['\r', '\n']);
     let (body, project) = split_project(line.trim());
@@ -386,7 +340,6 @@ pub fn parse_line(line: &str, root: &Path) -> Option<Diagnostic> {
     })
 }
 
-/// 줄 끝 ` [C:\...\X.vcxproj]` → (앞부분, Some("X")).
 fn split_project(line: &str) -> (&str, Option<String>) {
     if let Some(stripped) = line.strip_suffix(']')
         && let Some(open) = stripped.rfind(" [")
@@ -412,24 +365,19 @@ fn split_project(line: &str) -> (&str, Option<String>) {
     (line, None)
 }
 
-/// `위치: 심각도 [코드]: 메시지` → (위치, 심각도, 코드, 메시지).
-/// 위치가 비어 있을 수도 있다 (`error MSB1009: ..`처럼 줄 맨 앞).
 fn split_severity(body: &str) -> Option<(&str, Severity, Option<String>, &str)> {
-    // 후보: 줄 맨 앞, 또는 ": " 뒤.
     let mut starts = vec![0usize];
     let mut search = 0;
     while let Some(i) = body[search..].find(": ") {
         starts.push(search + i + 2);
         search += i + 2;
     }
-    // " : " (링커: `LINK : fatal error`, `x.obj : error`)는 위 규칙에 이미 들어 있다.
     for start in starts {
         let rest = &body[start..];
         for (word, severity) in SEVERITY_WORDS {
             let Some(after) = strip_prefix_ignore_case(rest, word) else {
                 continue;
             };
-            // 낱말 경계: 뒤에 공백이나 ':'.
             let (code, message) = if let Some(msg) = after.strip_prefix(':') {
                 (None, msg)
             } else if let Some(after_space) = after.strip_prefix(' ') {
@@ -458,13 +406,10 @@ fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &s[prefix.len()..])
 }
 
-/// 위치 문자열 → (경로, 줄, 열).
-/// `file(l)`, `file(l,c)`, `file(l,c,l2,c2)`, `file:l`, `file:l:c`, 또는 도구 이름(`LINK`, `x.obj`).
 fn parse_location(location: &str, root: &Path) -> (Option<PathBuf>, Option<u32>, Option<u32>) {
     if location.is_empty() {
         return (None, None, None);
     }
-    // MSVC: file(l,c)
     if let Some(stripped) = location.strip_suffix(')')
         && let Some(open) = stripped.rfind('(')
     {
@@ -481,7 +426,6 @@ fn parse_location(location: &str, root: &Path) -> (Option<PathBuf>, Option<u32>,
             );
         }
     }
-    // gcc/clang: file:l:c (Windows 드라이브 `C:`는 숫자가 아니라서 남는다)
     let parts: Vec<&str> = location.rsplitn(3, ':').collect();
     let numeric = |s: &str| s.parse::<u32>().ok();
     match parts.as_slice() {
@@ -489,13 +433,11 @@ fn parse_location(location: &str, root: &Path) -> (Option<PathBuf>, Option<u32>,
             return (Some(relativize(file, root)), numeric(l), numeric(c));
         }
         [l, file] | [l, file, _] if numeric(l).is_some() && !file.is_empty() => {
-            // `[l, file, _]`은 rsplitn이 세 조각을 냈지만 맨 끝만 숫자인 경우: 다시 합친다.
             let file = location.rsplit_once(':').map(|(f, _)| f).unwrap_or(file);
             return (Some(relativize(file, root)), numeric(l), None);
         }
         _ => {}
     }
-    // 줄 없는 위치: 소스처럼 보이면 경로로, 아니면(LINK, x.obj) 없음.
     let name = file_name_of(location);
     let ext = name
         .rsplit_once('.')
@@ -512,7 +454,6 @@ fn file_name_of(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// 루트 안의 절대 경로면 루트 기준 상대 경로로 (대소문자·구분자 무시). 아니면 적힌 그대로.
 fn relativize(file: &str, root: &Path) -> PathBuf {
     let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
     let root_str = root.to_string_lossy();
@@ -530,12 +471,9 @@ fn relativize(file: &str, root: &Path) -> PathBuf {
     PathBuf::from(file)
 }
 
-/// 여러 줄을 이어 읽는 출력 해석기. 새 MSVC는 "선언을 참조하십시오" 같은 참고를
-/// `    file(l,c):` 다음 줄에 메시지로 나눠 찍는다. 그 두 줄을 참고 하나로 합친다.
 #[derive(Debug)]
 pub struct OutputParser {
     root: PathBuf,
-    /// 메시지를 기다리는 위치 줄 (`file(l,c):`).
     pending: Option<(Option<PathBuf>, Option<u32>, Option<u32>)>,
 }
 
@@ -547,7 +485,6 @@ impl OutputParser {
         }
     }
 
-    /// 한 줄을 넣는다. 진단이 완성되면 돌려준다.
     pub fn push(&mut self, line: &str) -> Option<Diagnostic> {
         let trimmed = line.trim();
         if let Some((path, l, c)) = self.pending.take()
@@ -567,7 +504,6 @@ impl OutputParser {
         if let Some(d) = parse_line(trimmed, &self.root) {
             return Some(d);
         }
-        // `    file(l,c):` 처럼 위치만 있는 줄 (들여쓰기된 줄만).
         if line.starts_with(' ')
             && let Some(location) = trimmed.strip_suffix(':')
         {
@@ -580,20 +516,15 @@ impl OutputParser {
     }
 }
 
-// ───────────────────────────── 실행 ─────────────────────────────
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildEvent {
-    /// 출력 한 줄 (UTF-8, 안 되면 CP949로 읽은 것).
     Line(String),
-    /// 같은 것(파일·줄·열·코드·메시지)은 한 번만.
     Diagnostic(Diagnostic),
     Finished(BuildOutcome),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildOutcome {
-    /// 종료 코드 0이고 오류 0이고 멈추지 않음.
     pub success: bool,
     pub cancelled: bool,
     pub exit_code: Option<i32>,
@@ -602,7 +533,6 @@ pub struct BuildOutcome {
     pub duration: Duration,
 }
 
-/// 돌고 있는 빌드.
 #[derive(Debug, Clone)]
 pub struct BuildHandle {
     pid: u32,
@@ -611,7 +541,6 @@ pub struct BuildHandle {
 }
 
 impl BuildHandle {
-    /// 빌드를 멈춘다 (자식 프로세스까지). 바로 돌아온다. 끝나면 `Finished { cancelled: true }`가 온다.
     pub fn cancel(&self) {
         if !self.running.load(Ordering::SeqCst) {
             return;
@@ -639,7 +568,6 @@ fn kill_tree(pid: u32) {
 
 #[cfg(not(windows))]
 fn kill_tree(pid: u32) {
-    // 프로세스 그룹 전체 (start에서 새 그룹으로 띄운다).
     let _ = Command::new("kill")
         .args(["-TERM", &format!("-{pid}")])
         .stdin(Stdio::null())
@@ -648,7 +576,6 @@ fn kill_tree(pid: u32) {
         .status();
 }
 
-/// GUI 앱에서 콘솔 프로그램을 띄울 때 검은 창이 뜨지 않게 한다.
 #[cfg(windows)]
 pub(crate) fn hide_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -659,7 +586,6 @@ pub(crate) fn hide_window(command: &mut Command) {
 #[cfg(not(windows))]
 pub(crate) fn hide_window(_command: &mut Command) {}
 
-/// 명령을 `root`에서 백그라운드 스레드로 돌린다. 이벤트는 그 스레드에서 `on_event`로 온다 (마지막은 항상 Finished).
 pub fn start(
     root: &Path,
     command: Vec<OsString>,
@@ -767,7 +693,6 @@ pub fn start(
     Ok(handle)
 }
 
-/// UTF-8이면 그대로, 아니면 CP949로 읽는다.
 pub(crate) fn decode_bytes(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.trim_start_matches('\u{feff}').to_string(),
@@ -811,7 +736,6 @@ mod tests {
     #[test]
     fn parses_other_msvc_shapes() {
         let r = root();
-        // MSBuild 대상 파일 (루트 밖: 그대로)
         let d = parse_line(
             r"C:\Program Files\Microsoft Visual Studio\18\Insiders\MSBuild\Microsoft\VC\v180\Microsoft.CppBuild.targets(473,5): error MSB8020: 도구를 찾을 수 없습니다. [C:\work\gs\GameServer.vcxproj]",
             &r,
@@ -824,7 +748,6 @@ mod tests {
                 .to_string_lossy()
                 .ends_with("Microsoft.CppBuild.targets")
         );
-        // 줄만, 영어
         let d = parse_line(
             r"C:\work\gs\src\a.cpp(7): warning C4244: conversion from 'double' to 'int'",
             &r,
@@ -834,7 +757,6 @@ mod tests {
             (d.severity, d.line, d.col),
             (Severity::Warning, Some(7), None)
         );
-        // 범위
         let d = parse_line(
             r"src\a.cpp(3,1,3,9): error C2065: 'x': undeclared identifier",
             &r,
@@ -842,7 +764,6 @@ mod tests {
         .unwrap();
         assert_eq!((d.line, d.col), (Some(3), Some(1)));
         assert_eq!(d.message, "'x': undeclared identifier");
-        // 줄 없는 소스 파일
         let d = parse_line(
             r"C:\work\gs\src\a.cpp : fatal error C1083: 포함 파일을 열 수 없습니다. 'x.h'",
             &r,
@@ -850,7 +771,6 @@ mod tests {
         .unwrap();
         assert_eq!(d.path, Some(PathBuf::from("src").join("a.cpp")));
         assert_eq!(d.line, None);
-        // 링커
         let d = parse_line(r"LINK : fatal error LNK1104: 'x.lib' 파일을 열 수 없습니다. [C:\work\gs\GameServer.vcxproj]", &r).unwrap();
         assert_eq!(
             (d.severity, d.code.as_deref(), d.path.as_ref()),
@@ -859,10 +779,8 @@ mod tests {
         let d = parse_line(r#"Session.obj : error LNK2019: "void __cdecl f(void)" 외부 기호를 확인할 수 없습니다."#, &r).unwrap();
         assert_eq!(d.code.as_deref(), Some("LNK2019"));
         assert_eq!(d.path, None);
-        // 줄 맨 앞
         let d = parse_line("MSBUILD : error MSB1009: 프로젝트 파일이 없습니다.", &r).unwrap();
         assert_eq!(d.code.as_deref(), Some("MSB1009"));
-        // 한글 심각도 낱말
         let d = parse_line(
             r"src\a.cpp(2): 오류 C2065: 'y': 선언되지 않은 식별자입니다.",
             &r,
@@ -875,7 +793,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.severity, Severity::Warning);
-        // note
         let d = parse_line(r"src\a.h(12,7): note: 'X' 선언을 참조하십시오.", &r).unwrap();
         assert_eq!((d.severity, d.code), (Severity::Note, None));
     }
@@ -955,12 +872,10 @@ mod tests {
                 }
             }
         }
-        // main.cpp의 구문 오류들 (한글 주석이 CP949로 읽혀 깨진 결과)
         assert!(errors >= 5, "errors={errors}");
         assert!(seen.iter().any(|d| d.code.as_deref() == Some("C4819")
             && d.path == Some(PathBuf::from("src").join("main.cpp"))
             && d.line == Some(1)));
-        // 두 줄짜리 참고 ("선언을 참조하십시오")
         assert!(notes_with_message >= 1);
         assert!(
             seen.iter()
@@ -1074,12 +989,10 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("Toolset.props"), "").unwrap();
         }
-        // 폴더만 있고 Toolset.props가 없으면 설치 안 된 것
         std::fs::create_dir_all(
             install.join("MSBuild/Microsoft/VC/v180/Platforms/x64/PlatformToolsets/v143"),
         )
         .unwrap();
-        // MSBuild 없는 설치
         let editor_only = dir.path().join("VS17");
         std::fs::create_dir_all(&editor_only).unwrap();
         let json = serde_json::json!([
@@ -1111,7 +1024,6 @@ mod tests {
         };
         s.save(dir.path()).unwrap();
         assert_eq!(BuildSettings::load(dir.path()).unwrap(), s);
-        // 모르는 칸이 있거나 일부 칸이 없어도 읽는다
         std::fs::write(
             dir.path().join(SETTINGS_FILE),
             r#"{"configuration":"Release|x64","future":1}"#,
@@ -1222,8 +1134,6 @@ mod tests {
         assert!(!handle.is_running());
     }
 
-    /// 실제 빌드: `IDE_BUILD_ROOT=<솔루션 폴더 복사본> cargo test -p ide-core real_build -- --ignored --nocapture`
-    /// Visual Studio 찾기 → 도구 집합 확인 → (없으면 설치된 최신으로) 빌드 → 오류 요약. 폴더에 빌드 결과물이 생긴다.
     #[test]
     #[ignore]
     fn real_build_from_env() {
@@ -1303,7 +1213,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn decodes_cp949_output() {
-        // "오류" (CP949: BF C0 B7 F9)
         let events = run_collect(shell(r"printf 'a.cpp(1): \277\300\267\371 C1: x\n'"));
         assert!(
             events

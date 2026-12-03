@@ -1,8 +1,4 @@
-// Windows 배포 빌드에서는 콘솔 창 없이 GUI 앱으로 실행한다. (디버그 빌드는 로그를 보려고 콘솔 유지)
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-
-//! IDE 작업 창. 배치는 Rider New UI를 따른다 (docs/plan.md 3-8):
-//! 위 툴바 / 왼쪽·오른쪽 도구 창 막대 / 크기 조절 가능한 도구 창 / 가운데 에디터 / 아래 도구 창 / 상태바.
 
 mod build_diagnostics;
 mod build_panel;
@@ -84,7 +80,6 @@ use symbols_ui::{
 };
 use theme::*;
 
-// 기본 아이콘 묶음에 없는 Lucide 아이콘만 골라서 넣는다 (gpui-kit-assets 안내 방식).
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
@@ -125,7 +120,6 @@ gpui_kit::assets::icon_assets!(
     ]
 );
 
-/// 기본 아이콘 + 추가 아이콘.
 struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -145,7 +139,6 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// 왼쪽 막대 위쪽 도구 창 (한 번에 하나만 열림).
 #[derive(Clone, Copy, PartialEq)]
 enum LeftTool {
     Project,
@@ -153,7 +146,6 @@ enum LeftTool {
     Structure,
 }
 
-/// 왼쪽 막대 아래쪽 도구 창. 에디터 아래에 열린다.
 #[derive(Clone, Copy, PartialEq)]
 enum BottomTool {
     Find,
@@ -161,7 +153,6 @@ enum BottomTool {
     Problems,
 }
 
-/// 제목 줄 드롭다운 선택기 열림 상태.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolbarDropdown {
     ProjectMenu,
@@ -171,7 +162,6 @@ enum ToolbarDropdown {
     BuildActions,
 }
 
-/// 최근 목록 항목 열기 백그라운드 결과.
 enum RecentOpenOutcome {
     Opened {
         project: Project,
@@ -182,14 +172,12 @@ enum RecentOpenOutcome {
     Failed(std::io::Error),
 }
 
-/// Visual Studio 확인이나 도구 집합 선택을 마친 뒤 바로 이어서 실행할 빌드 요청.
 #[derive(Clone, Copy, Debug)]
 struct PendingBuild {
     action: BuildAction,
     only_current_project: bool,
 }
 
-/// 상태바 왼쪽 위치 경로 한 조각을 눌렀을 때 이동할 대상.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BreadcrumbTarget {
     SolutionRoot,
@@ -210,22 +198,16 @@ enum BreadcrumbTarget {
     },
 }
 
-/// 상태바 왼쪽 위치 경로 항목.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BreadcrumbItem {
     label: String,
     target: BreadcrumbTarget,
 }
 
-/// 저장하지 않은 편집이 있을 때 창 안에 띄우는 한국어 종료 확인 모달 상태.
-/// Windows 기본 `TaskDialogIndirect`의 영어 `"Warning"` 제목을 피하고
-/// macOS·Windows 모두에서 같은 한국어 `"종료 확인"` 대화 상자를 보여 준다.
 struct CloseConfirmState {
     focus_handle: FocusHandle,
     dirty_names: Vec<String>,
-    /// 0: 모두 저장하고 종료, 1: 저장하지 않고 종료, 2: 취소.
     selected_button: usize,
-    /// `[모두 저장하고 종료]` 선택 후 백그라운드 저장이 진행 중인지 여부.
     saving: bool,
 }
 
@@ -248,122 +230,76 @@ struct Workbench {
     _symbol_popup_sub: Option<Subscription>,
     project: Option<Project>,
     project_generation: u64,
-    /// 열기 요청(`plan_open`) 세대. 실패한 열기 시도가 이미 열린 프로젝트 작업을 끊지 않게 분리한다.
     open_request_generation: u64,
-    /// 현재 프로젝트에서 열린 솔루션(`.sln`). 없으면 `None`.
     solution: Option<Solution>,
-    /// 프로젝트 루트 아래에서 찾은 모든 솔루션 목록 (루트 기준 상대 경로).
     available_solutions: Vec<PathBuf>,
-    /// 현재 선택된 솔루션 (루트 기준 상대 경로). 파일 감시로 다시 읽을 때도 유지한다.
     selected_solution_path: Option<PathBuf>,
     solution_generation: u64,
     solution_reload_pending: bool,
-    /// 앱 전체 최근 프로젝트·솔루션 목록과 각 루트 폴더의 존재 여부(백그라운드에서 확인).
     recent_items: Vec<(RecentEntry, bool)>,
-    /// 현재 git 브랜치(또는 분리된 HEAD 짧은 해시). 없으면 제목 줄에서 숨긴다.
     git_branch: Option<String>,
-    /// 제목 줄에서 선택한 빌드 구성 (예: `"Release|x64"`). `.ide/build.json`에도 저장된다.
     selected_configuration: Option<String>,
-    /// 제목 줄에서 선택한 실행·프로젝트 빌드 대상 프로젝트 이름.
     selected_run_target: Option<String>,
-    /// 제목 줄 드롭다운(빌드 구성 / 실행 대상 / 빌드 작업) 열림 상태.
     toolbar_dropdown: Option<ToolbarDropdown>,
-    /// 이 PC에서 찾은 Visual Studio / Build Tools 설치 목록 (최신순).
     vs_installs: Vec<VsInstall>,
     vs_scanned: bool,
     vs_scanning: bool,
-    /// 프로젝트별 빌드 설정 (`.ide/build.json`).
     build_settings: BuildSettings,
-    /// 솔루션 안 `.vcxproj`들이 요구하는 플랫폼 도구 집합 목록 (예: `["v143"]`).
     required_toolsets: Vec<String>,
-    /// 현재 실행 중인 빌드 핸들 (멈춤·프로젝트 전환 시 취소용).
     active_build: Option<BuildHandle>,
     build_generation: u64,
-    /// 도구 집합 확인 또는 VS 탐색이 끝나면 바로 실행할 보류 빌드 요청.
     pending_build: Option<PendingBuild>,
-    /// 최근 빌드의 모든 진단 (열린 편집기 표시 동기화용).
     build_diagnostics: Vec<BuildDiagnostic>,
     _build_task: Option<Task<()>>,
     _build_tick_task: Option<Task<()>>,
     file_index: Option<Arc<FileIndex>>,
     indexing: bool,
     rescan_pending: bool,
-    /// 심볼 색인 (4단계). 복제해도 같은 내부 색인을 공유한다.
     symbol_index: Option<SymbolIndex>,
-    /// 전체 색인 진행률 `(완료, 전체)`. `None`이면 색인 중이 아님.
     symbol_indexing: Option<(usize, usize)>,
     symbol_generation: u64,
-    /// 파일 감시·저장으로 바뀐 C/C++ 상대 경로 (`true` = 갱신, `false` = 제거).
     pending_symbol_updates: HashMap<PathBuf, bool>,
     symbol_update_pending: bool,
-    /// 프로젝트 `.ide/macros.txt` 경로와 잘못된 줄 경고 목록.
     macro_rules_path: Option<PathBuf>,
     macro_warnings: Vec<String>,
-    /// 구조 도구 창·함수 구분선·상태바 위치 경로가 공유하는 활성 파일 `outline` 캐시.
     outline_generation: u64,
     outline_last_file: Option<PathBuf>,
     outline_refresh_pending: bool,
     active_outline: Option<(PathBuf, Vec<OutlineItem>)>,
-    /// 편집·파일 감시·재색인으로 다시 파싱해야 할 때 `true`.
     outline_dirty: bool,
-    /// 커서 기반 비동기 탐색(`F12`, `⇧F12`, `⇧⌥F`, `⌥⌘F`의 `lookup`) 세대.
     goto_generation: u64,
-    /// 하단 찾기 도구 창(`⇧F12`, `⌥⌘F`) 비동기 `usages_in` 세대.
     find_panel_generation: u64,
-    /// 커서 옆 사용처 팝업(`⇧⌥F`) 비동기 `usages_in` 세대.
     usages_popup_generation: u64,
-    /// 사용처 팝업에 `clangd` 정확 답이 이미 적용되었는지 여부 (SymbolIndex보다 먼저 도착할 때 대비).
     usages_popup_exact_ready: bool,
-    /// 6단계 정밀 탐색(clangd) 프로세스 핸들.
     clangd: Option<Clangd>,
-    /// 6단계 정밀 탐색 현재 상태 (상태바·팝오버·질의 가드용).
     clangd_phase: ClangdPhase,
-    /// 6단계 정밀 탐색 설정 (`clangd.json`).
     clangd_settings: ClangdSettings,
-    /// 감지된 `clangd` 실행 파일·버전 정보 (상태바 툴팁용).
     clangd_binary: Option<ClangdBinary>,
-    /// 마지막으로 만든 `compile_commands.json` 보고서 (출처·파일 수·실패 프로젝트).
     clangd_cdb: Option<CdbReport>,
-    /// clangd 시작·재시작 세대 (오래된 백그라운드 결과 무시용).
     clangd_generation: u64,
-    /// 상태바 "정밀 탐색 꺼짐" 클릭 시 열리는 팝오버 열림 여부.
     clangd_popover_open: bool,
-    /// `compdb::affects_commands` 파일 변경 또는 빌드 구성 변경 시 300ms 디바운스 재시작 예약 여부.
     clangd_restart_pending: bool,
-    /// 현재 열린 프로젝트에 대해 초기 clangd 시작 파이프라인을 탔는지 여부.
     clangd_started_for_project: bool,
-    /// 현재 열린 프로젝트의 초기 솔루션 로드가 끝났는지 여부 (솔루션+VS 확인 후 compdb 생성).
     solution_loaded_for_clangd: bool,
-    /// 편집 뒤 300ms 묶어 `Clangd::did_change`를 보낼 C/C++ 파일 절대 경로 집합.
     pending_clangd_sync: HashSet<PathBuf>,
     clangd_sync_pending: bool,
-    /// 마지막으로 헤더↔소스 짝 `prefetch`를 수행한 활성 파일 경로.
     last_prefetched_active: Option<PathBuf>,
-    /// 파일별 못 찾은 생성 헤더 배너와 닫기 기억 상태.
     clangd_missing_includes: MissingIncludesState,
     _clangd_event_task: Option<Task<()>>,
     _clangd_download_task: Option<Task<()>>,
-    /// 뒤로/앞으로 탐색 위치 기록 (4단계 8번).
     nav_history: NavHistory,
-    /// 검토 기준점 그림자 저장소 (2단계).
     review_repo: Option<ReviewRepo>,
     changeset: Option<Arc<ChangeSet>>,
     diff_options: DiffOptions,
     review_refresh_pending: bool,
-    /// 변경 목록 작업(기준점 열기·갱신)이 겹치거나 실패 뒤 계속 다시 돌지 않게 한다.
     review_jobs: ReviewJobs,
     review_generation: u64,
-    /// 감시 중인 프로젝트 핸들. 프로젝트가 바뀌면 이전 핸들이 drop되어 감시가 멈춘다.
     _watcher: Option<ProjectWatcher>,
     _watch_task: Option<Task<()>>,
-    /// 프로젝트 열기·감시 시작 실패·탐색 안내 등 짧은 상태 문구.
     status_notice: Option<String>,
     status_notice_generation: u64,
-    /// 저장하지 않은 편집 종료 확인 대화 상자가 열려 있거나 저장 중인지 여부 (재진입 방지).
     confirming_close: bool,
-    /// 저장하지 않은 편집 종료 확인 모달 상태 (`Some`이면 화면 최상단에 표시).
     close_confirm: Option<CloseConfirmState>,
-    /// 사용자가 종료를 확인한 뒤 창 닫기/종료를 바로 허용할지 여부.
     allow_close_confirmed: bool,
     double_shift: DoubleShiftTracker,
     _subscriptions: Vec<Subscription>,
@@ -383,7 +319,6 @@ impl Workbench {
         let editor = cx.new(EditorWorkspace::new);
 
         let mut subscriptions = Vec::new();
-        // 에디터·비교 탭 이벤트 처리.
         subscriptions.push(cx.subscribe_in(
             &editor,
             window,
@@ -493,7 +428,6 @@ impl Workbench {
                 }
             },
         ));
-        // 구조 도구 창 이벤트 처리 (4단계).
         subscriptions.push(cx.subscribe_in(
             &structure_panel,
             window,
@@ -516,7 +450,6 @@ impl Workbench {
                 }
             },
         ));
-        // 찾기 도구 창 이벤트 처리 (4단계 + 참조 찾기 범위 + 6단계 부르는 대상·정밀 탐색).
         subscriptions.push(cx.subscribe_in(
             &find_panel,
             window,
@@ -563,7 +496,6 @@ impl Workbench {
                 }
             },
         ));
-        // 프로젝트 트리 이벤트 처리.
         subscriptions.push(cx.subscribe_in(
             &project_panel,
             window,
@@ -588,7 +520,6 @@ impl Workbench {
                 }
             },
         ));
-        // 변경 도구 창 이벤트 처리.
         subscriptions.push(cx.subscribe_in(
             &changes_panel,
             window,
@@ -610,7 +541,6 @@ impl Workbench {
                 }
             },
         ));
-        // 빌드 도구 창 이벤트 처리 (5단계).
         subscriptions.push(cx.subscribe_in(
             &build_panel,
             window,
@@ -635,7 +565,6 @@ impl Workbench {
                 }
             },
         ));
-        // 문제 도구 창 이벤트 처리.
         subscriptions.push(cx.subscribe_in(
             &problems_panel,
             window,
@@ -647,8 +576,6 @@ impl Workbench {
             },
         ));
 
-        // 일반 키가 입력되면 단독 Shift 두 번 시퀀스를 즉시 취소한다.
-        // `observe_keystrokes` 콜백은 이미 `Workbench`를 빌린 상태이므로 첫 인자(`this`)를 그대로 쓴다.
         let window_handle = window.window_handle();
         subscriptions.push(cx.observe_keystrokes(move |this, _, win, _| {
             if win.window_handle() != window_handle {
@@ -753,7 +680,6 @@ impl Workbench {
             _subscriptions: subscriptions,
         };
 
-        // 창 닫기(macOS 빨간 버튼, Windows 닫기/Alt+F4) 시 저장하지 않은 편집이 있으면 확인한다.
         let weak_wb = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             weak_wb
@@ -779,7 +705,6 @@ impl Workbench {
             || self.editor.read(cx).is_composing(cx)
     }
 
-    /// 창 닫기(`on_window_should_close`) 시 저장하지 않은 편집이 있으면 확인 프롬프트를 띄운다.
     fn handle_window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let dirty_names = self.editor.read(cx).dirty_file_names();
         match close_decision(
@@ -803,7 +728,6 @@ impl Workbench {
         }
     }
 
-    /// macOS `⌘Q` 및 앱 메뉴 "종료" 요청 처리. 저장하지 않은 편집이 있으면 같은 확인을 거친다.
     #[cfg(target_os = "macos")]
     fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dirty_names = self.editor.read(cx).dirty_file_names();
@@ -820,7 +744,6 @@ impl Workbench {
         }
     }
 
-    /// 실행 중인 `clangd` 프로세스가 남지 않도록 백그라운드에서 정리한 뒤 앱을 종료한다.
     fn quit_gracefully(&mut self, cx: &mut Context<Self>) {
         self.close_confirm = None;
         self.allow_close_confirmed = true;
@@ -849,14 +772,12 @@ impl Workbench {
         self.request_quit(window, cx);
     }
 
-    /// 저장하지 않은 파일 목록을 보여 주고 저장 후 종료 / 저장 없이 종료 / 취소를 묻는다.
     fn prompt_close_with_unsaved(
         &mut self,
         dirty_names: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 이미 확인 대화 상자가 떠 있거나 종료 전 저장 중이면 중복으로 띄우지 않는다.
         if self.confirming_close {
             return;
         }
@@ -876,7 +797,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 종료 확인 모달의 `[취소]` / `Esc` 처리.
     fn cancel_close_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_confirm.as_ref().is_some_and(|c| c.saving) {
             return;
@@ -888,7 +808,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 종료 확인 모달의 `[저장하지 않고 종료]` 처리.
     fn confirm_close_without_saving(&mut self, cx: &mut Context<Self>) {
         if self.close_confirm.as_ref().is_some_and(|c| c.saving) {
             return;
@@ -896,7 +815,6 @@ impl Workbench {
         self.quit_gracefully(cx);
     }
 
-    /// 종료 확인 모달의 `[모두 저장하고 종료]` 처리 (기존 백그라운드 저장 경로 사용).
     fn confirm_save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.close_confirm.as_mut() else {
             return;
@@ -967,7 +885,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 종료 확인 모달 오버레이 (`Some`이면 창 중앙에 한국어 `"종료 확인"` 카드를 띄운다).
     fn close_confirm_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let confirm = self.close_confirm.as_ref()?;
         let (message, detail) = format_unsaved_prompt(&confirm.dirty_names);
@@ -1202,7 +1119,6 @@ impl Workbench {
         )
     }
 
-    /// 앱 시작 시 최근 목록을 백그라운드에서 읽는다. 인자 없이 켰으면 존재하는 첫 항목을 바로 연다.
     fn load_recent_list_on_startup(
         &mut self,
         auto_open_last: bool,
@@ -1240,8 +1156,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 폴더 또는 `.sln` 경로를 백그라운드 `solution::plan_open`으로 해석해 연다.
-    /// `.sln`을 직접 골랐으면(`.ide/build.json`의 `solution`) 기억하고, 최근 목록을 갱신한다.
     fn open_path_with_plan(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.open_request_generation = self.open_request_generation.wrapping_add(1);
         let req_gen = self.open_request_generation;
@@ -1303,7 +1217,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 최근 목록 항목을 연다. 폴더가 이미 없어졌으면 안내 후 목록에서 뺀다.
     fn open_recent_entry(
         &mut self,
         entry: RecentEntry,
@@ -1387,7 +1300,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 최근 목록에서 항목 하나를 제거하고 저장한다.
     fn remove_recent_entry(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let items = cx
@@ -1414,7 +1326,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 같은 루트 안의 다른 솔루션으로 바꾼다 (프로젝트·열린 탭은 유지하고 `.ide/build.json`과 솔루션만 갱신).
     fn switch_solution_in_current_project(
         &mut self,
         rel_solution: PathBuf,
@@ -1427,7 +1338,6 @@ impl Workbench {
         if self.selected_solution_path.as_deref() == Some(rel_solution.as_path()) {
             return;
         }
-        // 진행 중인 빌드가 있으면 이전 솔루션 빌드를 멈춘다.
         if let Some(handle) = self.active_build.take() {
             cx.background_executor()
                 .spawn(async move { handle.cancel() })
@@ -1496,7 +1406,6 @@ impl Workbench {
         self.selected_configuration = None;
         self.selected_run_target = None;
         self.toolbar_dropdown = None;
-        // 이전 프로젝트에서 돌고 있던 빌드가 있으면 백그라운드에서 멈춘다.
         if let Some(handle) = self.active_build.take() {
             cx.background_executor()
                 .spawn(async move { handle.cancel() })
@@ -1589,8 +1498,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 백그라운드에서 선택된 `.sln` 솔루션·트리와 git 브랜치를 읽고,
-    /// `SymbolIndex::set_solution`에 내 코드 범위를 반영한다 (docs/rider-ui-contract.md 3장 F-4, docs/sln-open-contract.md 3-4).
     fn start_solution_and_branch_load(
         &mut self,
         project: Project,
@@ -1656,7 +1563,6 @@ impl Workbench {
                     {
                         wb.selected_configuration = Some(cfg);
                     }
-                    // 기존 선택이 새 구성/프로젝트 목록에 없으면 기본값으로 채운다.
                     if wb
                         .selected_configuration
                         .as_ref()
@@ -1698,7 +1604,6 @@ impl Workbench {
                 if !wb.clangd_started_for_project {
                     wb.maybe_start_clangd_when_ready(cx);
                 } else {
-                    // 솔루션 전환 또는 솔루션 파일 재로드 시 컴파일 명령을 다시 만들고 clangd를 재시작한다.
                     wb.schedule_clangd_restart(cx);
                 }
                 cx.notify();
@@ -1707,7 +1612,6 @@ impl Workbench {
         .detach();
     }
 
-    /// `.sln`/`.vcxproj`/`.filters` 변경 시 300ms 디바운스 후 솔루션을 다시 읽는다.
     fn schedule_solution_reload(&mut self, cx: &mut Context<Self>) {
         if self.solution_reload_pending {
             return;
@@ -1732,7 +1636,6 @@ impl Workbench {
         .detach();
     }
 
-    /// `.git/HEAD` 등 브랜치 변경 시 백그라운드에서 현재 git 브랜치만 가볍게 다시 읽는다.
     fn refresh_git_branch(&mut self, cx: &mut Context<Self>) {
         let Some(project) = &self.project else {
             return;
@@ -1764,7 +1667,6 @@ impl Workbench {
             .update(cx, |p, cx| p.set_loading(true, cx));
 
         cx.spawn(async move |this, cx| {
-            // 처음 여는 프로젝트인지(기준점 ref 부재) 백그라운드에서 먼저 확인해 진행 문구를 나눈다.
             let root_for_check = project.root().to_path_buf();
             let is_first_baseline = cx
                 .background_executor()
@@ -1841,7 +1743,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 파일 감시 이벤트를 300ms 모아서 변경 목록과 열린 비교 탭을 백그라운드 갱신한다 (docs/stage2-contract.md 4-6).
     fn schedule_review_refresh(&mut self, cx: &mut Context<Self>) {
         if self.review_refresh_pending || self.project.is_none() {
             return;
@@ -1863,8 +1764,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 변경 목록을 다시 찍어 달라는 요청. `manual`은 사용자가 누른 새로고침·다시 시도.
-    /// 작업이 도는 중이면 끝난 뒤 한 번 더 돌리고, 실패한 뒤에는 사용자가 다시 시도할 때만 돌린다.
     fn request_review_refresh(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.project.is_none() {
             return;
@@ -1880,7 +1779,6 @@ impl Workbench {
         }
     }
 
-    /// 기준점이 아직 없으면 열고, 있으면 변경 목록을 다시 찍는다. [`ReviewJobs`]가 허락한 뒤에만 부른다.
     fn run_review_job(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
             self.review_jobs = ReviewJobs::default();
@@ -1955,7 +1853,6 @@ impl Workbench {
             panel.set_issues(issues, cx);
         });
 
-        // 열려 있는 비교 탭도 새 변경 상태에 맞춰 백그라운드 갱신한다.
         let to_reload = self
             .editor
             .update(cx, |ed, cx| ed.prepare_refresh_open_diffs(&changeset, cx));
@@ -2088,7 +1985,6 @@ impl Workbench {
                 }
                 match outcome {
                     Ok(baseline) => {
-                        // 검토 완료가 되면 저장소가 다시 쓰이는 것이니 자동 갱신도 다시 켠다.
                         wb.review_jobs.failed = false;
                         let empty = ChangeSet {
                             current_tree: baseline.tree.clone(),
@@ -2156,7 +2052,6 @@ impl Workbench {
         self.rescan_pending = true;
         let generation = self.project_generation;
         cx.spawn(async move |this, cx| {
-            // 파일 여러 개가 한꺼번에 생길 때 색인 중복 실행을 줄인다.
             cx.background_executor()
                 .timer(Duration::from_millis(300))
                 .await;
@@ -2302,11 +2197,9 @@ impl Workbench {
                             self.pending_symbol_updates.insert(rel_buf, true);
                         }
                     }
-                    // 임시 파일로 쓰고 바꿔치기하는 저장은 열린 파일에 Changed 대신 Created로 온다.
                     self.editor.update(cx, |ed, cx| {
                         ed.handle_external_change(&abs, window, cx);
                     });
-                    // 이미 색인에 있는 파일의 덮어쓰기 저장이면 전체 재색인을 건너뛴다.
                     let already_indexed = self.file_index.as_ref().is_some_and(|idx| {
                         abs.strip_prefix(root)
                             .is_ok_and(|rel| idx.paths().binary_search(&rel.to_path_buf()).is_ok())
@@ -2370,7 +2263,6 @@ impl Workbench {
         notice_gen
     }
 
-    /// 프로젝트를 열었을 때 `.ide/macros.txt`를 읽고 백그라운드에서 전체 심볼 색인을 시작한다 (4단계 1번).
     fn start_symbol_index(&mut self, project: Project, project_gen: u64, cx: &mut Context<Self>) {
         let Some(index) = self.symbol_index.clone() else {
             return;
@@ -2387,7 +2279,6 @@ impl Workbench {
 
         let (progress_tx, progress_rx) = watch_bridge::channel::<(usize, usize)>();
 
-        // 진행률 수신 루프 (상태바에 "심볼 색인 중 120/480" 표시).
         cx.spawn(async move |this, cx| {
             while let Some((done, total)) = progress_rx.recv().await {
                 let keep = this.update(cx, |wb, cx| {
@@ -2405,7 +2296,6 @@ impl Workbench {
         })
         .detach();
 
-        // 실제 색인 작업 (블로킹 → 백그라운드).
         let index_for_bg = index.clone();
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
@@ -2470,7 +2360,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 파일 감시·저장 이벤트를 250ms 모아서 바뀐 C/C++ 파일만 증분 색인한다.
     fn schedule_symbol_updates(&mut self, cx: &mut Context<Self>) {
         if self.symbol_update_pending
             || self.symbol_index.is_none()
@@ -2559,7 +2448,6 @@ impl Workbench {
         }
     }
 
-    /// 명령 "매크로 목록 열기" → `MacroRules::ensure_file` 후 탭으로 연다 (4단계 7번).
     fn open_macro_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
             self.set_transient_notice("먼저 프로젝트 폴더를 열어 주세요", cx);
@@ -2589,7 +2477,6 @@ impl Workbench {
         .detach();
     }
 
-    /// `.ide/macros.txt` 저장 또는 수동 재색인 시 매크로 규칙을 다시 읽고 심볼을 재색인한다.
     fn reload_macro_rules_and_rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
             return;
@@ -2599,9 +2486,6 @@ impl Workbench {
         self.start_symbol_index(project, project_gen, cx);
     }
 
-    // ───────────────────────────── 6단계 정밀 탐색 (clangd) ─────────────────────────────
-
-    /// 현재 실행 중인 `clangd` 프로세스를 백그라운드에서 멈추고 내부 핸들을 비운다.
     fn stop_clangd_process(&mut self, cx: &mut Context<Self>) {
         self.clangd_generation = self.clangd_generation.wrapping_add(1);
         self._clangd_event_task = None;
@@ -2616,7 +2500,6 @@ impl Workbench {
         }
     }
 
-    /// 솔루션 로드와 VS 탐색이 모두 끝난 시점에 현재 프로젝트의 정밀 탐색을 시작한다.
     fn maybe_start_clangd_when_ready(&mut self, cx: &mut Context<Self>) {
         if self.project.is_none()
             || !self.solution_loaded_for_clangd
@@ -2629,7 +2512,6 @@ impl Workbench {
         self.launch_clangd(cx);
     }
 
-    /// 현재 선택된 구성·도구 집합이 반영된 `BuildSettings` 복사본을 만든다 (`compdb::generate` 입력).
     fn effective_build_settings_for_compdb(&self) -> BuildSettings {
         let mut settings = self.build_settings.clone();
         if self.selected_configuration.is_some() {
@@ -2638,7 +2520,6 @@ impl Workbench {
         settings
     }
 
-    /// 백그라운드에서 `ClangdSettings::load` → `clangd::find` → `compdb::generate` → `Clangd::start`를 실행한다.
     fn launch_clangd(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
             self.clangd_phase = ClangdPhase::NoProject;
@@ -2816,7 +2697,6 @@ impl Workbench {
                         wb.clangd_cdb = Some(cdb);
                         wb.clangd = Some(clangd.clone());
                         wb.clangd_phase = ClangdPhase::Starting;
-                        // 이미 열려 있는 C/C++ 탭들을 모두 clangd에 동기화한다.
                         for (path, text) in wb.editor.read(cx).open_cpp_tab_buffers(cx) {
                             clangd.did_change(&path, &text);
                         }
@@ -2831,7 +2711,6 @@ impl Workbench {
         .detach();
     }
 
-    /// `ClangdEvent`를 50ms 묶음으로 소비해 상태바·못 찾은 헤더 배너·크래시 알림을 갱신한다 (약속 4-11).
     fn start_clangd_event_loop(
         &mut self,
         project_gen: u64,
@@ -2910,7 +2789,6 @@ impl Workbench {
         self._clangd_event_task = Some(task);
     }
 
-    /// `compile_commands.json`에 영향을 주는 파일 변경이나 빌드 구성 변경 시 300ms 디바운스 후 재시작한다.
     fn schedule_clangd_restart(&mut self, cx: &mut Context<Self>) {
         if self.project.is_none()
             || !self.clangd_started_for_project
@@ -2942,7 +2820,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 컴파일 명령을 다시 만들고 실행 중인 `Clangd::restart(cdb)`를 백그라운드에서 부른다.
     fn restart_clangd_with_fresh_compdb(&mut self, cx: &mut Context<Self>) {
         if self.clangd_settings.disabled {
             return;
@@ -3016,7 +2893,6 @@ impl Workbench {
         .detach();
     }
 
-    /// Windows에서 사용자가 `[clangd 받기]`를 눌렀을 때만 내려받기를 시작하고 끝나면 바로 시작한다.
     fn start_clangd_download(&mut self, cx: &mut Context<Self>) {
         if !clangd::can_download() || matches!(self.clangd_phase, ClangdPhase::Downloading { .. }) {
             return;
@@ -3092,7 +2968,6 @@ impl Workbench {
         self._clangd_download_task = Some(task);
     }
 
-    /// 명령 "정밀 탐색 켜기/끄기" — `ClangdSettings.disabled`를 토글·저장하고 멈추거나 시작한다.
     fn toggle_clangd_enabled(&mut self, cx: &mut Context<Self>) {
         self.clangd_popover_open = false;
         let next_disabled = !self.clangd_settings.disabled;
@@ -3137,7 +3012,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 명령 "clangd 경로 지정…" — 실행 파일을 골라 유효성 확인 뒤 저장하고 바로 시작한다.
     fn prompt_clangd_binary_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clangd_popover_open = false;
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -3185,7 +3059,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 명령 "정밀 탐색 다시 시작" (또는 상태바 팝오버 `[다시 시작]`).
     fn restart_clangd_command(&mut self, cx: &mut Context<Self>) {
         self.clangd_popover_open = false;
         if self.project.is_none() {
@@ -3205,7 +3078,6 @@ impl Workbench {
         self.launch_clangd(cx);
     }
 
-    /// 편집한 C/C++ 파일들을 300ms 묶어 `Clangd::did_change`로 보낸다 (약속 4-3).
     fn schedule_clangd_file_sync(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.clangd.is_none() {
             return;
@@ -3240,7 +3112,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 정의 이동·참조 찾기 직전에 해당 파일의 미전송 편집이 있으면 즉시 `Clangd::did_change`로 보낸다.
     fn flush_clangd_sync_for_path(&mut self, path: &Path, cx: &App) {
         let Some(clangd) = self.clangd.as_ref() else {
             return;
@@ -3263,7 +3134,6 @@ impl Workbench {
         }
     }
 
-    /// 활성 C/C++ 탭이 바뀔 때 짝 헤더/소스 파일을 `Clangd::prefetch`로 미리 연다 (약속 4-3).
     fn prefetch_counterparts_for_active_tab(&mut self, cx: &App) {
         let (Some(clangd), Some(files)) = (self.clangd.as_ref(), self.file_index.as_ref()) else {
             return;
@@ -3291,9 +3161,6 @@ impl Workbench {
         });
     }
 
-    // ───────────────────────────── 5단계 빌드 ─────────────────────────────
-
-    /// 백그라운드에서 Visual Studio / Build Tools 설치 목록을 찾는다 (`vswhere` 실행).
     fn start_vs_discovery(&mut self, run_pending_on_done: bool, cx: &mut Context<Self>) {
         if self.vs_scanning {
             return;
@@ -3318,7 +3185,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 빌드 실행 진입점 (제목 줄 버튼, 단축키, 명령 목록, 빌드 창).
     fn trigger_build(
         &mut self,
         action: BuildAction,
@@ -3364,7 +3230,6 @@ impl Workbench {
             action,
             only_current_project,
         };
-        // 아직 찾지 못했거나 이전에 비어 있었다면 백그라운드에서 한 번 더 확인한다.
         if !self.vs_scanned || self.vs_installs.is_empty() {
             self.pending_build = Some(req);
             self.build_panel.update(cx, |p, cx| {
@@ -3381,7 +3246,6 @@ impl Workbench {
         self.continue_build_after_vs(req, cx);
     }
 
-    /// VS 설치 확인을 마친 뒤 도구 집합 검사 → 수정 파일 저장 → MSBuild 실행을 진행한다.
     fn continue_build_after_vs(&mut self, req: PendingBuild, cx: &mut Context<Self>) {
         let (Some(project), Some(sln)) = (self.project.clone(), self.solution.clone()) else {
             return;
@@ -3401,7 +3265,6 @@ impl Workbench {
             return;
         };
 
-        // 도구 집합 지정이 아직 없을 때만 누락 여부를 확인해 안내한다.
         if self.build_settings.toolset_override.is_none() {
             let missing = build::missing_toolsets(&self.required_toolsets, &vs);
             if !missing.is_empty() {
@@ -3466,7 +3329,6 @@ impl Workbench {
         let command = build::msbuild_command(&vs, &root, &request);
         let command_preview = format_command_preview(&command);
 
-        // 빌드 전 수정 파일 자동 저장 (docs/stage5-contract.md 4-7).
         let save_jobs = self
             .editor
             .update(cx, |ed, cx| ed.collect_dirty_save_jobs(cx));
@@ -3484,7 +3346,6 @@ impl Workbench {
         cx.notify();
 
         let build_task = cx.spawn(async move |this, cx| {
-            // 1. 수정 파일이 있으면 모두 백그라운드에서 저장한 뒤 빌드를 시작한다.
             if !save_jobs.is_empty() {
                 let save_results = cx
                     .background_executor()
@@ -3543,7 +3404,6 @@ impl Workbench {
                 }
             }
 
-            // 2. MSBuild 프로세스를 백그라운드 실행기에서 시작한다.
             let (tx, rx) = watch_bridge::channel::<BuildEvent>();
             let root_for_start = root.clone();
             let started = cx
@@ -3598,7 +3458,6 @@ impl Workbench {
                 return;
             }
 
-            // 3. 이벤트를 50ms 묶음으로 받아 빌드 창과 편집기를 한 번에 갱신한다.
             loop {
                 let Some(first) = rx.recv().await else {
                     break;
@@ -3653,7 +3512,6 @@ impl Workbench {
                                 ed.set_build_diagnostics(all_diags, cx);
                             });
                             if build_succeeded && wb.clangd_missing_includes.has_any() {
-                                // 빌드에서 생성 헤더가 만들어졌을 수 있으므로 clangd를 새로 띄워 다시 검사한다.
                                 wb.schedule_clangd_restart(cx);
                             }
                             cx.notify();
@@ -3671,7 +3529,6 @@ impl Workbench {
         self._build_task = Some(build_task);
     }
 
-    /// 빌드 진행 중 상태바·빌드 창 헤더의 경과 시간이 1초마다 갱신되도록 알린다.
     fn start_build_elapsed_ticker(
         &mut self,
         project_gen: u64,
@@ -3702,7 +3559,6 @@ impl Workbench {
         self._build_tick_task = Some(task);
     }
 
-    /// 실행 중인 빌드를 백그라운드에서 멈춘다 (`taskkill`/`kill` 호출).
     fn cancel_active_build(&mut self, cx: &mut Context<Self>) {
         let Some(handle) = self.active_build.clone() else {
             return;
@@ -3718,7 +3574,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// `[v145로 빌드]` 선택 시 `.ide/build.json`에 기억하고 보류한 빌드를 즉시 실행한다.
     fn accept_toolset_override(&mut self, toolset: String, cx: &mut Context<Self>) {
         self.build_settings.toolset_override = Some(toolset.clone());
         self.build_panel.update(cx, |p, cx| {
@@ -3733,7 +3588,6 @@ impl Workbench {
         self.continue_build_after_vs(req, cx);
     }
 
-    /// 저장된 도구 집합 지정을 해제하고 `.ide/build.json`을 갱신한다.
     fn clear_toolset_override(&mut self, cx: &mut Context<Self>) {
         if self.build_settings.toolset_override.is_none() {
             return;
@@ -3748,7 +3602,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 현재 `BuildSettings`를 백그라운드에서 `.ide/build.json`에 저장한다.
     fn save_build_settings(&self, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
             return;
@@ -3774,8 +3627,6 @@ impl Workbench {
         .detach();
     }
 
-    /// `.ide/build.json`이 저장·변경됐을 때 백그라운드에서 설정을 다시 읽어 반영한다.
-    /// `quiet == true`(파일 감시 경로)이고 내용이 이미 같으면 알림과 중복 재시작을 건너뛴다.
     fn reload_build_settings(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
             return;
@@ -3840,7 +3691,6 @@ impl Workbench {
         .detach();
     }
 
-    /// `.ide/build.json`을 편집기로 연다 (파일이 없으면 현재 설정으로 먼저 만든다).
     fn open_build_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
             self.set_transient_notice("먼저 프로젝트 폴더를 열어 주세요", cx);
@@ -3877,7 +3727,6 @@ impl Workbench {
         .detach();
     }
 
-    /// `⌥PageDown` / `⌥PageUp`으로 다음/이전 빌드 오류로 이동한다.
     fn step_build_error(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let next = self
             .build_panel
@@ -3988,7 +3837,6 @@ impl Workbench {
         self.step_build_error(false, window, cx);
     }
 
-    /// 구조 도구 창이나 파일 멤버 팝업(`⌥\`)이 열려 있어 `outline`을 유지해야 하는지 확인한다.
     fn is_structure_visible(&self, cx: &App) -> bool {
         self.left == Some(LeftTool::Structure)
             || self
@@ -3997,8 +3845,6 @@ impl Workbench {
                 .is_some_and(|m| m.read(cx).mode() == QuickOpenMode::FileStructure)
     }
 
-    /// 활성 탭이나 커서가 바뀔 때 구조 도구 창·함수 구분선·상태바 위치 경로(`클래스 › 함수`)를 맞춘다.
-    /// 같은 파일 안에서 커서만 움직였을 때는 버퍼 본문을 복사하거나 파싱하지 않고 캐시로 즉시 갱신한다.
     fn sync_structure_for_active_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(meta) = self.editor.read(cx).active_file_meta(cx) {
             if !symbols::is_cpp_file(&meta.abs_path) {
@@ -4055,7 +3901,6 @@ impl Workbench {
         }
     }
 
-    /// 편집 중 `outline` 호출을 250ms 디바운스한다. 함수 구분선과 상태바 위치 경로에도 쓰므로 C++ 파일이면 실행한다.
     fn schedule_outline_refresh(&mut self, cx: &mut Context<Self>) {
         if self.outline_refresh_pending || self.symbol_index.is_none() {
             return;
@@ -4191,8 +4036,6 @@ impl Workbench {
         }
     }
 
-    /// 비교 탭의 바뀐 줄 범위에 걸친 함수 목록(`symbols_in_lines`)을 백그라운드에서 구한다 (4단계 9번).
-    /// 패치가 디스크 파일 기준이므로 열린 미저장 버퍼가 아니라 디스크 텍스트로 줄 번호를 맞춘다.
     fn compute_diff_changed_symbols(
         &self,
         relative_path: PathBuf,
@@ -4247,7 +4090,6 @@ impl Workbench {
         }
     }
 
-    /// 정의로 이동 (`F12`, `⌘/Ctrl+클릭`, 마우스 가운데 클릭, 4단계 2번 + 6단계 정밀 탐색).
     fn trigger_go_to_definition(
         &mut self,
         anchor_override: Option<Point<Pixels>>,
@@ -4278,7 +4120,6 @@ impl Workbench {
         let text = ctx.text;
 
         self.flush_clangd_sync_for_path(&ctx.abs_path, cx);
-        // 6단계 4-4: 이 파일이 clangd에서 이미 분석 완료(Ready)일 때만 300ms 제한으로 먼저 묻는다.
         let clangd_ready = self
             .clangd
             .as_ref()
@@ -4375,7 +4216,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 참조 찾기 (`⇧F12`), 사용처 팝업 (`⇧⌥F`), 부르는 곳 (`⌥⌘F`), 부르는 대상 공용 진입점.
     fn trigger_usages(
         &mut self,
         follow_up: UsageFollowUp,
@@ -4458,7 +4298,6 @@ impl Workbench {
                         }
                     }
 
-                    // 부르는 대상은 함수 본문 안에 커서가 있어도 감싸는 함수를 찾아 바로 질의한다.
                     if follow_up == UsageFollowUp::OutgoingCalls {
                         let outline = index.outline(&rel_path, &text);
                         if let Some(ix) = symbols_ui::active_outline_index(&outline, line) {
@@ -4508,8 +4347,6 @@ impl Workbench {
         .detach();
     }
 
-    /// 확정된 대상 심볼에 대해 빠른 엔진(`SymbolIndex`)과 정밀 탐색(`Clangd`, 15초)을 병렬 실행한다.
-    /// 기본 범위는 내 코드만(`UsageScope::Project`)이며, 찾기 창은 "라이브러리 포함" 토글 선택을 따른다.
     #[allow(clippy::too_many_arguments)]
     fn run_usages_for_symbol(
         &mut self,
@@ -4541,7 +4378,6 @@ impl Workbench {
             .filter(|_| self.clangd_phase.is_active())
             .cloned();
 
-        // 부르는 대상은 clangd 전용 (약속 4-6: 준비 전이면 "정밀 탐색이 준비되면 보여요").
         if follow_up == UsageFollowUp::OutgoingCalls {
             self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
             let panel_gen = self.find_panel_generation;
@@ -4697,7 +4533,6 @@ impl Workbench {
             UsageFollowUp::OutgoingCalls => unreachable!(),
         };
 
-        // 1) 지금 엔진(SymbolIndex)으로 즉시 답을 띄운다.
         let started = Instant::now();
         let index_fast = index.clone();
         let target_fast = target.clone();
@@ -4819,7 +4654,6 @@ impl Workbench {
         })
         .detach();
 
-        // 2) 동시에 clangd 정밀 질의(15초)를 돌려 답이 오면 목록을 통째로 바꾸고 "정확" 칩을 붙인다.
         let Some(clangd) = active_clangd else {
             return;
         };
@@ -5081,7 +4915,6 @@ impl Workbench {
                     let exact = *exact;
                     this.close_symbol_popup(window, cx);
                     if this.find_panel.read(cx).usage_scope() != scope || !exact {
-                        // 범위가 다르거나 아직 정밀 탐색 전이면 찾기 창에서 다시 묻는다.
                         this.run_usages_for_symbol(
                             usages.target,
                             None,
@@ -5152,7 +4985,6 @@ impl Workbench {
         }
     }
 
-    /// 뒤로/앞으로 탐색 기록 항목(`NavLocation`)으로 이동한다 (편집 탭·비교 탭 모두 지원).
     fn navigate_to_nav_location(
         &mut self,
         target: NavLocation,
@@ -5193,7 +5025,6 @@ impl Workbench {
             self.open_diff_for_change_inner(change, false, window, cx);
             return;
         }
-        // 비교 탭이 닫혔고 검토 완료로 변경 목록에서도 빠졌다면 원본 파일을 연다.
         let root = self.project.as_ref().map(|p| p.root().to_path_buf());
         let resolved = match &root {
             Some(r) => project_tree::resolve_path(r, &relative_path),
@@ -5206,7 +5037,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 지정 파일·줄·열로 이동하며 필요 시 뒤로/앞으로 기록(`nav_history`)에 출발 위치를 남긴다.
     fn navigate_to_location(
         &mut self,
         path: PathBuf,
@@ -5267,7 +5097,6 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 이미 같은 모드로 열려 있으면 다시 눌러 닫는다.
         if let Some(existing) = &self.quick_open
             && existing.read(cx).mode() == mode
         {
@@ -5789,8 +5618,6 @@ impl Workbench {
         let build_running = self.active_build.is_some() || self.build_panel.read(cx).is_running();
         let can_build = self.project.is_some() && self.solution.is_some();
 
-        // Islands Dark 제목 줄: OS별 높이(맥 42px / Windows 34px), 프로젝트가 열려 있으면
-        // 왼쪽 약 1/3 폭에 프로젝트 칩 색으로 은은한 그라데이션을 깐다.
         let title_bg = if self.project.is_some() {
             theme::title_bar_project_gradient(ACCENT)
         } else {
@@ -5808,7 +5635,6 @@ impl Workbench {
                     .size_full()
                     .pr_2()
                     .text_size(px(FONT))
-                    // 왼쪽: 뒤로·앞으로 → 프로젝트 칩(두 글자 배지) → git 브랜치 → 검토 후 변경 요약 (Windows TitleBar 드래그 충돌 방지)
                     .child(
                         div()
                             .flex()
@@ -6134,13 +5960,11 @@ impl Workbench {
                                 )
                             }),
                     )
-                    // 오른쪽: 빌드 구성 고르기 + 실행 대상 고르기 + 빌드·실행(5단계 비활성) + 검색.
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
-                            // 빌드 구성 선택기 (예: Release | x64)
                             .child(
                                 div()
                                     .id("toolbar-build-config")
@@ -6181,7 +6005,6 @@ impl Workbench {
                                         )),
                                     ),
                             )
-                            // 실행·현재 프로젝트 빌드 대상 선택기
                             .when_some(target_label.filter(|_| has_targets), |d, target| {
                                 d.child(
                                     div()
@@ -6225,7 +6048,6 @@ impl Workbench {
                                         ),
                                 )
                             })
-                            // 빌드 / 멈춤 버튼 + 빌드 작업 메뉴 (5단계)
                             .child(
                                 div()
                                     .flex()
@@ -6374,7 +6196,6 @@ impl Workbench {
             )
     }
 
-    /// 제목 줄의 프로젝트(최근 목록)·솔루션 바꾸기·빌드 구성·실행 대상·빌드 작업 드롭다운 오버레이.
     fn toolbar_dropdown_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let kind = self.toolbar_dropdown?;
         if kind == ToolbarDropdown::ProjectMenu {
@@ -7326,7 +7147,6 @@ impl Workbench {
             self.clangd_cdb.as_ref(),
             clangd::can_download(),
         );
-        // 상태 줄 오른쪽 묶음 사이 구분선: 뒤에 다른 묶음이 있을 때만 그린다.
         let has_symbol = symbol_progress.is_some();
         let has_clangd = clangd_view.is_some();
         let has_tab = tab_status.is_some();
@@ -7573,7 +7393,6 @@ impl Workbench {
                     }),
             })
     }
-    /// 상태 줄의 "정밀 탐색 꺼짐" 클릭 시 이유와 `[다시 시작]` / `[clangd 받기]` / `[clangd 경로 지정…]`을 보여 주는 팝오버.
     fn clangd_popover_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.clangd_popover_open || !self.clangd_phase.is_off_clickable() {
             return None;
@@ -7792,7 +7611,6 @@ impl Workbench {
         )
     }
 
-    /// 열린 프로젝트가 없을 때 가운데 섬에 표시하는 빈 화면 (최근 목록 + "열기…", "폴더 열기…").
     fn welcome_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let recent_items = self.recent_items.clone();
         let open_key = keymap::display(ShortcutId::OpenProject);
@@ -8122,12 +7940,9 @@ impl Render for Workbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let left_visible = self.left.is_some();
         let bottom_visible = self.bottom.is_some();
-        // 정수 픽셀 틈을 한쪽 패널에만 두어 Taffy 반픽셀 버림 없이 OS별 실측 틈(맥 5px / Windows 3px)을 정확히 맞춘다.
         let gap = px(ISLAND_GAP);
         let handle_renderer = island_resize_handle();
 
-        // Islands Dark: 위쪽 행(왼쪽 프로젝트·변경·구조 | 가운데 편집기) 아래에
-        // 아래쪽 도구 창(찾기·문제·빌드)이 왼쪽 막대 옆부터 창 오른쪽 끝까지 전체 폭으로 깔린다.
         let top_split = h_resizable("workbench-h-split")
             .with_state(&self.h_split)
             .with_handle_appearance(handle_renderer.clone())
@@ -8269,12 +8084,10 @@ impl Render for Workbench {
     }
 }
 
-/// 상태 줄 오른쪽 묶음 사이의 `|` 구분선.
 fn status_separator() -> Div {
     div().flex_shrink_0().text_color(rgb(SUBTLE)).child("|")
 }
 
-/// 찾기 도구 창 모드(`FindViewMode`)를 `run_usages_for_symbol`의 `UsageFollowUp`으로 바꾼다.
 fn follow_up_for_find_mode(mode: FindViewMode) -> UsageFollowUp {
     match mode {
         FindViewMode::Usages => UsageFollowUp::FindPanelUsages,
@@ -8283,8 +8096,6 @@ fn follow_up_for_find_mode(mode: FindViewMode) -> UsageFollowUp {
     }
 }
 
-/// 비동기 커서 기반 탐색(`F12`, `⇧F12`, `⇧⌥F`, `⌥⌘F`) 결과가 도착했을 때 적용해도 되는지 판정한다.
-/// 프로젝트나 요청 세대가 바뀌었거나, 빠른 열기가 열렸거나, 활성 파일·커서가 요청 때와 달라졌으면 버린다.
 fn should_apply_cursor_request(
     expected_project_gen: u64,
     current_project_gen: u64,
@@ -8301,7 +8112,6 @@ fn should_apply_cursor_request(
         && origin_loc == current_loc
 }
 
-/// 저장된 경로가 프로젝트의 `.ide/macros.txt`인지 OS 구분자·대소문자(Windows)를 고려해 판정한다.
 fn is_macro_rules_path(
     saved: &std::path::Path,
     project_root: &std::path::Path,
@@ -8326,7 +8136,6 @@ fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
-/// 같은 도구 창을 다시 누르면 닫고, 다른 것을 누르면 바꾼다.
 fn toggle<T: PartialEq>(current: Option<T>, clicked: T) -> Option<T> {
     if current.as_ref() == Some(&clicked) {
         None
@@ -8335,7 +8144,6 @@ fn toggle<T: PartialEq>(current: Option<T>, clicked: T) -> Option<T> {
     }
 }
 
-/// 도구 창 아이콘 막대 (Rider Islands Dark 왼쪽·오른쪽 세로 막대, 폭 35px, 바탕 `#26282C`).
 fn stripe() -> Div {
     div()
         .flex_shrink_0()
@@ -8348,7 +8156,6 @@ fn stripe() -> Div {
         .bg(rgb(CANVAS_BG))
 }
 
-/// 막대 버튼. 선택된 버튼은 회색 둥근 사각(`#3F4144`)에 밝은 아이콘, `badge`면 주황 점 표시.
 fn stripe_button(
     id: &'static str,
     icon: IconName,
@@ -8387,7 +8194,6 @@ fn stripe_button(
         })
 }
 
-/// 5단계 빌드·실행 전 비활성 상태로 자리만 표시하는 제목 줄 아이콘 버튼.
 fn disabled_toolbar_icon(id: &'static str, icon: IconName, tip: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -8405,10 +8211,6 @@ fn disabled_toolbar_icon(id: &'static str, icon: IconName, tip: &'static str) ->
         .child(Icon::new(icon).size_3p5())
 }
 
-/// Islands Dark 둥근 섬 컨테이너 (OS별 반지름 8/7px).
-///
-/// GPUI의 `overflow_hidden`은 직사각형 마스크만 자르므로, 자식 패널·편집기·탭 줄의 사각 배경이
-/// 모서리를 덮지 않도록 위에 GPU SDF 모서리 마스크(`island_corner_mask`)를 겹쳐 4개 모서리를 깔끔히 둥글린다.
 fn island_panel(bg_hex: u32, child: impl IntoElement) -> Div {
     div()
         .relative()
@@ -8420,11 +8222,6 @@ fn island_panel(bg_hex: u32, child: impl IntoElement) -> Div {
         .child(island_corner_mask())
 }
 
-/// 섬 경계 위에 포인터를 통과시키며 4개 모서리 바깥쪽을 바깥 바탕(`CANVAS_BG`)으로 부드럽게 깎아 내는 오버레이.
-///
-/// 바깥으로 `B = R + 2` 확장한 투명 사각에 `border_widths = B`, `corner_radii = R + B`를 그리면
-/// GPU SDF 셰이더의 안쪽 곡선 반지름이 정확히 `R = ISLAND_RADIUS`가 되고,
-/// 섬 경계(`ContentMask`)로 바깥 확장부를 잘라내어 4개 오목 모서리만 남는다.
 fn island_corner_mask() -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -8458,7 +8255,6 @@ fn island_corner_mask() -> impl IntoElement {
     .inset_0()
 }
 
-/// 섬과 섬 사이 크기 조절 핸들: 평소에는 투명(바탕 `#26282C` 틈 유지), 마우스를 올리거나 끌 때만 파란 선 표시.
 fn island_resize_handle() -> ResizeHandleRenderer {
     Rc::new(|ctx: &ResizeHandleContext, _window, _cx| {
         if ctx.state() == ResizeHandleState::Idle {
@@ -8472,9 +8268,6 @@ fn island_resize_handle() -> ResizeHandleRenderer {
     })
 }
 
-/// 프로젝트 이름에서 Rider 제목 줄 배지용 두 글자 약자를 뽑는다.
-/// - 단어 경계(구분자 `-`/`_`/공백/`.` 또는 CamelCase)가 2개 이상이면 앞 두 단어의 첫 글자 (`LanServer` → `LS`, `game-server` → `GS`).
-/// - 한 단어면 앞 두 글자 (`ide` → `ID`, `Server` → `SE`).
 fn project_initials(name: &str) -> String {
     let mut words: Vec<char> = Vec::new();
     let mut prev_sep = true;
@@ -8515,7 +8308,6 @@ fn project_initials(name: &str) -> String {
     }
 }
 
-/// `"Release|x64"` 같은 빌드 구성 문자열을 Rider 제목 줄 표시(`"Release | x64"`)로 다듬는다.
 fn format_build_config(raw: &str) -> String {
     if let Some((cfg, plat)) = raw.split_once('|') {
         format!("{} | {}", cfg.trim(), plat.trim())
@@ -8524,29 +8316,19 @@ fn format_build_config(raw: &str) -> String {
     }
 }
 
-/// 파일 감시 이벤트가 솔루션 구조(`.sln`, `.vcxproj`, `.filters`)에 영향을 주는지 판정한다.
 fn is_solution_related_path(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     lower.ends_with(".sln") || lower.ends_with(".vcxproj") || lower.ends_with(".vcxproj.filters")
 }
 
-/// 변경 목록 작업(기준점 열기·갱신) 순서 정하기.
-///
-/// 큰 프로젝트에서는 한 번 찍는 데 몇 초가 걸리는데, 파일 감시 이벤트마다 새 작업을 띄우면 여러 개가
-/// 겹쳐 돌고, 실패하면 이벤트마다 처음부터 다시 돌았다 (남은 잠금 파일 하나로 CPU를 계속 쓰던 문제).
-/// 그래서 한 번에 하나만 돌리고, 도는 동안 온 요청은 끝난 뒤 한 번으로 모으며, 실패하면 사용자가
-/// 새로고침·다시 시도를 누를 때까지 자동으로 돌리지 않는다.
 #[derive(Debug, Default)]
 struct ReviewJobs {
     running: bool,
-    /// 도는 동안 요청이 또 왔다.
     again: bool,
-    /// 마지막 작업이 실패했다.
     failed: bool,
 }
 
 impl ReviewJobs {
-    /// 요청. 지금 작업을 시작해야 하면 true. `manual`(사용자가 누름)이면 실패 뒤에도 다시 돈다.
     fn request(&mut self, manual: bool) -> bool {
         if manual {
             self.failed = false;
@@ -8562,7 +8344,6 @@ impl ReviewJobs {
         true
     }
 
-    /// 작업이 끝났다. 바로 한 번 더 돌려야 하면 true (이때는 계속 도는 중으로 남는다).
     fn finish(&mut self, ok: bool) -> bool {
         self.failed = !ok;
         let again = std::mem::take(&mut self.again) && ok;
@@ -8571,15 +8352,11 @@ impl ReviewJobs {
     }
 }
 
-/// 파일 감시 이벤트가 git 브랜치 변경(`.git/HEAD` 등)에 해당하는지 판정한다.
 fn is_git_head_path(path: &Path) -> bool {
     let norm = path.to_string_lossy().replace('\\', "/");
     norm.ends_with("/.git/HEAD") || norm == ".git/HEAD"
 }
 
-/// 상태바 왼쪽 위치 경로 조각들을 구성한다.
-/// - 솔루션이 있고 파일이 솔루션에 속하면: `솔루션 › 프로젝트 › 필터… › 파일 › 클래스 › 함수`
-/// - 그 외에는: `프로젝트 › 폴더… › 파일 › 클래스 › 함수`
 fn build_status_breadcrumbs(
     project: Option<&Project>,
     solution: Option<&Solution>,
@@ -8592,7 +8369,6 @@ fn build_status_breadcrumbs(
         return items;
     };
     let Some(abs_path) = active_abs_path else {
-        // 열린 탭이 없으면 솔루션 또는 프로젝트 이름만 표시한다.
         if let Some(sln) = solution {
             items.push(BreadcrumbItem {
                 label: sln.name.clone(),
@@ -8680,7 +8456,6 @@ fn build_status_breadcrumbs(
         target: BreadcrumbTarget::File(abs_path.to_path_buf()),
     });
 
-    // 활성 C++ 파일의 `outline`에서 현재 커서를 감싸는 클래스·함수를 이어 붙인다.
     if let Some((outline, cursor_line)) = active_outline {
         for (label, line, col) in find_enclosing_breadcrumbs(outline, cursor_line) {
             items.push(BreadcrumbItem {
@@ -8697,7 +8472,6 @@ fn build_status_breadcrumbs(
     items
 }
 
-/// `outline`에서 `cursor_line`(1-based)을 감싸는 `(이름, 줄, 열)` 계층(클래스 › 함수)을 찾는다.
 fn find_enclosing_breadcrumbs(
     outline: &[OutlineItem],
     cursor_line: u32,
@@ -8731,7 +8505,6 @@ fn find_enclosing_breadcrumbs(
         && let Some(scope) = &func.scope
         && !scope.is_empty()
     {
-        // `.cpp`의 클래스 밖 메서드 정의(`PacketHandler::OnLogin`)도 클래스 › 함수로 보여 준다.
         out.push((scope.clone(), func.line, func.col));
     }
     if let Some(func) = enclosing_func {
@@ -8740,8 +8513,6 @@ fn find_enclosing_breadcrumbs(
     out
 }
 
-/// OS별 기본 "열기…" 대화 상자 옵션 (`docs/sln-open-contract.md` 1-1, 3-1).
-/// macOS는 한 창에서 폴더와 `.sln`을 모두 고르고, Windows는 파일 창으로 `.sln`을 고른다.
 fn open_dialog_options_for_os(is_macos: bool) -> PathPromptOptions {
     if is_macos {
         PathPromptOptions {
@@ -8760,7 +8531,6 @@ fn open_dialog_options_for_os(is_macos: bool) -> PathPromptOptions {
     }
 }
 
-/// "폴더 열기…" 대화 상자 옵션 (macOS·Windows 공통, 단축키 없음).
 fn folder_dialog_options() -> PathPromptOptions {
     PathPromptOptions {
         files: false,
@@ -8770,7 +8540,6 @@ fn folder_dialog_options() -> PathPromptOptions {
     }
 }
 
-/// 솔루션 상대 경로에서 확장자를 뺀 표시 이름을 뽑는다.
 fn solution_stem_name(rel_path: &Path) -> String {
     rel_path
         .file_stem()
@@ -8779,7 +8548,6 @@ fn solution_stem_name(rel_path: &Path) -> String {
         .unwrap_or_else(|| rel_path.display().to_string())
 }
 
-/// 프로젝트와 선택 솔루션에 맞는 창 제목을 만든다.
 fn window_title_for(project: &Project, solution_path: Option<&Path>) -> String {
     let title = solution_path
         .map(solution_stem_name)
@@ -8787,7 +8555,6 @@ fn window_title_for(project: &Project, solution_path: Option<&Path>) -> String {
     format!("{title} — IDE (가칭)")
 }
 
-/// `plan_open` / `Project::open` 실패를 상태 줄에 보여 줄 한국어 안내로 바꾼다.
 fn format_open_error(err: &std::io::Error) -> String {
     match err.kind() {
         std::io::ErrorKind::InvalidInput => "폴더나 솔루션(.sln)을 골라 주세요".to_string(),
@@ -8796,7 +8563,6 @@ fn format_open_error(err: &std::io::Error) -> String {
     }
 }
 
-/// 상대 솔루션 경로가 프로젝트 루트 안의 실제 `.sln` 파일인지 검사한다.
 fn valid_relative_solution(root: &Path, rel: &Path) -> Option<PathBuf> {
     let normalized = PathBuf::from(changes_panel::normalize_rel_path(rel));
     if normalized
@@ -8811,8 +8577,6 @@ fn valid_relative_solution(root: &Path, rel: &Path) -> Option<PathBuf> {
     }
 }
 
-/// 파일 감시·수동 새로고침으로 솔루션을 다시 읽을 때, 이전에 고른 솔루션을 유지한 채
-/// 루트 아래 솔루션 목록을 갱신한다 (`docs/sln-open-contract.md` 3-4).
 fn resolve_solution_for_reload(
     root: &Path,
     selected: Option<&Path>,
@@ -8831,8 +8595,6 @@ fn resolve_solution_for_reload(
     (solutions, chosen)
 }
 
-/// 최근 목록 항목을 열 때 루트를 유지한 채 `plan_open`을 실행하고,
-/// 기억한 솔루션이 아직 있으면 그 솔루션을 우선 선택한다.
 fn plan_open_recent_entry(entry: &RecentEntry) -> std::io::Result<OpenPlan> {
     let mut plan = solution::plan_open(&entry.root)?;
     if let Some(saved) = entry
@@ -8848,15 +8610,11 @@ fn plan_open_recent_entry(entry: &RecentEntry) -> std::io::Result<OpenPlan> {
     Ok(plan)
 }
 
-/// 빌드 설정 파일(`.ide/build.json`) 경로인지 판정한다.
 fn is_build_settings_path(saved: &Path, project_root: &Path) -> bool {
     let expected = project_root.join(build::SETTINGS_FILE);
     paths_match(saved, &expected)
 }
 
-/// 빌드에 쓸 Visual Studio 설치를 고른다.
-/// 도구 집합 지정이 있으면 그 도구 집합을 가진 설치를, 없으면 요구 도구 집합을 모두 갖춘 설치를 우선하고,
-/// 둘 다 없으면 최신 설치(`installs[0]`)를 돌려준다.
 fn select_vs_for_build<'a>(
     installs: &'a [VsInstall],
     required_toolsets: &[String],
@@ -8880,7 +8638,6 @@ fn select_vs_for_build<'a>(
     installs.first()
 }
 
-/// 설치된 모든 Visual Studio에서 사용 가능한 플랫폼 도구 집합 목록을 최신순·중복 제거해 모은다.
 fn collect_available_toolsets(installs: &[VsInstall]) -> Vec<String> {
     let mut out = Vec::new();
     for vs in installs {
@@ -8890,7 +8647,6 @@ fn collect_available_toolsets(installs: &[VsInstall]) -> Vec<String> {
             }
         }
     }
-    // 숫자 버전(예: v145 > v143 > v142)이 높은 도구 집합이 먼저 오게 정렬한다.
     out.sort_by(|a, b| {
         let ver = |s: &str| s.trim_start_matches(['v', 'V']).parse::<u32>().unwrap_or(0);
         ver(b).cmp(&ver(a)).then_with(|| a.cmp(b))
@@ -8898,8 +8654,6 @@ fn collect_available_toolsets(installs: &[VsInstall]) -> Vec<String> {
     out
 }
 
-/// `"현재 프로젝트 빌드"`(`⌘B`/`Ctrl+B`) 대상 프로젝트를 고른다.
-/// 1) 현재 편집 중인 파일이 속한 프로젝트, 2) 제목 줄에서 고른 대상 프로젝트, 3) 첫 번째 로드된 프로젝트.
 fn find_current_project_for_build<'a>(
     solution: &'a Solution,
     active_rel_path: Option<&Path>,
@@ -8932,7 +8686,6 @@ fn find_current_project_for_build<'a>(
         .or_else(|| solution.projects.first())
 }
 
-/// 빌드 출력 첫 줄에 보여 줄 MSBuild 명령 문자열을 보기 좋게 합친다.
 fn format_command_preview(command: &[std::ffi::OsString]) -> String {
     command
         .iter()
@@ -8948,7 +8701,6 @@ fn format_command_preview(command: &[std::ffi::OsString]) -> String {
         .join(" ")
 }
 
-/// 창 닫기·종료 요청 시 즉시 닫을지, 확인 프롬프트를 띄울지, 이미 확인 중이라 무시할지 판정한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseDecision {
     CloseNow,
@@ -8972,7 +8724,6 @@ fn close_decision(
     }
 }
 
-/// 저장하지 않은 편집 종료 확인 대화 상자의 제목과 본문(파일 이름 최대 5개)을 만든다.
 fn format_unsaved_prompt(dirty_names: &[String]) -> (String, String) {
     const MAX_SHOWN: usize = 5;
     let total = dirty_names.len();
@@ -8988,14 +8739,9 @@ fn format_unsaved_prompt(dirty_names: &[String]) -> (String, String) {
     (message, lines.join("\n"))
 }
 
-// macOS 앱 메뉴 종료 액션 (`⌘Q`). Windows는 메뉴 막대가 없어 macOS 전용으로 둔다.
 #[cfg(target_os = "macos")]
 actions!(ide_app_menu, [Quit]);
 
-/// macOS 앱 메뉴("IDE (가칭)")와 "편집" 메뉴를 구성한다.
-///
-/// Cocoa는 기본 입력란(열기 창의 "폴더로 이동" 경로 칸 등)의 ⌘C/⌘V/⌘X/⌘A를
-/// 메뉴 막대의 `OsAction` 항목으로 전달하므로, Zed와 같은 방식으로 `MenuItem::os_action`을 등록한다.
 #[cfg(target_os = "macos")]
 fn build_macos_menus() -> Vec<Menu> {
     use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
@@ -9014,11 +8760,6 @@ fn build_macos_menus() -> Vec<Menu> {
     ]
 }
 
-/// macOS 앱 메뉴와 전역 `⌘Q` 종료 단축키를 등록한다 (`gpui_kit::init`·`keymap::init` 호출 뒤에 실행).
-///
-/// 창 안에 포커스가 있을 때는 `Workbench::on_quit`이 먼저 받아 확인하고,
-/// 포커스가 창 밖이거나 창이 이미 빌려진 상태로 전역 처리기까지 넘어온 경우에도
-/// `cx.defer`로 창 빌림이 끝난 뒤 `window_handle.update`를 호출해 확인을 거친다.
 #[cfg(target_os = "macos")]
 fn install_macos_menus(window_handle: AnyWindowHandle, workbench: Entity<Workbench>, cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
@@ -9052,7 +8793,6 @@ fn main() {
             theme::apply(cx);
             syntax::register_cpp();
 
-            // macOS에서 GPUI는 마지막 창을 닫아도 계속 실행된다. 이 IDE는 창이 하나라서 그때 종료한다.
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -9064,12 +8804,9 @@ fn main() {
             #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // 양쪽 도구 창과 막대를 열어도 가운데 에디터 영역이 남는 최소 크기.
                 window_min_size: Some(size(px(900.), px(520.))),
-                // 툴바를 제목 표시줄 자리에 그린다 (Rider New UI처럼). Windows 창 버튼도 TitleBar가 그린다.
                 ..TitleBar::window_options()
             };
-            // macOS 42px 제목 줄 중앙에 신호등 버튼을 맞춘다 (Windows 창 옵션은 그대로 유지).
             #[cfg(target_os = "macos")]
             if let Some(titlebar) = options.titlebar.as_mut() {
                 titlebar.traffic_light_position = Some(point(px(14.), px(15.)));
@@ -9105,25 +8842,21 @@ mod tests {
     fn review_jobs_run_one_at_a_time_and_stop_after_failure() {
         let mut jobs = ReviewJobs::default();
         assert!(jobs.request(false));
-        // 도는 동안 온 요청 여러 개는 끝난 뒤 한 번으로 모인다.
         assert!(!jobs.request(false));
         assert!(!jobs.request(true));
         assert!(jobs.finish(true));
         assert!(!jobs.finish(true));
 
-        // 실패하면 파일 변경으로는 다시 돌지 않는다. 도는 중에 온 요청도 버린다.
         assert!(jobs.request(false));
         assert!(!jobs.request(false));
         assert!(!jobs.finish(false));
         assert!(!jobs.request(false));
         assert!(!jobs.request(false));
-        // 사용자가 다시 시도하면 돈다. 성공하면 자동 갱신도 다시 된다.
         assert!(jobs.request(true));
         assert!(!jobs.finish(true));
         assert!(jobs.request(false));
     }
 
-    /// 화면에서 쓰는 모든 Lucide 아이콘 SVG가 `AppAssets`에 등록되어 있는지 확인한다.
     #[test]
     fn all_used_icons_load_from_app_assets() {
         let used = [
@@ -9258,7 +8991,6 @@ mod tests {
             vec![("Session".into(), 5, 6)]
         );
 
-        // `.cpp`의 클래스 밖 메서드 정의는 scope + 함수 이름으로 표시
         let cpp_syms = vec![OutlineItem {
             symbol: Symbol {
                 name: "OnLogin".into(),
@@ -9309,7 +9041,6 @@ mod tests {
             Some(&origin),
             false
         ));
-        // 요청 세대가 바뀌면(다른 F12·편집·이동 등) 버린다
         assert!(!should_apply_cursor_request(
             1,
             1,
@@ -9319,7 +9050,6 @@ mod tests {
             Some(&origin),
             false
         ));
-        // 커서가 이동하면 버린다
         assert!(!should_apply_cursor_request(
             1,
             1,
@@ -9329,7 +9059,6 @@ mod tests {
             Some(&moved),
             false
         ));
-        // 비교 탭으로 바뀌어도 버린다
         assert!(!should_apply_cursor_request(
             1,
             1,
@@ -9339,7 +9068,6 @@ mod tests {
             Some(&diff),
             false
         ));
-        // 빠른 열기가 떠 있으면 포커스를 뺏지 않도록 버린다
         assert!(!should_apply_cursor_request(
             1,
             1,
@@ -9361,7 +9089,6 @@ mod tests {
 
         use super::build_status_breadcrumbs;
 
-        // 1. fixtures/solution-multi 실제 솔루션으로 상태바 위치 경로 검증
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|p| p.parent())
@@ -9381,7 +9108,6 @@ mod tests {
         let labels: Vec<&str> = crumbs.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, vec!["Multi", "Server", "Network", "Session.cpp"]);
 
-        // 2. 임시 프로젝트(내 코드 + ThirdParty 라이브러리)에서 UsageScope::Project vs All + library_files_mentioning 검증
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -9414,7 +9140,6 @@ mod tests {
             .or_else(|| lookup.targets.into_iter().next())
             .expect("Dispatch 대상");
 
-        // 기본(Project): ThirdParty 제외, library_files_mentioning == 1
         let project_usages = index.usages_in(&target, UsageScope::Project);
         assert!(
             project_usages
@@ -9424,7 +9149,6 @@ mod tests {
         );
         assert_eq!(index.library_files_mentioning(&target), 1);
 
-        // 라이브러리 포함(All): ThirdParty/boost/Helper.hpp 포함
         let all_usages = index.usages_in(&target, UsageScope::All);
         assert!(
             all_usages
@@ -9464,22 +9188,18 @@ mod tests {
         };
         let installs = vec![vs2026.clone(), vs2022.clone()];
 
-        // 도구 집합 지정 없으면 요구 도구 집합(v143)을 갖춘 VS 2022를 우선 선택
         let chosen = select_vs_for_build(&installs, &["v143".into()], None).unwrap();
         assert_eq!(chosen.name, vs2022.name);
 
-        // v145를 지정하면 v145를 가진 VS 2026을 선택
         let chosen_override =
             select_vs_for_build(&installs, &["v143".into()], Some("v145")).unwrap();
         assert_eq!(chosen_override.name, vs2026.name);
 
-        // 사용 가능한 도구 집합은 최신 버전 순(v145 → v143 → v142)으로 정렬
         assert_eq!(
             collect_available_toolsets(&installs),
             vec!["v145", "v143", "v142"]
         );
 
-        // fixtures/solution-multi에서 활성 파일 기준으로 현재 프로젝트 결정
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|p| p.parent())
@@ -9496,7 +9216,6 @@ mod tests {
         assert_eq!(from_file.name, "Server");
         assert_eq!(build::project_target(from_file), "Server");
 
-        // 활성 파일이 솔루션 밖이면 제목 줄 선택 대상(Core)을 fallback으로 쓰고 솔루션 폴더 포함 대상명을 만든다
         let from_dropdown =
             find_current_project_for_build(&multi_sln, Some(Path::new("README.md")), Some("Core"))
                 .expect("Core 프로젝트");
@@ -9533,7 +9252,6 @@ mod tests {
             plan_open_recent_entry, resolve_solution_for_reload, solution_stem_name,
         };
 
-        // 1. OS별 열기 대화 상자 규칙
         let mac = open_dialog_options_for_os(true);
         assert!(mac.files && mac.directories && !mac.multiple);
         let win = open_dialog_options_for_os(false);
@@ -9541,7 +9259,6 @@ mod tests {
         let folder = folder_dialog_options();
         assert!(!folder.files && folder.directories && !folder.multiple);
 
-        // 2. 오류 문구 규칙
         assert_eq!(
             format_open_error(&std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -9551,7 +9268,6 @@ mod tests {
         );
         assert_eq!(solution_stem_name(Path::new("Server/Game.sln")), "Game");
 
-        // 3. fixtures/solution-nested에서 plan_open, 재로드 시 선택 유지, 최근 항목 루트 유지
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|p| p.parent())
@@ -9568,7 +9284,6 @@ mod tests {
         );
         assert_eq!(plan_game.solutions.len(), 2);
 
-        // Tools/Tools.sln을 고른 뒤 재로드해도 Server/Game.sln으로 돌아가지 않고 유지한다
         let (reloaded_list, reloaded_chosen) =
             resolve_solution_for_reload(&plan_game.root, Some(Path::new("Tools/Tools.sln")), None);
         assert_eq!(reloaded_list.len(), 2);
@@ -9577,8 +9292,6 @@ mod tests {
             Some(Path::new("Tools/Tools.sln"))
         );
 
-        // 최근 항목에 (solution-nested, Tools/Tools.sln)이 저장돼 있으면
-        // 다시 열 때 루트를 Tools로 줄이지 않고 solution-nested + Tools/Tools.sln을 유지한다
         let recent_entry = RecentEntry {
             root: plan_game.root.clone(),
             solution: Some(PathBuf::from("Tools/Tools.sln")),
@@ -9615,11 +9328,8 @@ mod tests {
     fn close_decision_guards_dirty_and_reentrant_confirmations() {
         use super::{CloseDecision, close_decision};
 
-        // 미저장 편집이 없으면 즉시 종료
         assert_eq!(close_decision(false, false, 0), CloseDecision::CloseNow);
-        // 미저장 편집이 있으면 확인 프롬프트
         assert_eq!(close_decision(false, false, 2), CloseDecision::Prompt);
-        // 이미 확인 대화 상자가 열려 있거나 저장 중이면 중복 프롬프트·즉시 종료 모두 차단
         assert_eq!(
             close_decision(false, true, 2),
             CloseDecision::IgnoreAlreadyConfirming
@@ -9628,7 +9338,6 @@ mod tests {
             close_decision(false, true, 0),
             CloseDecision::IgnoreAlreadyConfirming
         );
-        // 사용자가 종료를 확정했으면 즉시 종료
         assert_eq!(close_decision(true, false, 2), CloseDecision::CloseNow);
     }
 

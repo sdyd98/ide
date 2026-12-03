@@ -1,11 +1,3 @@
-//! 0.5단계 스파이크: `gpui-component` 비교(diff) 화면과 줄 아래 메모(annotation).
-//!
-//! 샘플의 PacketHandler.cpp를 "LLM이 고친 것처럼" 바꾼 사본과 비교한다.
-//! 줄에 마우스를 올리면 나오는 + 버튼으로 메모를 달 수 있는지 본다 (GitHub PR 인라인 코멘트처럼).
-//!
-//! 사용: cargo run -p ide-app --example spike_diff [-- --unified]
-//! 이 파일은 시험용이라 1단계에서 지운다.
-
 use std::process::Command;
 
 use gpui_kit::component::diff::{
@@ -21,7 +13,6 @@ mod theme;
 
 const ORIGINAL: &str = "samples/game-server/src/net/PacketHandler.cpp";
 
-/// LLM이 고친 것처럼 원본을 바꾼다.
 fn llm_edit(original: &str) -> String {
     original
         .replace(
@@ -38,7 +29,6 @@ fn llm_edit(original: &str) -> String {
         )
 }
 
-/// `git diff --no-index`로 원본과 사본의 패치를 만든다. 경로는 저장소 기준 이름으로 바꾼다.
 fn make_patch() -> String {
     let original = std::fs::read_to_string(ORIGINAL).expect("샘플 파일 읽기 실패");
     let dir = std::env::temp_dir().join(format!("ide-spike-diff-{}", std::process::id()));
@@ -190,7 +180,6 @@ fn main() {
             };
             gpui_kit::open_window(options, cx, move |_, cx| {
                 let state = cx.new(|cx| DiffState::new(files, cx).with_mode(mode));
-                // 처음부터 메모 하나를 달아 둔다 (화면에 어떻게 보이는지 확인용).
                 let first = Note {
                     id: 1,
                     position: DiffLinePosition::new(

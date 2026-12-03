@@ -1,9 +1,3 @@
-//! 6단계 정밀 탐색(clangd) 화면 상태·표시 보조 모듈 (`docs/stage6-contract.md` 4장).
-//!
-//! - 상태 줄 표시 문구·색·툴팁·클릭 가능 여부 계산
-//! - 못 찾은 생성 헤더(`MissingIncludes`) 배너 표시·닫기 기억 관리
-//! - 참조·호출 결과 상위 파일 미리 열기(`prefetch`) 목록 추출
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -14,31 +8,20 @@ use ide_core::symbols::Usages;
 use crate::changes_panel::normalize_rel_path;
 use crate::theme::{INFO, MUTED, SUCCESS, WARNING};
 
-/// 정밀 탐색(clangd) 현재 상태.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClangdPhase {
-    /// 프로젝트가 열려 있지 않음.
     NoProject,
-    /// 설정(`clangd.json`)에서 꺼 둠.
     Disabled,
-    /// 이 PC에서 `clangd` 실행 파일을 찾지 못함.
     MissingBinary,
-    /// Windows에서 `clangd` 내려받는 중.
     Downloading { downloaded: u64, total: u64 },
-    /// 컴파일 명령 생성 또는 `clangd` 초기화(`Ready` 수신) 대기 중.
     Starting,
-    /// 배경 색인 진행 중 (`ClangdEvent::Indexing`).
     Indexing { done: u32, total: u32 },
-    /// 배경 색인까지 끝남 (`ClangdEvent::Indexed`).
     Ready,
-    /// 죽은 뒤 엔진이 자동 재시작 중 (`Crashed { restarting: true }`).
     Restarting,
-    /// 컴파일 명령 생성 실패, 시작 실패, 또는 재시작 포기 (`Crashed { restarting: false }`).
     Failed(String),
 }
 
 impl ClangdPhase {
-    /// `Clangd` 프로세스가 살아 있거나 곧 준비될 상태라 15초 질문(참조·호출)을 보낼 수 있는지 여부.
     pub fn is_active(&self) -> bool {
         matches!(
             self,
@@ -49,7 +32,6 @@ impl ClangdPhase {
         )
     }
 
-    /// 상태 줄 클릭 시 이유와 재시작/받기 팝오버를 열어야 하는 "꺼짐" 상태인지 여부.
     pub fn is_off_clickable(&self) -> bool {
         matches!(
             self,
@@ -58,7 +40,6 @@ impl ClangdPhase {
     }
 }
 
-/// 상태 줄에 그릴 정밀 탐색 요약 스냅샷.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusBarView {
     pub label: String,
@@ -69,7 +50,6 @@ pub struct StatusBarView {
     pub tooltip: String,
 }
 
-/// 현재 상태·바이너리·컴파일 명령 보고서를 바탕으로 상태 줄 표시 스냅샷을 만든다.
 pub fn status_bar_view(
     phase: &ClangdPhase,
     binary: Option<&ClangdBinary>,
@@ -183,7 +163,6 @@ pub fn status_bar_view(
     }
 }
 
-/// 상태 줄 툴팁용 메타 줄(clangd 버전, 컴파일 명령 출처·파일 수, 실패한 프로젝트).
 fn format_meta_lines(binary: Option<&ClangdBinary>, cdb: Option<&CdbReport>) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(bin) = binary {
@@ -218,7 +197,6 @@ fn join_tooltip(head: &str, meta: &[String]) -> String {
     }
 }
 
-/// `CdbReport.failed_projects`가 있을 때 알림 영역에 띄울 한 줄 문구.
 pub fn format_failed_projects_notice(failed: &[(String, String)]) -> Option<String> {
     if failed.is_empty() {
         return None;
@@ -230,7 +208,6 @@ pub fn format_failed_projects_notice(failed: &[(String, String)]) -> Option<Stri
     ))
 }
 
-/// 편집기 위 한 줄 배너에 넣을 못 찾은 헤더 안내 문구 (`docs/stage6-contract.md` 4-7).
 pub fn format_missing_includes_banner(includes: &[String]) -> String {
     const MAX_SHOWN: usize = 3;
     let shown = if includes.len() <= MAX_SHOWN {
@@ -247,7 +224,6 @@ pub fn format_missing_includes_banner(includes: &[String]) -> String {
     )
 }
 
-/// 파일 경로를 OS 구분자·Windows 대소문자 차이에 무관한 키 문자열로 정규화한다.
 pub fn normalize_clangd_path_key(path: &Path) -> String {
     let norm = normalize_rel_path(path);
     if cfg!(windows) {
@@ -257,7 +233,6 @@ pub fn normalize_clangd_path_key(path: &Path) -> String {
     }
 }
 
-/// 파일별 못 찾은 헤더(`MissingIncludes`)와 사용자가 닫은 `(파일, 헤더 묶음)` 기억 상태.
 #[derive(Debug, Default)]
 pub struct MissingIncludesState {
     active: HashMap<String, Vec<String>>,
@@ -265,8 +240,6 @@ pub struct MissingIncludesState {
 }
 
 impl MissingIncludesState {
-    /// `ClangdEvent::MissingIncludes` 도착 시 갱신한다.
-    /// 헤더 목록이 비어 있으면(다 찾게 됨) 띠와 닫기 기억을 모두 지운다.
     pub fn update(&mut self, path: &Path, includes: Vec<String>) {
         let key = normalize_clangd_path_key(path);
         if includes.is_empty() {
@@ -277,28 +250,23 @@ impl MissingIncludesState {
         }
     }
 
-    /// 사용자가 특정 파일의 특정 헤더 묶음 배너에서 `[닫기]`를 누름.
     pub fn dismiss(&mut self, key: String, includes: Vec<String>) {
         self.dismissed.insert(key, includes);
     }
 
-    /// clangd 재시작/멈춤 시 현재 표시 중인 목록만 비운다(같은 세션의 닫기 기억은 유지).
     pub fn clear_active(&mut self) {
         self.active.clear();
     }
 
-    /// 프로젝트 전환 시 모든 상태를 초기화한다.
     pub fn clear_all(&mut self) {
         self.active.clear();
         self.dismissed.clear();
     }
 
-    /// 현재 보고된 못 찾은 헤더가 하나라도 있는지 여부.
     pub fn has_any(&self) -> bool {
         !self.active.is_empty()
     }
 
-    /// 닫힌 묶음을 제외한, 편집기에 실제로 보여 줄 `정규화 경로 키 -> 헤더 목록` 맵을 만든다.
     pub fn visible_map(&self) -> HashMap<String, Vec<String>> {
         self.active
             .iter()
@@ -308,7 +276,6 @@ impl MissingIncludesState {
     }
 }
 
-/// 참조 결과 위쪽에서 서로 다른 파일 경로를 최대 `limit`개 뽑아 `Clangd::prefetch`에 넘긴다.
 pub fn top_prefetch_paths_from_usages(usages: &Usages, limit: usize) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -324,7 +291,6 @@ pub fn top_prefetch_paths_from_usages(usages: &Usages, limit: usize) -> Vec<Path
     out
 }
 
-/// 호출 관계 결과 위쪽에서 서로 다른 파일 경로를 최대 `limit`개 뽑아 `Clangd::prefetch`에 넘긴다.
 pub fn top_prefetch_paths_from_calls(calls: &Calls, limit: usize) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -456,16 +422,13 @@ mod tests {
         st.dismiss(key.clone(), inc1.clone());
         assert!(st.visible_map().is_empty());
 
-        // 같은 묶음이 다시 와도 숨긴 상태 유지
         st.update(file, inc1);
         assert!(st.visible_map().is_empty());
 
-        // 다른 헤더 묶음으로 바뀌면 다시 표시
         let inc2 = vec!["Login.pb.h".to_string(), "Chat.pb.h".to_string()];
         st.update(file, inc2);
         assert_eq!(st.visible_map().len(), 1);
 
-        // 다 찾게 되면(빈 목록) 지워지고 닫기 기억도 초기화
         st.update(file, Vec::new());
         assert!(st.visible_map().is_empty());
         st.update(file, vec!["Login.pb.h".to_string()]);

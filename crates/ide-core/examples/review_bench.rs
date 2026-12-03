@@ -1,8 +1,3 @@
-//! 큰 프로젝트에서 검토 기준점·바뀐 파일 목록 속도를 잰다.
-//!
-//! 사용: cargo run --release -p ide-core --example review_bench -- <폴더>
-//! 주의: 그 폴더 안에 `.ide/`(그림자 저장소)가 생긴다. 복사본에서 재는 것을 권한다.
-
 use std::time::Instant;
 
 use ide_core::project::Project;
@@ -24,7 +19,6 @@ fn main() {
         set.files.len()
     );
 
-    // 파일 하나를 고쳐 본다.
     let target = project
         .scan_files()
         .paths()

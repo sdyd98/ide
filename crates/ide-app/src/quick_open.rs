@@ -1,12 +1,3 @@
-//! Rider 스타일 검색·이동 팝업 (`Entity<QuickOpenModal>`).
-//!
-//! - `⌥⌘J` / `Ctrl+Alt+J` 또는 `⇧ 두 번` / `Shift 두 번`: 어디서나 검색 (파일 + 심볼 + 명령)
-//! - `⌥⌘L` / `Ctrl+Alt+L`: 파일로 이동 (`FileIndex::search`)
-//! - `⌘,` / `Ctrl+,`: 최근 파일 목록
-//! - `⌥⌘;` / `Ctrl+Alt+;`: 심볼로 이동 (`SymbolIndex::search`, `SymbolFilter::All`)
-//! - `⌥⌘K` / `Ctrl+Alt+K`: 클래스로 이동 (`SymbolIndex::search`, `SymbolFilter::Types`)
-//! - `⌥\` / `Alt+\`: 파일 멤버로 이동 (`SymbolIndex::outline`)
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,10 +17,8 @@ const FILE_RESULT_LIMIT: usize = 50;
 const SYMBOL_RESULT_LIMIT: usize = 50;
 const EVERYWHERE_FILE_LIMIT: usize = 15;
 const EVERYWHERE_SYMBOL_LIMIT: usize = 25;
-/// 입력할 때마다 넓은 심볼 검색이 겹치지 않도록 기다리는 디바운스 시간.
 const SYMBOL_SEARCH_DEBOUNCE: Duration = Duration::from_millis(60);
 
-/// 팝업 모드.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickOpenMode {
     SearchEverywhere,
@@ -75,7 +64,6 @@ impl QuickOpenMode {
     }
 }
 
-/// 어디서나 검색에서 실행할 수 있는 IDE 명령.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickCommand {
     OpenProject,
@@ -227,7 +215,6 @@ const QUICK_COMMANDS: &[CommandSpec] = &[
     },
 ];
 
-/// 팝업에서 워크벤치로 알리는 이벤트.
 pub enum QuickOpenEvent {
     SelectFile(PathBuf),
     SelectLocation { path: PathBuf, line: u32, col: u32 },
@@ -235,7 +222,6 @@ pub enum QuickOpenEvent {
     Close,
 }
 
-/// 팝업이 열릴 때 받아 가는 초기 컨텍스트.
 pub struct QuickOpenInit {
     pub mode: QuickOpenMode,
     pub project_root: Option<PathBuf>,
@@ -273,13 +259,11 @@ enum QuickEntry {
     },
 }
 
-/// 목록 화면에서 섹션 구분선과 함께 그릴 항목.
 enum DisplayRow {
     SectionHeader(&'static str),
     Entry(usize),
 }
 
-/// 화면 중앙 상단에 떠 있는 검색 팝업.
 pub struct QuickOpenModal {
     mode: QuickOpenMode,
     input: Entity<InputState>,
@@ -292,14 +276,10 @@ pub struct QuickOpenModal {
     outline_items: Vec<OutlineItem>,
     outline_file_name: Option<String>,
     cursor_line: u32,
-    /// 최신 비동기 심볼 검색 세대 번호.
     search_generation: u64,
     searching_symbols: bool,
-    /// 비동기 `SymbolIndex::search`의 최신 결과 캐시.
     symbol_matches: Vec<SymbolMatch>,
-    /// 현재 화면에 표시 중인 합쳐진 결과 목록.
     entries: Vec<QuickEntry>,
-    /// `SearchEverywhere`에서 파일·심볼·명령 섹션 헤더를 끼운 표시 행.
     display_rows: Vec<DisplayRow>,
     selected: usize,
     scroll_handle: ScrollHandle,
@@ -355,17 +335,14 @@ impl QuickOpenModal {
         modal
     }
 
-    /// 현재 모드를 돌려준다 (같은 단축키를 다시 누르면 닫는 토글에 사용).
     pub fn mode(&self) -> QuickOpenMode {
         self.mode
     }
 
-    /// 현재 검색 입력창이 IME 조합 중인지 확인한다.
     pub fn is_composing(&self, cx: &App) -> bool {
         self.input.read(cx).is_composing()
     }
 
-    /// 백그라운드 `scan_files`가 끝나면 파일 색인을 주입하고 결과를 즉시 갱신한다.
     pub fn set_index(&mut self, index: Arc<FileIndex>, cx: &mut Context<Self>) {
         self.file_index = Some(index);
         self.file_indexing = false;
@@ -373,7 +350,6 @@ impl QuickOpenModal {
         cx.notify();
     }
 
-    /// 백그라운드 심볼 색인 상태가 바뀌면 갱신한다.
     pub fn set_symbol_indexing(
         &mut self,
         symbol_index: Option<SymbolIndex>,
@@ -391,7 +367,6 @@ impl QuickOpenModal {
         cx.notify();
     }
 
-    /// 비동기로 계산된 파일 구조(`outline`)를 주입한다 (`FileStructure` 모드용).
     pub fn set_outline_items(&mut self, items: Vec<OutlineItem>, cx: &mut Context<Self>) {
         self.outline_items = items;
         if self.mode == QuickOpenMode::FileStructure {
@@ -543,10 +518,8 @@ impl QuickOpenModal {
                 };
             }
             QuickOpenMode::SearchEverywhere => {
-                // 1) 파일 섹션
                 self.push_file_entries(query, EVERYWHERE_FILE_LIMIT, true);
 
-                // 2) 심볼 섹션 (파일 아래에 묶음)
                 if !self.symbol_matches.is_empty() {
                     self.display_rows.push(DisplayRow::SectionHeader("심볼"));
                     for m in &self.symbol_matches {
@@ -562,7 +535,6 @@ impl QuickOpenModal {
                     }
                 }
 
-                // 3) 명령 섹션 ("매크로 목록 열기" 등)
                 let matched_cmds = filter_commands(query);
                 if !matched_cmds.is_empty() {
                     self.display_rows.push(DisplayRow::SectionHeader("명령"));
@@ -666,7 +638,6 @@ impl QuickOpenModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // IME 조합 중에는 Esc/방향키를 입력기에 넘긴다.
         if self.is_composing(cx) {
             return;
         }
@@ -1039,7 +1010,6 @@ impl Render for QuickOpenModal {
     }
 }
 
-/// `ScrollHandle::scroll_to_item`에 넘길 직계 자식 인덱스를 계산한다 (`SectionHeader` 건너뜀).
 fn selected_scroll_child_index(display_rows: &[DisplayRow], selected: usize) -> Option<usize> {
     display_rows
         .iter()
@@ -1063,7 +1033,6 @@ fn render_highlighted_spans(spans: Vec<(String, bool)>) -> Div {
         }))
 }
 
-/// 상대 경로 문자열을 `indices`(char 위치)에 따라 (조각, 강조 여부) 쌍으로 나눈다.
 fn split_highlighted_spans(text: &str, indices: &[usize]) -> Vec<(String, bool)> {
     if text.is_empty() {
         return Vec::new();
@@ -1094,7 +1063,6 @@ fn split_highlighted_spans(text: &str, indices: &[usize]) -> Vec<(String, bool)>
     out
 }
 
-/// 대소문자 무시 부분 수열 매칭. 맞은 char 인덱스를 돌려준다.
 fn subsequence_match(haystack: &str, query: &str) -> Option<Vec<usize>> {
     let q: Vec<char> = query.trim().to_lowercase().chars().collect();
     if q.is_empty() {
@@ -1114,7 +1082,6 @@ fn subsequence_match(haystack: &str, query: &str) -> Option<Vec<usize>> {
     Some(indices)
 }
 
-/// 최근 연 파일 목록을 대소문자 무시 부분 일치로 거른다.
 fn filter_recent_files(
     recent: &[PathBuf],
     project_root: Option<&Path>,
@@ -1133,7 +1100,6 @@ fn filter_recent_files(
         .collect()
 }
 
-/// 파일 멤버 목록(`OutlineItem`)을 검색어로 거른다.
 fn filter_outline_items(items: &[OutlineItem], query: &str) -> Vec<(OutlineItem, Vec<usize>)> {
     if query.trim().is_empty() {
         return items.iter().cloned().map(|i| (i, Vec::new())).collect();
@@ -1148,8 +1114,6 @@ fn filter_outline_items(items: &[OutlineItem], query: &str) -> Vec<(OutlineItem,
         .collect()
 }
 
-/// 어디서나 검색의 IDE 명령 목록을 검색어로 거른다.
-/// 빈 검색어일 때도 주요 명령을 아래에 보여 주어 "매크로 목록 열기"에 바로 접근할 수 있다.
 fn filter_commands(query: &str) -> Vec<(&'static CommandSpec, Vec<usize>)> {
     let trimmed = query.trim().trim_start_matches('>').trim();
     if trimmed.is_empty() {

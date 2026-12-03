@@ -1,16 +1,3 @@
-//! 컴파일 명령 만들기 (`compile_commands.json`) — 6단계, `docs/stage6-contract.md` 3-1.
-//!
-//! clangd가 파일마다 어떤 include 경로·`#define`·C++ 버전으로 읽을지 알려 준다. 순서:
-//! 1. 이미 있는 `compile_commands.json` (루트, `build*/`·`cmake-build*/`·`out/build/*/` 아래).
-//! 2. Windows + Visual Studio: 프로젝트마다 MSBuild `/t:_PrintIntellisenseInfo` (IntelliSense와 같은 값).
-//! 3. 그 밖: `.vcxproj`를 직접 읽어 대략 만든다.
-//!
-//!
-//! 2·3번은 프로젝트마다 `.sln`이 지정한 구성으로 읽는다 ([`SolutionProject::configuration_for`]). 솔루션에서
-//! "Release|x64"를 골라도 같은 이름의 구성이 없는 프로젝트는 다른 구성(플랫폼까지)을 쓰기 때문이다.
-//!
-//! 결과는 프로젝트 밖 앱 데이터의 clangd 작업 폴더에 쓴다 ([`work_dir`]). 블로킹이므로 화면은 백그라운드에서 부른다.
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,22 +8,16 @@ use serde::Serialize;
 use crate::build::{BuildSettings, VsInstall};
 use crate::solution::{ItemKind, Solution, SolutionProject};
 
-/// clangd 작업 폴더 안 파일 이름.
 pub const FILE_NAME: &str = "compile_commands.json";
 
-/// 컴파일 명령을 어디서 얻었는지.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CdbSource {
-    /// 이미 있던 compile_commands.json (루트 기준 경로). CMake 등.
     Existing(PathBuf),
-    /// MSBuild `_PrintIntellisenseInfo` (Windows, Visual Studio 있음).
     MsBuild,
-    /// `.vcxproj`를 직접 읽어 대략 만듦 (Visual Studio 없음, macOS).
     Vcxproj,
 }
 
 impl CdbSource {
-    /// 상태 줄 말풍선용.
     pub fn label(&self) -> &'static str {
         match self {
             CdbSource::Existing(_) => "이미 있던 compile_commands.json",
@@ -48,28 +29,20 @@ impl CdbSource {
 
 pub struct CdbRequest<'a> {
     pub root: &'a Path,
-    /// 솔루션이 없으면 1번(이미 있는 파일)만 본다.
     pub solution: Option<&'a Solution>,
     pub vs: Option<&'a VsInstall>,
-    /// 구성("Debug|x64"), 도구 집합 대신 쓰기.
     pub settings: &'a BuildSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdbReport {
     pub source: CdbSource,
-    /// compile_commands.json을 쓴 폴더 = clangd 작업 폴더 (프로젝트 밖).
     pub dir: PathBuf,
-    /// 명령이 있는 소스 파일 수.
     pub file_count: usize,
-    /// 명령을 못 뽑은 프로젝트 (이름, 한 줄 이유). 나머지 프로젝트로는 계속한다.
     pub failed_projects: Vec<(String, String)>,
-    /// 지난번과 명령이 달라진 파일 이름 (소문자). clangd를 띄우기 바로 전에 [`forget_index`]로
-    /// 이 파일들의 색인 조각을 지운다 (돌고 있는 clangd가 다시 쓰지 않게, 멈춘 뒤에).
     pub stale_index: Vec<String>,
 }
 
-/// compile_commands.json 한 줄.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Entry {
     directory: String,
@@ -80,8 +53,6 @@ struct Entry {
     arguments: Option<Vec<String>>,
 }
 
-/// 만들기 (블로킹, MSBuild면 프로젝트당 0.3~1초). 모듈 설명의 순서대로 처음 되는 것을 쓴다.
-/// 하나도 못 만들면 Err.
 pub fn generate(req: &CdbRequest) -> io::Result<CdbReport> {
     let dir = work_dir(req.root).ok_or_else(|| io::Error::other("앱 데이터 폴더를 모름"))?;
     generate_into(req, dir)
@@ -155,8 +126,6 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
     })
 }
 
-/// 이 프로젝트의 clangd 작업 폴더: `<앱 로컬 데이터>/clangd/<루트 폴더 이름>-<해시 8자>`
-/// ([`crate::recent::local_data_dir`]). 그 폴더를 모르면 None.
 pub fn work_dir(root: &Path) -> Option<PathBuf> {
     let base = crate::recent::local_data_dir()?;
     Some(base.join("clangd").join(work_dir_name(root)))
@@ -188,7 +157,6 @@ fn work_dir_name(root: &Path) -> String {
     )
 }
 
-/// 32비트 FNV-1a (Rust 버전이 바뀌어도 같은 값이어야 해서 표준 해시를 쓰지 않는다).
 fn fnv1a(bytes: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for b in bytes {
@@ -198,7 +166,6 @@ fn fnv1a(bytes: &[u8]) -> u32 {
     h
 }
 
-/// 바뀌면 컴파일 명령을 다시 만들어야 하는 파일인지 (루트 기준 경로).
 pub fn affects_commands(path: &Path) -> bool {
     let key = crate::solution::path_key(path);
     if key == ".ide/build.json" || key.ends_with("/.ide/build.json") {
@@ -220,9 +187,6 @@ pub fn affects_commands(path: &Path) -> bool {
     )
 }
 
-// ───────────────────────────── 1. 이미 있는 파일 ─────────────────────────────
-
-/// 루트, `build*/`·`cmake-build*/` 한 단계 아래, `out/build/*/` (Visual Studio CMake) 순. 루트 기준 경로.
 fn find_existing(root: &Path) -> Option<PathBuf> {
     if root.join(FILE_NAME).is_file() {
         return Some(PathBuf::from(FILE_NAME));
@@ -246,7 +210,6 @@ fn find_existing(root: &Path) -> Option<PathBuf> {
         n.starts_with("build") || n.starts_with("cmake-build")
     });
     subdirs(&root.join("out/build"), Path::new("out/build"), &|_| true);
-    // 여럿이면 가장 최근 것.
     candidates.into_iter().max_by_key(|p| {
         std::fs::metadata(root.join(p))
             .and_then(|m| m.modified())
@@ -254,14 +217,9 @@ fn find_existing(root: &Path) -> Option<PathBuf> {
     })
 }
 
-// ───────────────────────────── 2. MSBuild ─────────────────────────────
-
-/// MSBuild `_PrintIntellisenseInfo` 출력에서 읽은 것.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct IntellisenseInfo {
-    /// (파일들, 그 파일들의 cl.exe 옵션). 파일별 설정이 다르면 묶음이 여럿.
     groups: Vec<(Vec<String>, String)>,
-    /// Visual Studio·Windows SDK 헤더 폴더 (`IncludePath`, 절대 경로만).
     include_path: Vec<String>,
 }
 
@@ -306,8 +264,6 @@ fn looks_absolute_windows(p: &str) -> bool {
         || p.starts_with("\\\\")
 }
 
-/// cl.exe 옵션 문자열을 낱말로 (따옴표 안 공백은 그대로, 따옴표 문자도 남긴다).
-/// `\"`는 글자 따옴표, `\\"`는 역슬래시 + 따옴표 닫기 (Windows 명령줄 규칙).
 fn split_command_line(cmd: &str) -> Vec<&str> {
     let bytes = cmd.as_bytes();
     let mut out = Vec::new();
@@ -344,7 +300,6 @@ fn split_command_line(cmd: &str) -> Vec<&str> {
     out
 }
 
-/// 미리 컴파일된 헤더 옵션(`/Yu /Yc /Yl /Y- /Fp`)을 뺀다. clangd가 MSVC pch 파일을 못 읽는다.
 fn strip_pch_options(cmd: &str) -> String {
     split_command_line(cmd)
         .into_iter()
@@ -390,7 +345,6 @@ fn intellisense_entries(info: &IntellisenseInfo, project_dir: &Path) -> Vec<Entr
     out
 }
 
-/// 구성 "Debug|x64" → (Configuration, Platform). 솔루션 플랫폼 x86은 프로젝트에서 Win32.
 fn split_configuration(configuration: &str) -> (String, String) {
     let (c, p) = configuration
         .split_once('|')
@@ -403,7 +357,6 @@ fn split_configuration(configuration: &str) -> (String, String) {
     (c.to_string(), p.to_string())
 }
 
-/// 도구 집합: 설정한 것 → 프로젝트 것이 이 Visual Studio에 없으면 가장 새것 → 그대로.
 fn intellisense_toolset(
     root: &Path,
     solution: &Solution,
@@ -485,14 +438,12 @@ fn from_msbuild(
         .iter()
         .filter(|p| p.loaded && is_vcxproj(&p.path))
         .collect();
-    // 프로젝트마다 MSBuild를 따로 띄운다. 4개씩 동시에.
     let results: Vec<(String, io::Result<String>, PathBuf)> = std::thread::scope(|s| {
         let mut out = Vec::new();
         for chunk in projects.chunks(4) {
             let handles: Vec<_> = chunk
                 .iter()
                 .map(|p| {
-                    // 솔루션 구성이 아니라 `.sln`이 이 프로젝트에 지정한 구성으로 묻는다.
                     let args = intellisense_command(
                         vs,
                         root,
@@ -566,19 +517,14 @@ fn is_vcxproj(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("vcxproj"))
 }
 
-// ───────────────────────────── 3. .vcxproj 대략 ─────────────────────────────
-
-/// `.vcxproj`에서 읽은 컴파일 설정 (구성에 맞는 것만).
 #[derive(Debug, Default, PartialEq, Eq)]
 struct VcxSettings {
     include_dirs: Vec<String>,
     defines: Vec<String>,
-    /// `LanguageStandard` 값 ("stdcpp17").
     language_standard: Option<String>,
     unicode: bool,
 }
 
-/// `Condition`이 이 구성에 맞는지. 단순한 `'..'=='..'`·`!=`만 따지고, 모르는 꼴(`Exists(..)` 등)은 맞다고 본다.
 fn condition_matches(condition: Option<&str>, configuration: &str) -> bool {
     let Some(cond) = condition.map(str::trim).filter(|c| !c.is_empty()) else {
         return true;
@@ -608,7 +554,6 @@ fn condition_matches(condition: Option<&str>, configuration: &str) -> bool {
     equal != negate
 }
 
-/// `<Tag ...>본문</Tag>` 묶음들 (여는 태그, 본문). 같은 이름이 안에 겹치지 않는다고 본다.
 fn blocks<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
@@ -671,7 +616,6 @@ fn read_vcxproj_settings(xml: &str, configuration: &str) -> VcxSettings {
     s
 }
 
-/// 경로 매크로를 풀어 절대 경로로. 모르는 매크로가 남거나 이 OS에서 쓸 수 없는 경로면 None.
 fn expand_dir(
     entry: &str,
     project_dir: &Path,
@@ -705,7 +649,6 @@ fn expand_dir(
         return None;
     }
     if looks_absolute_windows(&s) {
-        // Windows 절대 경로: Windows에서만 쓸 수 있다.
         return cfg!(windows).then(|| crate::solution::normalize(Path::new(&s)));
     }
     if !cfg!(windows) {
@@ -723,7 +666,6 @@ fn std_flag(language_standard: Option<&str>) -> &'static str {
         Some("stdcpp20") => "c++20",
         Some("stdcpp23") => "c++23",
         Some("stdcpplatest") => "c++2c",
-        // 적지 않았으면 MSVC 기본은 C++14지만, 대략 읽기에서는 넉넉하게 C++17로 읽는다.
         _ => "c++17",
     }
 }
@@ -821,7 +763,6 @@ fn vcxproj_entries(
                         std_flag(settings.language_standard.as_deref())
                     ));
                 }
-                // MSVC 확장(`__declspec`, `__forceinline` 등)을 받아 준다.
                 a.push("-fms-extensions".into());
                 a
             };
@@ -868,15 +809,11 @@ fn from_vcxproj(
     (entries, failed)
 }
 
-// ───────────────────────────── 쓰기 ─────────────────────────────
-
 fn write_entries(dir: &Path, entries: &[Entry]) -> io::Result<Vec<String>> {
     let json = serde_json::to_vec_pretty(entries).map_err(io::Error::other)?;
     write_file(dir, &json)
 }
 
-/// 임시 파일에 쓰고 바꿔치기 (clangd가 반쯤 쓴 파일을 읽지 않게).
-/// 지난번 파일과 견줘 명령이 달라진 파일 이름을 돌려준다 ([`changed_files`]).
 fn write_file(dir: &Path, bytes: &[u8]) -> io::Result<Vec<String>> {
     let changed = std::fs::read(dir.join(FILE_NAME))
         .map(|old| changed_files(&old, bytes))
@@ -888,12 +825,10 @@ fn write_file(dir: &Path, bytes: &[u8]) -> io::Result<Vec<String>> {
     Ok(changed)
 }
 
-/// 컴파일 명령 폴더 안에서 clangd가 배경 색인을 저장하는 곳.
 fn index_dir(dir: &Path) -> PathBuf {
     dir.join(".cache").join("clangd").join("index")
 }
 
-/// 파일(절대 경로) → 그 파일의 명령 한 줄. 읽지 못하면 빈 목록.
 fn commands_by_file(bytes: &[u8]) -> std::collections::HashMap<String, serde_json::Value> {
     let entries: Vec<serde_json::Value> = serde_json::from_slice(bytes).unwrap_or_default();
     entries
@@ -907,7 +842,6 @@ fn commands_by_file(bytes: &[u8]) -> std::collections::HashMap<String, serde_jso
         .collect()
 }
 
-/// 지난번과 명령이 달라진(새로 생긴) 파일 이름 (소문자, 이름순, 중복 없음).
 fn changed_files(old: &[u8], new: &[u8]) -> Vec<String> {
     let old = commands_by_file(old);
     let mut changed: Vec<String> = commands_by_file(new)
@@ -924,13 +858,6 @@ fn changed_files(old: &[u8], new: &[u8]) -> Vec<String> {
     changed
 }
 
-/// 이 파일들(이름, 소문자, 이름순)의 clangd 색인 조각을 지운다. 지운 조각 수를 돌려준다.
-/// clangd가 멈춰 있을 때 부른다 (돌고 있으면 다시 써 버릴 수 있다).
-///
-/// clangd는 파일 내용이 그대로면 명령이 바뀌어도 다시 색인하지 않아, 틀린 명령(include 경로 없음 등)으로
-/// 만든 색인이 남는다 (실제 clangd로 확인). 조각이 없으면 clangd가 다음에 띄울 때 그 파일을 다시 색인한다.
-/// 조각 이름은 `<파일 이름>.<경로 해시>.idx`인데 해시는 clangd 판마다 다를 수 있어 파일 이름으로만 고른다.
-/// 그래서 다른 폴더의 같은 이름 파일 조각도 지워질 수 있다 (다시 색인될 뿐 틀리지 않는다).
 pub fn forget_index(dir: &Path, files: &[String]) -> usize {
     if files.is_empty() {
         return 0;
@@ -941,7 +868,6 @@ pub fn forget_index(dir: &Path, files: &[String]) -> usize {
     let mut removed = 0;
     for shard in shards.flatten() {
         let name = shard.file_name().to_string_lossy().to_lowercase();
-        // `<파일 이름>.<16자리 해시>.idx`
         let Some((stem, hash)) = name
             .strip_suffix(".idx")
             .and_then(|rest| rest.rsplit_once('.'))
@@ -982,7 +908,6 @@ mod tests {
             info.groups[1].0,
             vec![r"C:\work\gs\src\pch.cpp".to_string()]
         );
-        // 상대 경로(`Include\um`)는 뺀다.
         assert!(info.include_path.iter().all(|p| looks_absolute_windows(p)));
         assert!(info.include_path.iter().any(|p| p.ends_with(r"\ucrt")));
     }
@@ -998,7 +923,6 @@ mod tests {
         assert!(cmd.starts_with("cl.exe /c /I\"C:\\work\\gs\\src\""));
         assert!(cmd.contains(" \"/imsvc"));
         assert!(cmd.ends_with(" \"C:\\work\\gs\\src\\main.cpp\""));
-        // `/Fo"..\\"`의 `\\"`는 따옴표를 닫는다 → 뒤 옵션이 한 낱말로 붙지 않는다.
         assert!(cmd.contains("/Fo\"GameServer\\x64\\Debug\\\\\" /external:W3"));
         let pch = entries[5].command.as_deref().unwrap();
         assert!(!pch.contains("/Yc"), "{pch}");
@@ -1220,8 +1144,6 @@ mod tests {
 
     #[test]
     fn uses_project_configuration_from_solution() {
-        // 솔루션 "Release|x64"에서 Tools 프로젝트는 같은 이름의 구성이 없어 `.sln`이 "ToolDebug|Win32"를
-        // 지정한다. 그 구성의 include 경로·define이 명령에 들어가야 한다 (전에는 하나도 안 들어갔다).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("Tools/inc")).unwrap();
@@ -1295,10 +1217,8 @@ mod tests {
             entry("b.cpp", r#""-I/p/inc","#),
             entry("c.cpp", "")
         );
-        // 처음 쓸 때(지난 파일 없음)는 바뀐 것이 없다.
         assert!(write_file(dir.path(), old.as_bytes()).unwrap().is_empty());
 
-        // a.cpp만 명령이 바뀜(include 경로가 생김), b·c는 그대로.
         let new = format!(
             "[{},{},{}]",
             entry("a.cpp", r#""-I/p/inc","#),
@@ -1322,7 +1242,6 @@ mod tests {
                 "c.cpp.2222222222222222.idx"
             ]
         );
-        // 같은 내용을 다시 쓰면 바뀐 것이 없다.
         assert!(write_file(dir.path(), new.as_bytes()).unwrap().is_empty());
     }
 
