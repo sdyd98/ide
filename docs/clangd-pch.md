@@ -1,0 +1,33 @@
+# clangd PCH 색인 (고친 clangd)
+
+## 왜
+- clangd는 컴파일 명령에 있는 외부 PCH(`-include-pch`, Visual Studio `/Yu`)를 일부러 끈다. 그래서 배경 색인이 파일마다 pch.h(windows.h, STL 등)를 처음부터 다시 읽어 첫 색인이 느리다.
+- 2026-12-04 사용자가 정함: clangd(LLVM 23.1.0)를 직접 고쳐 빌드해서 배경 색인이 PCH를 쓰게 한다 (`decisions.md`).
+
+## 고친 곳 (`tools/clangd-pch/clangd-pch.patch`)
+1. `--background-index-pch`: 배경 색인에서만 컴파일 명령의 `-include-pch`와 `-pch-through-header`를 살린다. 열어 둔 파일(편집·자동 완성)은 지금처럼 clangd 자체 방식(preamble)을 쓴다.
+2. PCH를 쓰는 파일은 PCH 안 헤더의 심볼을 다시 모으지 않는다. 그 헤더들은 PCH를 만드는 파일(`/Yc`, 보통 pch.cpp)이 PCH 없이 색인할 때 들어간다.
+3. PCH를 못 읽으면(낡음, 옵션 다름) 또는 pch.h를 include하지 않는 파일이면 그 파일만 PCH 없이 다시 색인한다. 그래서 PCH가 어긋나도 색인 결과는 같고 느려지기만 한다.
+4. `clangd --emit-pch <헤더> <출력> <compile_commands.json 폴더> <소스 파일>`: 그 소스 파일의 컴파일 명령으로 같은 clangd가 PCH를 만든다 (판이 다른 clang으로 만든 PCH는 못 읽으므로). 의존 파일 목록(`<출력>.d`)도 쓴다.
+
+## IDE가 하는 일 (`ide-core::pch`)
+- clangd가 `--help`에 `--background-index-pch`를 보이면 PCH를 쓴다.
+- 컴파일 명령에서 PCH 쓰는 파일을 찾는다: Visual Studio 명령의 `/Yu"pch.h"`(쓰기)·`/Yc"pch.h"`(만들기), `.vcxproj`의 `PrecompiledHeader`·`PrecompiledHeaderFile`(파일별 설정 포함).
+- 프로젝트·헤더·컴파일 옵션이 같은 파일끼리 PCH 하나를 만든다. 헤더는 만드는 파일 폴더 → 쓰는 파일 폴더 → 프로젝트 폴더 순으로 찾는다.
+- 만드는 파일이 없는 묶음은 한 파일을 PCH 없이 둬서 헤더 심볼이 빠지지 않게 한다.
+- PCH는 컴파일 명령 폴더의 `pch/`에 둔다. clangd 파일, 헤더, 옵션이 같고 의존 파일이 PCH보다 새롭지 않으면 다시 만들지 않는다. 쓰지 않게 된 PCH는 지운다.
+- 쓰는 파일의 명령에 `-Xclang -include-pch -Xclang <pch> -Xclang -pch-through-header=<헤더>`를 붙인다. 이 옵션만 달라진 것은 "명령이 바뀐 파일"로 치지 않는다 (색인을 지우지 않음).
+- 상태 줄 clangd 설명에 "미리 컴파일된 헤더로 색인: N개".
+
+## 만들고 설치하기
+- macOS: `tools/clangd-pch/build-mac.sh` (cmake, ninja 필요). 설치 위치 `~/Library/Application Support/ide/clangd-pch`.
+- Windows: `tools\clangd-pch\build-windows.bat` (Visual Studio의 C++·CMake 도구). 설치 위치 `%LOCALAPPDATA%\ide\clangd-pch`. 한글 Windows에서 LLVM 소스를 읽으려고 `/utf-8`을 준다.
+- 빌드 폴더를 바꾸려면 `CLANGD_PCH_WORK`, 설치 위치는 `CLANGD_PCH_DEST`.
+- IDE가 clangd를 찾는 순서: 설정한 경로 → 고친 clangd(위 설치 위치) → 앱이 받아 둔 것 → `PATH`.
+- 빌드 시간: Apple Silicon 12코어 약 45분.
+
+## 잰 것
+- macOS 시험 프로젝트 (STL 헤더 40개 + 프로젝트 헤더를 pch.h에, .cpp 82개, `-j=6`): PCH 없이 9.6초 → PCH 1.3초 (+ PCH 만들기 0.5초). 심볼·참조 결과 같음. pch.h가 바뀐 뒤 낡은 PCH로 열면 모든 파일이 PCH 없이 다시 색인되고 결과 같음(8.8초). pch.h를 include하지 않는 파일도 PCH 없이 색인됨.
+
+## 라이선스
+- 패치는 LLVM 소스의 수정본이라 LLVM 라이선스(Apache-2.0 WITH LLVM-exception)를 따른다.

@@ -29,11 +29,11 @@
   2. Windows + Visual Studio: 프로젝트마다 MSBuild `/t:_PrintIntellisenseInfo` (Visual Studio IntelliSense와 같은 값). 빌드 설정(`.ide/build.json`)의 구성·도구 집합 대신 쓰기를 따른다. 미리 컴파일된 헤더 옵션(`/Yu /Yc /Fp`)은 뺀다 (clangd는 외부 PCH를 쓰지 않고 무시한다. 2026-12-04 Apple clangd 21에서 `-include-pch`만 주면 PCH 내용이 안 보이고, 없는 PCH 파일을 줘도 오류 없음을 확인). 시험에서 프로젝트 6개 2초.
   3. 그 밖(Visual Studio 없음, macOS): `.vcxproj`를 직접 읽어 **대략** 만든다 (구성에 맞는 include 경로·`#define`·C++ 버전·강제 include(`ForcedIncludeFiles`, 소스 폴더 → include 경로 → 프로젝트 폴더 순으로 찾음), `$(ProjectDir)` 같은 기본 변수만 풀고 모르는 변수가 든 경로는 버린다). Windows 전용 헤더는 없으니 그 헤더를 쓰는 파일은 답이 덜 정확하다.
 - **clangd 작업 폴더는 프로젝트 밖** (앱 로컬 데이터 아래 `clangd/<루트 폴더 이름>-<해시 8자>/`. Windows `%LOCALAPPDATA%\ide`, macOS `~/Library/Application Support/ide`). 여기에 만든 `compile_commands.json`을 두고 `--compile-commands-dir`로 넘긴다. clangd 색인(`.cache/clangd/index`)도 여기 생기므로 사용자 저장소를 더럽히지 않는다. 두 번째 열기부터 색인 약 1초.
-- **clangd 찾기·받기:** 설정한 경로 → 앱이 받아 둔 것 → `PATH`(macOS는 Xcode 명령줄 도구의 `/usr/bin/clangd` 포함) 순. 버전 15 미만은 쓰지 않는다 (UTF-8 위치, 호출 관계).
+- **clangd 찾기·받기:** 설정한 경로 → 고친 clangd(앱 로컬 데이터의 `clangd-pch/`, `docs/clangd-pch.md`) → 앱이 받아 둔 것 → `PATH`(macOS는 Xcode 명령줄 도구의 `/usr/bin/clangd` 포함) 순. 버전 15 미만은 쓰지 않는다 (UTF-8 위치, 호출 관계).
   - Windows에서 없으면 화면이 "clangd 받기"를 보여 주고, 누르면 공식 배포본(github.com/clangd/clangd 23.1.0, 약 30MB, SHA-256 확인)을 앱 로컬 데이터의 `clangd-bin/`에 받는다. 시스템 `curl.exe`·`tar.exe`(Windows 10 이상 기본) 사용. **누르기 전에는 받지 않는다.**
   - macOS는 받지 않고 "Xcode 명령줄 도구를 설치하세요 (`xcode-select --install`)"로 안내한다.
   - clangd는 Apache 2.0 + LLVM 예외라 같이 받아 써도 된다. 앱에 넣어 배포하지는 않는다.
-- **clangd 실행 옵션:** `--background-index --compile-commands-dir=<작업 폴더> -j=<코어 수의 절반, 최소 2> --pch-storage=memory --header-insertion=never --log=error`. 위치는 UTF-8(`positionEncoding: utf-8`)로 주고받는다 → 우리 열(UTF-8 바이트)과 같다.
+- **clangd 실행 옵션:** `--background-index --compile-commands-dir=<작업 폴더> -j=<코어 수의 절반, 최소 2> --pch-storage=memory --header-insertion=never --log=error` (+ 고친 clangd면 `--background-index-pch`, `docs/clangd-pch.md`). 위치는 UTF-8(`positionEncoding: utf-8`)로 주고받는다 → 우리 열(UTF-8 바이트)과 같다.
 - **파일 동기화:** 화면에 열린 C/C++ 탭은 화면 버퍼 그대로 clangd에 보낸다 (저장 안 한 편집 포함, 전체 텍스트, 편집 후 300ms 묶어서). 탭을 닫으면 닫는다.
 - **미리 열기 (첫 분석 약 3초 줄이기):** 화면은 다음에 갈 만한 파일을 `prefetch`로 알려 준다 (지금 파일의 헤더↔소스 짝, 참조 결과의 위쪽 파일들). 엔진은 화면에 안 열린 파일을 **최대 8개** 디스크 내용으로 열어 두고, 넘으면 오래된 것부터 닫는다.
 - **처음 묻는 파일:** 질문 위치 파일이 아직 안 열렸으면 엔진이 디스크 내용으로 열고 분석을 기다린다 (그동안 화면은 지금 엔진 답을 보여 주고 있다).

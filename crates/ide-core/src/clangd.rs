@@ -44,6 +44,7 @@ impl ClangdSettings {
 pub struct ClangdBinary {
     pub path: PathBuf,
     pub version: String,
+    pub pch: bool,
 }
 
 pub const MIN_MAJOR: u32 = 15;
@@ -64,6 +65,7 @@ fn exe_name() -> &'static str {
 pub fn find(settings: &ClangdSettings) -> Option<ClangdBinary> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.extend(settings.path.clone());
+    candidates.extend(pch_build_path());
     candidates.extend(downloaded_path());
     if let Some(paths) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&paths).map(|d| d.join(exe_name())));
@@ -94,7 +96,21 @@ fn probe(path: &Path) -> Option<ClangdBinary> {
     (major >= MIN_MAJOR).then(|| ClangdBinary {
         path: path.to_path_buf(),
         version,
+        pch: supports_pch(path),
     })
+}
+
+pub const PCH_FLAG: &str = "--background-index-pch";
+
+fn supports_pch(path: &Path) -> bool {
+    let mut cmd = Command::new(path);
+    cmd.arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::build::hide_window(&mut cmd);
+    cmd.output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(PCH_FLAG))
 }
 
 fn parse_version(text: &str) -> Option<String> {
@@ -114,6 +130,12 @@ pub fn can_download() -> bool {
 
 fn download_dir() -> Option<PathBuf> {
     crate::recent::local_data_dir().map(|d| d.join("clangd-bin"))
+}
+
+pub const PCH_BUILD_DIR: &str = "clangd-pch";
+
+pub fn pch_build_path() -> Option<PathBuf> {
+    crate::recent::local_data_dir().map(|d| d.join(PCH_BUILD_DIR).join("bin").join(exe_name()))
 }
 
 fn downloaded_path() -> Option<PathBuf> {
@@ -462,12 +484,12 @@ fn first_cdb_file(cdb_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-fn clangd_args(cdb_dir: &Path) -> Vec<String> {
+fn clangd_args(cdb_dir: &Path, pch: bool) -> Vec<String> {
     let jobs = std::thread::available_parallelism()
         .map(|n| n.get() / 2)
         .unwrap_or(2)
         .max(2);
-    vec![
+    let mut args: Vec<String> = vec![
         "--background-index".into(),
         format!("--compile-commands-dir={}", cdb_dir.display()),
         format!("-j={jobs}"),
@@ -475,7 +497,11 @@ fn clangd_args(cdb_dir: &Path) -> Vec<String> {
         "--header-insertion=never".into(),
         "--limit-references=0".into(),
         "--log=error".into(),
-    ]
+    ];
+    if pch {
+        args.push(PCH_FLAG.into());
+    }
+    args
 }
 
 impl Clangd {
@@ -495,6 +521,10 @@ impl Clangd {
         };
         clangd.spawn_process()?;
         Ok(clangd)
+    }
+
+    pub fn binary(&self) -> &ClangdBinary {
+        &self.inner.binary
     }
 
     pub fn stop(&self) {
@@ -715,7 +745,7 @@ impl Clangd {
         self.inner.cond.notify_all();
 
         let mut cmd = Command::new(&self.inner.binary.path);
-        cmd.args(clangd_args(&cdb_dir))
+        cmd.args(clangd_args(&cdb_dir, self.inner.binary.pch))
             .current_dir(&self.inner.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2012,8 +2042,10 @@ mod tests {
 
     #[test]
     fn clangd_args_keep_index_out_of_project() {
-        let args = clangd_args(Path::new("/cache/clangd/gs-1234"));
+        let args = clangd_args(Path::new("/cache/clangd/gs-1234"), false);
         assert!(args.contains(&"--background-index".to_string()));
+        assert!(!args.contains(&PCH_FLAG.to_string()));
+        assert!(clangd_args(Path::new("/c"), true).contains(&PCH_FLAG.to_string()));
         assert!(args.contains(&"--compile-commands-dir=/cache/clangd/gs-1234".to_string()));
         assert!(args.contains(&"--limit-references=0".to_string()));
     }
@@ -2048,6 +2080,7 @@ mod tests {
                 solution: Some(&sln),
                 vs: vs.as_ref(),
                 settings: &settings,
+                pch_clangd: None,
             },
             tmp.path().join("work"),
         )
@@ -2369,16 +2402,19 @@ mod tests {
                 solution: sln.as_ref(),
                 vs: vs.as_ref(),
                 settings: &BuildSettings::default(),
+                pch_clangd: (binary.pch && std::env::var_os("IDE_PERF_NO_PCH").is_none())
+                    .then_some(binary.path.as_path()),
             },
             work.path().join("cdb"),
         )
         .unwrap();
         println!(
-            "clangd {}, 컴파일 명령 {:?} 파일 {}개 (못 뽑은 프로젝트 {}), {:.1}초",
+            "clangd {}, 컴파일 명령 {:?} 파일 {}개 (못 뽑은 프로젝트 {}), PCH {}개, {:.1}초",
             binary.version,
             cdb.source,
             cdb.file_count,
             cdb.failed_projects.len(),
+            cdb.pch_count,
             t.elapsed().as_secs_f64()
         );
 

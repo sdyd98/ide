@@ -2590,6 +2590,7 @@ impl Workbench {
                         solution: solution.as_ref(),
                         vs: vs.as_ref(),
                         settings: &build_settings,
+                        pch_clangd: binary.pch.then_some(binary.path.as_path()),
                     };
                     let cdb = match compdb::generate(&req) {
                         Ok(report) => report,
@@ -2851,11 +2852,13 @@ impl Workbench {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let binary = clangd.binary();
                     let req = CdbRequest {
                         root: &root,
                         solution: solution.as_ref(),
                         vs: vs.as_ref(),
                         settings: &build_settings,
+                        pch_clangd: binary.pch.then_some(binary.path.as_path()),
                     };
                     let cdb = compdb::generate(&req)?;
                     clangd.restart(cdb.clone());

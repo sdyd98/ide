@@ -5,3 +5,4 @@ fixtures/** -text
 *.png binary
 # 샘플 프로젝트도 바이트 그대로 둔다 (CP949, BOM, CRLF 파일이 들어 있음).
 samples/** -text
+*.bat text eol=crlf
