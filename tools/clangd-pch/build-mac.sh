@@ -11,7 +11,14 @@ if [ ! -d src ]; then
   curl -fsSL -o llvm-src.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-$VERSION/llvm-project-$VERSION.src.tar.xz"
   tar -xf llvm-src.tar.xz
   mv "llvm-project-$VERSION.src" src
+  rm -f applied.patch
+fi
+if ! cmp -s "$HERE/clangd-pch.patch" applied.patch; then
+  if [ -f applied.patch ]; then
+    (cd src && git apply -R "$WORK/applied.patch")
+  fi
   (cd src && git apply "$HERE/clangd-pch.patch")
+  cp "$HERE/clangd-pch.patch" applied.patch
 fi
 cmake -G Ninja -S src/llvm -B build \
   -DCMAKE_BUILD_TYPE=Release \

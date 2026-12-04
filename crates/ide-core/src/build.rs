@@ -144,13 +144,22 @@ pub fn required_toolsets(root: &Path, solution: &Solution) -> Vec<String> {
         .projects
         .iter()
         .filter(|p| p.loaded)
-        .filter_map(|p| crate::text::load(&root.join(&p.path)).ok())
-        .flat_map(|d| element_values(&d.text, "PlatformToolset"))
-        .filter(|v| !v.is_empty() && !v.contains("$("))
+        .flat_map(|p| project_toolsets(&root.join(&p.path)))
         .collect();
     found.sort();
     found.dedup();
     found
+}
+
+pub(crate) fn project_toolsets(project: &Path) -> Vec<String> {
+    crate::text::load(project)
+        .map(|d| {
+            element_values(&d.text, "PlatformToolset")
+                .into_iter()
+                .filter(|v| !v.is_empty() && !v.contains("$("))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn missing_toolsets(required: &[String], vs: &VsInstall) -> Vec<String> {
