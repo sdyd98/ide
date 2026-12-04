@@ -1532,10 +1532,11 @@ impl Workbench {
                         let nodes = sln.tree();
                         let missing = project_tree::collect_missing_solution_files(&root, &sln);
                         let req_toolsets = build::required_toolsets(&root, &sln);
-                        Some((sln, nodes, missing, req_toolsets))
+                        let vs_config = solution::last_vs_configuration(&root, &sln);
+                        Some((sln, nodes, missing, req_toolsets, vs_config))
                     });
                     if let Some(index) = &symbol_index {
-                        index.set_solution(sln_bundle.as_ref().map(|(sln, _, _, _)| sln));
+                        index.set_solution(sln_bundle.as_ref().map(|(sln, _, _, _, _)| sln));
                     }
                     (branch, settings, solutions, target_sln, sln_bundle)
                 })
@@ -1555,7 +1556,7 @@ impl Workbench {
                 wb.build_panel.update(cx, |panel, cx| {
                     panel.set_toolset_override(saved_toolset, cx);
                 });
-                if let Some((sln, nodes, missing, req_toolsets)) = sln_bundle {
+                if let Some((sln, nodes, missing, req_toolsets, vs_config)) = sln_bundle {
                     wb.required_toolsets = req_toolsets;
                     if initial_load
                         && let Some(cfg) = saved_config
@@ -1568,12 +1569,15 @@ impl Workbench {
                         .as_ref()
                         .is_none_or(|cur| !sln.configurations.contains(cur))
                     {
-                        wb.selected_configuration = sln
-                            .configurations
-                            .iter()
-                            .find(|c| c.eq_ignore_ascii_case("Release|x64"))
-                            .or_else(|| sln.configurations.first())
-                            .cloned();
+                        wb.selected_configuration = vs_config
+                            .filter(|c| sln.configurations.contains(c))
+                            .or_else(|| {
+                                sln.configurations
+                                    .iter()
+                                    .find(|c| c.eq_ignore_ascii_case("Release|x64"))
+                                    .or_else(|| sln.configurations.first())
+                                    .cloned()
+                            });
                     }
                     if wb
                         .selected_run_target

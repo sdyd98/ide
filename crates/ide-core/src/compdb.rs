@@ -512,28 +512,35 @@ fn split_configuration(configuration: &str) -> (String, String) {
     (c.to_string(), p.to_string())
 }
 
-fn intellisense_toolset(
+fn intellisense_toolsets(
     root: &Path,
-    solution: &Solution,
     vs: &VsInstall,
     settings: &BuildSettings,
-) -> Option<String> {
-    if let Some(t) = &settings.toolset_override {
-        return Some(t.clone());
-    }
-    let required = crate::build::required_toolsets(root, solution);
-    if crate::build::missing_toolsets(&required, vs).is_empty() {
-        return None;
-    }
-    vs.toolsets
+    projects: &[&SolutionProject],
+) -> Vec<Option<String>> {
+    let needs: Vec<bool> = projects
         .iter()
-        .filter_map(|t| {
-            t.strip_prefix('v')
-                .and_then(|n| n.parse::<u32>().ok())
-                .map(|n| (n, t))
+        .map(|p| {
+            let own = crate::build::project_toolsets(&root.join(&p.path));
+            !crate::build::missing_toolsets(&own, vs).is_empty()
         })
-        .max()
-        .map(|(_, t)| t.clone())
+        .collect();
+    let replacement = settings.toolset_override.clone().or_else(|| {
+        vs.toolsets
+            .iter()
+            .filter_map(|t| {
+                t.strip_prefix('v')
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .map(|n| (n, t))
+            })
+            .max()
+            .map(|(_, t)| t.clone())
+    });
+    let everywhere = settings.toolset_override.is_some() && !needs.contains(&true);
+    needs
+        .into_iter()
+        .map(|need| replacement.clone().filter(|_| need || everywhere))
+        .collect()
 }
 
 fn intellisense_command(
@@ -587,18 +594,20 @@ fn from_msbuild(
     settings: &BuildSettings,
     configuration: &str,
 ) -> (Vec<Entry>, Vec<(String, String)>) {
-    let toolset = intellisense_toolset(root, solution, vs, settings);
     let projects: Vec<&SolutionProject> = solution
         .projects
         .iter()
         .filter(|p| p.loaded && is_vcxproj(&p.path))
         .collect();
+    let toolsets = intellisense_toolsets(root, vs, settings, &projects);
+    let jobs: Vec<(&SolutionProject, Option<String>)> =
+        projects.iter().copied().zip(toolsets).collect();
     let results: Vec<(String, io::Result<String>, PathBuf)> = std::thread::scope(|s| {
         let mut out = Vec::new();
-        for chunk in projects.chunks(4) {
+        for chunk in jobs.chunks(4) {
             let handles: Vec<_> = chunk
                 .iter()
-                .map(|p| {
+                .map(|(p, toolset)| {
                     let args = intellisense_command(
                         vs,
                         root,
@@ -1564,6 +1573,56 @@ mod tests {
         assert!(changed_files(with, plain).is_empty());
         let other = br#"[{"directory":"/w","file":"/w/a.cpp","arguments":["clang++","-DY","-c","/w/a.cpp"]}]"#;
         assert_eq!(changed_files(with, other), vec!["a.cpp"]);
+    }
+
+    #[test]
+    fn overrides_toolset_only_for_projects_missing_theirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = |name: &str, toolset: &str| {
+            std::fs::write(
+                tmp.path().join(format!("{name}.vcxproj")),
+                format!("<Project><PropertyGroup><PlatformToolset>{toolset}</PlatformToolset></PropertyGroup></Project>"),
+            )
+            .unwrap();
+            SolutionProject {
+                name: name.into(),
+                path: PathBuf::from(format!("{name}.vcxproj")),
+                solution_folder: Vec::new(),
+                items: Vec::new(),
+                loaded: true,
+                configuration_map: Vec::new(),
+            }
+        };
+        let protocol = project("Protocol", "v142");
+        let server = project("Server", "v141");
+        let vs = VsInstall {
+            name: "VS".into(),
+            version: "17.0".into(),
+            path: PathBuf::new(),
+            msbuild: PathBuf::new(),
+            toolsets: vec!["v142".into(), "v143".into()],
+            prerelease: false,
+        };
+        let projects = [&protocol, &server];
+        let auto = intellisense_toolsets(tmp.path(), &vs, &BuildSettings::default(), &projects);
+        assert_eq!(auto, vec![None, Some("v143".to_string())]);
+
+        let chosen = BuildSettings {
+            toolset_override: Some("v142".into()),
+            ..BuildSettings::default()
+        };
+        let picked = intellisense_toolsets(tmp.path(), &vs, &chosen, &projects);
+        assert_eq!(picked, vec![None, Some("v142".to_string())]);
+
+        let only_installed = [&protocol];
+        assert_eq!(
+            intellisense_toolsets(tmp.path(), &vs, &BuildSettings::default(), &only_installed),
+            vec![None]
+        );
+        assert_eq!(
+            intellisense_toolsets(tmp.path(), &vs, &chosen, &only_installed),
+            vec![Some("v142".to_string())]
+        );
     }
 
     #[test]

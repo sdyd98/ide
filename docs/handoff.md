@@ -4,6 +4,28 @@
 
 ---
 
+## 2026-12-04 · Claude · 첫 색인이 느린 원인 목록대로 고치기 (`index-speed-fixes`)
+
+사용자가 붙인 원인 목록을 보고 "목록 보고 고치자". 기본 구성은 카드로 "VS가 마지막에 쓴 구성". 결정은 `decisions.md`, clangd 쪽 자세한 것은 `docs/clangd-pch.md`.
+
+### 한 일
+- 기본 구성: `solution::last_vs_configuration`이 `.vs/<솔루션>/v*/.suo`(가장 최근 것)를 `cfb`로 열어 `ActiveCfg` 뒤에 나오는 솔루션 구성을 찾는다. 설정에 저장한 구성이 없을 때만 쓰고, 못 찾으면 전처럼 Release|x64 → 첫 구성.
+- 툴셋: 컴파일 명령 뽑을 때 `/p:PlatformToolset`을 그 툴셋이 설치되지 않은 프로젝트에만 준다. 모든 프로젝트 툴셋이 있으면 사용자가 정한 툴셋만 전체에 준다. 빌드(`build.rs`)는 아직 솔루션 전체에 준다.
+- 첫 색인: 디스크 색인이 없으면 `-j`를 모든 코어로, 고친 clangd면 `--background-index-priority=normal`. Windows에서는 `SetProcessInformation(ProcessPowerThrottling)`으로 clangd 전원 조절을 끄고 색인이 끝나면 되돌린다.
+- clangd 패치: 우선순위 전달(원래 버그), 배경 색인 오류 한도 없앰, `--emit-pch`에서 경고 끔(`/WX`). Windows 빌드는 rpmalloc. 빌드 스크립트가 바뀐 패치를 다시 적용한다.
+- 이 Mac의 고친 clangd를 새 패치로 다시 빌드해 설치했다.
+
+### 확인한 것
+- macOS: fmt·clippy·전체 테스트, 실제 PCH 만들기 시험.
+- macOS 시험(`docs/clangd-pch.md` "잰 것"): 오류 30개 뒤 스마트 포인터 거친 참조가 Apple clangd는 빠지고 고친 clangd는 나옴. `-Werror` + 경고 있는 pch.h도 PCH를 만든다.
+- `.suo` 읽기는 `cfb`로 만든 시험 파일로만 확인했다.
+
+### 확인 못 한 것
+- winbox 연결이 끊겨 Windows 검사(fmt·clippy·테스트)를 못 했다. Windows 전용 코드(전원 조절 FFI)는 컴파일도 확인 못 했다. 사용자가 "지금 합치고 올리기"를 골라 Windows 확인 없이 `main`에 합치고 올렸다. winbox가 붙으면 이것부터 확인한다.
+- 진짜 Visual Studio `.suo`에서 `ActiveCfg`를 읽는지. Rider만 쓰는 경우는 `.suo`가 없을 수 있다(그러면 전처럼 Release|x64).
+- Windows clangd를 rpmalloc으로 다시 빌드하고 사용자 프로젝트로 재는 것. winbox 빌드 폴더는 이 기능 전에 만들어서, 먼저 지난 패치(`git show c4af5b7:tools/clangd-pch/clangd-pch.patch`)를 빌드 폴더의 `applied.patch`로 둔다.
+- 붙인 목록의 IDE 쪽 1·2번은 목록에 없어서 손대지 않았다.
+
 ## 2026-12-04 · Claude · 첫 줄 include가 같은 파일끼리 색인용 PCH (`auto-pch`)
 
 사용자가 고름: "넓히기" (`decisions.md`).

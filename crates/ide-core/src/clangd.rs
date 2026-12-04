@@ -101,6 +101,7 @@ fn probe(path: &Path) -> Option<ClangdBinary> {
 }
 
 pub const PCH_FLAG: &str = "--background-index-pch";
+const PRIORITY_FLAG: &str = "--background-index-priority=";
 
 fn supports_pch(path: &Path) -> bool {
     let mut cmd = Command::new(path);
@@ -331,6 +332,7 @@ struct Inner {
 
 struct State {
     cdb_dir: PathBuf,
+    boosted: bool,
     proc: Option<Proc>,
     generation: u64,
     ready: bool,
@@ -405,6 +407,7 @@ impl State {
     fn new(cdb_dir: PathBuf) -> State {
         State {
             cdb_dir,
+            boosted: false,
             proc: None,
             generation: 0,
             ready: false,
@@ -484,11 +487,14 @@ fn first_cdb_file(cdb_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-fn clangd_args(cdb_dir: &Path, pch: bool) -> Vec<String> {
-    let jobs = std::thread::available_parallelism()
-        .map(|n| n.get() / 2)
-        .unwrap_or(2)
-        .max(2);
+fn first_index(cdb_dir: &Path) -> bool {
+    std::fs::read_dir(cdb_dir.join(".cache").join("clangd").join("index"))
+        .map_or(true, |mut d| d.next().is_none())
+}
+
+fn clangd_args(cdb_dir: &Path, pch: bool, first: bool) -> Vec<String> {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs = if first { cores } else { (cores / 2).max(2) };
     let mut args: Vec<String> = vec![
         "--background-index".into(),
         format!("--compile-commands-dir={}", cdb_dir.display()),
@@ -500,9 +506,50 @@ fn clangd_args(cdb_dir: &Path, pch: bool) -> Vec<String> {
     ];
     if pch {
         args.push(PCH_FLAG.into());
+        if first {
+            args.push(format!("{PRIORITY_FLAG}normal"));
+        }
     }
     args
 }
+
+#[cfg(windows)]
+fn set_power_throttling(child: &Child, allowed: bool) {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct ThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetProcessInformation(
+            process: *mut std::ffi::c_void,
+            class: i32,
+            info: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 1;
+    let state = ThrottlingState {
+        version: 1,
+        control_mask: if allowed { 0 } else { EXECUTION_SPEED },
+        state_mask: 0,
+    };
+    unsafe {
+        SetProcessInformation(
+            child.as_raw_handle(),
+            PROCESS_POWER_THROTTLING,
+            (&state as *const ThrottlingState).cast(),
+            std::mem::size_of::<ThrottlingState>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn set_power_throttling(_child: &Child, _allowed: bool) {}
 
 impl Clangd {
     pub fn start(
@@ -744,14 +791,18 @@ impl Clangd {
         };
         self.inner.cond.notify_all();
 
+        let first = first_index(&cdb_dir);
         let mut cmd = Command::new(&self.inner.binary.path);
-        cmd.args(clangd_args(&cdb_dir, self.inner.binary.pch))
+        cmd.args(clangd_args(&cdb_dir, self.inner.binary.pch, first))
             .current_dir(&self.inner.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::build::hide_window(&mut cmd);
         let mut child = cmd.spawn()?;
+        if first {
+            set_power_throttling(&child, false);
+        }
         let mut stdin = child
             .stdin
             .take()
@@ -801,6 +852,7 @@ impl Clangd {
                 child: Arc::new(Mutex::new(child)),
                 stderr_tail,
             });
+            st.boosted = first;
         }
 
         let weak = Arc::downgrade(&self.inner);
@@ -1079,6 +1131,11 @@ impl Clangd {
             Some("end") => {
                 st.progress = None;
                 st.indexed = true;
+                if std::mem::take(&mut st.boosted)
+                    && let Some(proc) = &st.proc
+                {
+                    set_power_throttling(&lock(&proc.child), true);
+                }
                 events.push(ClangdEvent::Indexed);
             }
             _ => {}
@@ -2042,12 +2099,38 @@ mod tests {
 
     #[test]
     fn clangd_args_keep_index_out_of_project() {
-        let args = clangd_args(Path::new("/cache/clangd/gs-1234"), false);
+        let args = clangd_args(Path::new("/cache/clangd/gs-1234"), false, false);
         assert!(args.contains(&"--background-index".to_string()));
         assert!(!args.contains(&PCH_FLAG.to_string()));
-        assert!(clangd_args(Path::new("/c"), true).contains(&PCH_FLAG.to_string()));
+        assert!(clangd_args(Path::new("/c"), true, false).contains(&PCH_FLAG.to_string()));
         assert!(args.contains(&"--compile-commands-dir=/cache/clangd/gs-1234".to_string()));
         assert!(args.contains(&"--limit-references=0".to_string()));
+    }
+
+    #[test]
+    fn first_index_uses_all_cores_at_normal_priority() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(first_index(tmp.path()));
+        let index = tmp.path().join(".cache/clangd/index");
+        std::fs::create_dir_all(&index).unwrap();
+        assert!(first_index(tmp.path()));
+        std::fs::write(index.join("a.cpp.idx"), b"x").unwrap();
+        assert!(!first_index(tmp.path()));
+
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let jobs = |args: &[String]| {
+            args.iter()
+                .find_map(|a| a.strip_prefix("-j=")?.parse::<usize>().ok())
+                .unwrap()
+        };
+        let priority = format!("{PRIORITY_FLAG}normal");
+        let first = clangd_args(tmp.path(), true, true);
+        assert_eq!(jobs(&first), cores);
+        assert!(first.contains(&priority));
+        let later = clangd_args(tmp.path(), true, false);
+        assert_eq!(jobs(&later), (cores / 2).max(2));
+        assert!(!later.contains(&priority));
+        assert!(!clangd_args(tmp.path(), false, true).contains(&priority));
     }
 
     use crate::build::BuildSettings;

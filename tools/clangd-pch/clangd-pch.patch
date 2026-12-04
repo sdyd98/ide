@@ -1,5 +1,17 @@
+diff --git a/clang-tools-extra/clangd/ClangdServer.cpp b/clang-tools-extra/clangd/ClangdServer.cpp
+index 37eb82116..3239e39e8 100644
+--- a/clang-tools-extra/clangd/ClangdServer.cpp
++++ b/clang-tools-extra/clangd/ClangdServer.cpp
+@@ -255,6 +255,7 @@ ClangdServer::ClangdServer(const GlobalCompilationDatabase &CDB,
+   if (Opts.BackgroundIndex) {
+     BackgroundIndex::Options BGOpts;
+     BGOpts.ThreadPoolSize = std::max(Opts.AsyncThreadsCount, 1u);
++    BGOpts.IndexingPriority = Opts.BackgroundIndexPriority;
+     BGOpts.OnProgress = [Callbacks](BackgroundQueue::Stats S) {
+       if (Callbacks)
+         Callbacks->onBackgroundIndexProgress(S);
 diff --git a/clang-tools-extra/clangd/Compiler.cpp b/clang-tools-extra/clangd/Compiler.cpp
-index 4644cd75c..f31807b26 100644
+index 4644cd75c..807e300fe 100644
 --- a/clang-tools-extra/clangd/Compiler.cpp
 +++ b/clang-tools-extra/clangd/Compiler.cpp
 @@ -7,12 +7,18 @@
@@ -21,7 +33,7 @@ index 4644cd75c..f31807b26 100644
  #include "llvm/ADT/StringRef.h"
  
  namespace clang {
-@@ -123,10 +129,67 @@ buildCompilerInvocation(const ParseInputs &Inputs, clang::DiagnosticConsumer &D,
+@@ -123,10 +129,69 @@ buildCompilerInvocation(const ParseInputs &Inputs, clang::DiagnosticConsumer &D,
    CI->getLangOpts().CommentOpts.ParseAllComments = true;
    CI->getLangOpts().RetainCommentsFromSystemHeaders = true;
  
@@ -74,6 +86,8 @@ index 4644cd75c..f31807b26 100644
 +  DO.OutputFile = (Output + ".d").str();
 +  DO.Targets = {Output.str()};
 +  DO.IncludeSystemHeaders = true;
++  CI->getDiagnosticOpts().IgnoreWarnings = true;
++  CI->getDiagnosticOpts().ErrorLimit = 0;
 +  auto Clang = std::make_unique<CompilerInstance>(std::move(CI));
 +  Clang->createVirtualFileSystem(TFS.view(Directory), &Printer);
 +  Clang->createDiagnostics(&Printer, false);
@@ -217,6 +231,19 @@ index 448e91120..fcdf003f9 100644
  } // namespace clangd
  } // namespace clang
  
+diff --git a/clang-tools-extra/clangd/index/IndexAction.cpp b/clang-tools-extra/clangd/index/IndexAction.cpp
+index 489c61f1f..5e446fddc 100644
+--- a/clang-tools-extra/clangd/index/IndexAction.cpp
++++ b/clang-tools-extra/clangd/index/IndexAction.cpp
+@@ -172,6 +172,8 @@ public:
+     // Avoids some analyses too. Set in two places as we're late to the party.
+     CI.getDiagnosticOpts().IgnoreWarnings = true;
+     CI.getDiagnostics().setIgnoreAllWarnings(true);
++    CI.getDiagnosticOpts().ErrorLimit = 0;
++    CI.getDiagnostics().setErrorLimit(0);
+     // Instruct the parser to ask our ASTConsumer if it should skip function
+     // bodies. The ASTConsumer will take care of skipping only functions inside
+     // the files that we have already processed.
 diff --git a/clang-tools-extra/clangd/tool/ClangdMain.cpp b/clang-tools-extra/clangd/tool/ClangdMain.cpp
 index 13fe4d391..ff4ff5ca2 100644
 --- a/clang-tools-extra/clangd/tool/ClangdMain.cpp
