@@ -4,7 +4,7 @@
 
 ---
 
-## 2026-12-04 · Claude · 첫 색인이 느린 원인 목록대로 고치기 (`index-speed-fixes`, 합치지 않음)
+## 2026-12-04 · Claude · 첫 색인이 느린 원인 목록대로 고치기 (`index-speed-fixes`)
 
 사용자가 붙인 원인 목록을 보고 "목록 보고 고치자". 기본 구성은 카드로 "VS가 마지막에 쓴 구성". 결정은 `decisions.md`, clangd 쪽 자세한 것은 `docs/clangd-pch.md`.
 
@@ -21,7 +21,7 @@
 - `.suo` 읽기는 `cfb`로 만든 시험 파일로만 확인했다.
 
 ### 확인 못 한 것
-- winbox 연결이 끊겨 Windows 검사(fmt·clippy·테스트)를 못 했다. Windows 전용 코드(전원 조절 FFI)는 컴파일도 확인 못 했다.
+- winbox 연결이 끊겨 Windows 검사(fmt·clippy·테스트)를 못 했다. Windows 전용 코드(전원 조절 FFI)는 컴파일도 확인 못 했다. 사용자가 "지금 합치고 올리기"를 골라 Windows 확인 없이 `main`에 합치고 올렸다. winbox가 붙으면 이것부터 확인한다.
 - 진짜 Visual Studio `.suo`에서 `ActiveCfg`를 읽는지. Rider만 쓰는 경우는 `.suo`가 없을 수 있다(그러면 전처럼 Release|x64).
 - Windows clangd를 rpmalloc으로 다시 빌드하고 사용자 프로젝트로 재는 것. winbox 빌드 폴더는 이 기능 전에 만들어서, 먼저 지난 패치(`git show c4af5b7:tools/clangd-pch/clangd-pch.patch`)를 빌드 폴더의 `applied.patch`로 둔다.
 - 붙인 목록의 IDE 쪽 1·2번은 목록에 없어서 손대지 않았다.
