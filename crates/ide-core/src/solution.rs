@@ -109,6 +109,57 @@ pub fn find_solutions(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+pub fn last_vs_configuration(root: &Path, solution: &Solution) -> Option<String> {
+    use std::io::Read;
+    let sln = root.join(&solution.path);
+    let dir = sln.parent()?.join(".vs").join(sln.file_stem()?);
+    let suo = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(".suo"))
+        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+        .max()?
+        .1;
+    let mut file = cfb::open(&suo).ok()?;
+    let mut streams: Vec<PathBuf> = file
+        .walk()
+        .filter(|e| e.is_stream())
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    streams.sort_by_key(|p| !p.ends_with("SolutionConfiguration"));
+    streams.into_iter().find_map(|path| {
+        let mut bytes = Vec::new();
+        file.open_stream(&path).ok()?.read_to_end(&mut bytes).ok()?;
+        active_configuration(&bytes, &solution.configurations)
+    })
+}
+
+fn active_configuration(stream: &[u8], configurations: &[String]) -> Option<String> {
+    const KEY: &str = "activecfg";
+    (0..2)
+        .filter_map(|shift| {
+            let units: Vec<u16> = stream
+                .get(shift..)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let text = String::from_utf16_lossy(&units).to_ascii_lowercase();
+            let rest = &text[text.find(KEY)? + KEY.len()..];
+            configurations
+                .iter()
+                .filter_map(|c| {
+                    let at = rest.find(&c.to_ascii_lowercase())?;
+                    Some((at, std::cmp::Reverse(c.len()), c))
+                })
+                .min()
+                .map(|(at, _, c)| (at, c.clone()))
+        })
+        .min()
+        .map(|(_, c)| c)
+}
+
 pub fn load(root: &Path, sln: &Path) -> io::Result<Solution> {
     let mut cases = CaseResolver::new(root);
     let sln_rel = cases.resolve(&normalize(sln));
@@ -880,6 +931,63 @@ fn climb_limit(sln_dir: &Path, home: Option<&Path>) -> usize {
 
 #[cfg(test)]
 mod tests {
+
+    fn suo_stream(units: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in units.split('\u{0}') {
+            out.extend(part.encode_utf16().flat_map(u16::to_le_bytes));
+            out.extend([0x08, 0x00, 0x20, 0x00, 0x00, 0x00]);
+        }
+        out
+    }
+
+    #[test]
+    fn reads_last_visual_studio_configuration() {
+        let configs: Vec<String> = ["Debug|x64", "Release|x64", "UnityRelease|x64"]
+            .map(String::from)
+            .to_vec();
+        let stream =
+            suo_stream("MultiStartupProj=\u{0}Release|x64;ActiveCfg=\u{0}UnityRelease|x64;");
+        assert_eq!(
+            active_configuration(&stream, &configs).as_deref(),
+            Some("UnityRelease|x64")
+        );
+        let mut odd = vec![0u8];
+        odd.extend(&stream);
+        assert_eq!(
+            active_configuration(&odd, &configs).as_deref(),
+            Some("UnityRelease|x64")
+        );
+        assert_eq!(
+            active_configuration(&suo_stream("ActiveCfg=\u{0}Ship|x64;"), &configs),
+            None
+        );
+        assert_eq!(active_configuration(&[], &configs), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let solution = Solution {
+            path: PathBuf::from("Trunk.sln"),
+            name: "Trunk".into(),
+            projects: Vec::new(),
+            configurations: configs.clone(),
+        };
+        assert_eq!(last_vs_configuration(tmp.path(), &solution), None);
+        let dir = tmp.path().join(".vs/Trunk/v17");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut suo = cfb::create(dir.join(".suo")).unwrap();
+        let mut other = suo.create_stream("/DebuggerWatches").unwrap();
+        std::io::Write::write_all(&mut other, &suo_stream("ActiveCfg=\u{0}Debug|x64;")).unwrap();
+        drop(other);
+        let mut config = suo.create_stream("/SolutionConfiguration").unwrap();
+        std::io::Write::write_all(&mut config, &stream).unwrap();
+        drop(config);
+        suo.flush().unwrap();
+        drop(suo);
+        assert_eq!(
+            last_vs_configuration(tmp.path(), &solution).as_deref(),
+            Some("UnityRelease|x64")
+        );
+    }
     use super::*;
 
     fn sample_root() -> PathBuf {
