@@ -4,6 +4,22 @@
 
 ---
 
+## 2026-12-05 · Claude · winbox에서 못 했던 확인 (`windows-check`)
+
+사용자: "윗박스 켜졌다고 그쪽에 테스트 못 했던 거 테스트 돌리라고 전해". winbox에는 다른 에이전트 세션이 없어서 직접 했다.
+
+### 확인한 것
+- `main`(f1bccd0) Windows fmt·clippy·전체 테스트 통과. 전원 조절 FFI도 컴파일됨.
+- `tools\clangd-pch\build-windows.bat`로 winbox clangd를 다시 빌드·설치(빌드 폴더 `%USERPROFILE%\clangd-pch`, 지난 패치를 `applied.patch`로 둔 뒤). 바뀐 패치를 되돌리고 새로 적용하는 흐름이 동작했다. rpmalloc 켜서 전체를 다시 빌드했다.
+- 새 clangd로 실제 PCH 만들기 시험 통과.
+- 사용자 프로젝트 복사본: PCH 2개(GameServer 첫 줄 include PCH 포함), 첫 색인 31.3·29.9초(전 43~48초), PCH 없이 46.1초(전 70~72초), 참조 53줄 모두 같음. 자세한 것은 `docs/clangd-pch.md`.
+- 진짜 Visual Studio 2019 `.suo`(winbox의 다른 C# 솔루션)에서 `last_vs_configuration`이 `Debug|Any CPU`를 읽었고, 파일 안 `ActiveCfg` 값과 같았다.
+
+### 확인 못 한 것
+- Windows 실제 창(상태 줄, 최소화했을 때 E코어로 몰리는지)은 보지 않았다.
+- 고침마다 따로 잰 효과(우선순위, rpmalloc, 코어 수)는 나누어 재지 않았다.
+- LLVM 빌드 중 MSVC 경고 C4651(LLVM 자체 PCH와 rpmalloc 정의가 다름)이 많이 나온다. 빌드와 시험에는 문제가 없었다.
+
 ## 2026-12-04 · Claude · 첫 색인이 느린 원인 목록대로 고치기 (`index-speed-fixes`)
 
 사용자가 붙인 원인 목록을 보고 "목록 보고 고치자". 기본 구성은 카드로 "VS가 마지막에 쓴 구성". 결정은 `decisions.md`, clangd 쪽 자세한 것은 `docs/clangd-pch.md`.

@@ -39,7 +39,12 @@
   - 참조 찾기 40개 대상: 시험 답 53줄 모두 같음, 놓침·더 나옴 0 (PCH 있을 때와 없을 때 같음).
   - 다시 열기(디스크 색인): 둘 다 약 0.7초.
   - 직접 빌드한 첫 실행 한 번은 298초가 나왔다. 같은 조건으로 다시 재면 70초 안팎이라 일시적인 것으로 본다 (새 실행 파일 첫 검사 등).
-- GameServer 파일 대부분도 첫 줄에서 ServerCore의 pch.h를 include하지만 프로젝트 설정이 PCH를 쓰지 않는다 → 위 "첫 줄 include" 규칙으로 색인용 PCH를 쓰게 했다 (`auto-pch`, Windows 측정은 아직).
+- GameServer 파일 대부분도 첫 줄에서 ServerCore의 pch.h를 include하지만 프로젝트 설정이 PCH를 쓰지 않는다 → 위 "첫 줄 include" 규칙으로 색인용 PCH를 쓰게 했다 (`auto-pch`).
+- 2026-12-05 winbox, 같은 복사본, 원인 목록 고침 뒤(패치 갱신 + rpmalloc + 첫 색인 모든 코어·보통 우선순위 + 첫 줄 include PCH):
+  - PCH 2개(ServerCore, GameServer). 첫 색인 31.3·29.9초 (고치기 전 PCH 43~48초), PCH 만들기 5.5~6.3초.
+  - PCH 없이(같은 새 clangd) 46.1초 (고치기 전 70~72초).
+  - 참조 찾기 40개 대상: 시험 답 53줄 모두 같음, 놓침·더 나옴 0.
+  - 고침마다 따로 재지는 않았다.
 - macOS 시험 솔루션(82개 파일)에서 PCH 설정을 지우고 열면 80개 파일이 색인용 PCH를 쓰고 색인 조각 수는 PCH 설정이 있을 때와 같다(995개).
 
 - 오류 한도 확인(macOS 시험): 오류 30개짜리 파일 뒤에 `std::shared_ptr<S> p; p->Target()`를 둔 묶음 파일. Apple clangd는 `Target` 참조 4개 중 3개(스마트 포인터 거친 것 빠짐), 고친 clangd는 4개. 오류가 없으면 Apple clangd도 4개.
