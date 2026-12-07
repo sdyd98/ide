@@ -38,6 +38,14 @@ impl ClangdPhase {
             ClangdPhase::Disabled | ClangdPhase::MissingBinary | ClangdPhase::Failed(_)
         )
     }
+
+    pub fn unavailable_message(&self) -> &'static str {
+        if self.is_off_clickable() || *self == ClangdPhase::NoProject {
+            "정밀 탐색이 꺼져 있어요"
+        } else {
+            "정밀 탐색이 준비되면 보여요"
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,6 +351,32 @@ mod tests {
             stale_index: Vec::new(),
             pch_count: 2,
             unchanged: false,
+        }
+    }
+
+    #[test]
+    fn unavailable_message_says_off_only_when_clangd_will_not_come() {
+        let off = "정밀 탐색이 꺼져 있어요";
+        let later = "정밀 탐색이 준비되면 보여요";
+        for phase in [
+            ClangdPhase::NoProject,
+            ClangdPhase::Disabled,
+            ClangdPhase::MissingBinary,
+            ClangdPhase::Failed("x".into()),
+        ] {
+            assert_eq!(phase.unavailable_message(), off, "{phase:?}");
+        }
+        for phase in [
+            ClangdPhase::Downloading {
+                downloaded: 1,
+                total: 2,
+            },
+            ClangdPhase::Starting,
+            ClangdPhase::Indexing { done: 1, total: 2 },
+            ClangdPhase::Ready,
+            ClangdPhase::Restarting,
+        ] {
+            assert_eq!(phase.unavailable_message(), later, "{phase:?}");
         }
     }
 

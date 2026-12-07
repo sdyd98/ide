@@ -127,6 +127,7 @@ pub struct FindPanel {
     usages: Option<Usages>,
     calls: Option<Calls>,
     status_message: Option<String>,
+    waiting_for_clangd: bool,
     result_scope: UsageScope,
     library_mentions: usize,
     collapsed_groups: HashSet<String>,
@@ -149,6 +150,7 @@ impl FindPanel {
             usages: None,
             calls: None,
             status_message: None,
+            waiting_for_clangd: false,
             result_scope: UsageScope::Project,
             library_mentions: 0,
             collapsed_groups: default_collapsed_groups(),
@@ -203,6 +205,7 @@ impl FindPanel {
         self.usages = None;
         self.calls = None;
         self.status_message = None;
+        self.waiting_for_clangd = false;
         self.result_scope = UsageScope::Project;
         self.library_mentions = 0;
         self.collapsed_groups = default_collapsed_groups();
@@ -229,6 +232,7 @@ impl FindPanel {
             self.usages = None;
         }
         self.status_message = None;
+        self.waiting_for_clangd = false;
         cx.notify();
     }
 
@@ -246,6 +250,7 @@ impl FindPanel {
         self.mode = mode;
         self.loading_name = None;
         self.status_message = None;
+        self.waiting_for_clangd = false;
         self.current_target = Some(usages.target.clone());
         if query_pos.is_some() {
             self.current_query_pos = query_pos;
@@ -276,6 +281,7 @@ impl FindPanel {
         };
         self.loading_name = None;
         self.status_message = None;
+        self.waiting_for_clangd = false;
         self.clangd_checking = false;
         self.is_exact = true;
         self.current_target = Some(calls.target.clone());
@@ -319,8 +325,33 @@ impl FindPanel {
         self.usages = None;
         self.calls = None;
         self.status_message = Some(message.into());
+        self.waiting_for_clangd = false;
         self.selected_key = None;
         cx.notify();
+    }
+
+    pub fn set_waiting_for_clangd(
+        &mut self,
+        target: Symbol,
+        query_pos: (PathBuf, u32, u32),
+        mode: FindViewMode,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_status_message(Some(target), Some(query_pos), mode, message, cx);
+        self.waiting_for_clangd = true;
+    }
+
+    pub fn take_clangd_retry(&mut self) -> Option<(Symbol, (PathBuf, u32, u32))> {
+        if !std::mem::take(&mut self.waiting_for_clangd) {
+            return None;
+        }
+        let target = self.current_target.clone()?;
+        let query_pos = self
+            .current_query_pos
+            .clone()
+            .unwrap_or_else(|| (target.path.clone(), target.line, target.col));
+        Some((target, query_pos))
     }
 
     fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -335,6 +366,7 @@ impl FindPanel {
             return;
         }
         self.mode = mode;
+        self.waiting_for_clangd = false;
         let target = self.current_target.clone();
         let query_pos = self.current_query_pos.clone();
         cx.emit(FindPanelEvent::ModeChanged {
@@ -1226,7 +1258,7 @@ mod tests {
     use ide_core::clangd::{CallDir, CallEdge, Calls};
     use ide_core::symbols::{Symbol, SymbolKind, Usage, UsageKind};
 
-    use super::{calls_result_count, group_incoming_calls, group_usages};
+    use super::{FindPanel, calls_result_count, group_incoming_calls, group_usages};
 
     fn mk_usage(
         path: &str,
@@ -1339,6 +1371,35 @@ mod tests {
         assert_eq!(g.callers[1].1.len(), 1);
         assert_eq!(g.callers[2].0, "PacketHandler::OnLogin");
         assert_eq!(g.callers[2].1.len(), 2);
+    }
+
+    #[test]
+    fn retries_waiting_search_once_with_its_target() {
+        let sym = Symbol {
+            name: "Update".into(),
+            scope: Some("Player".into()),
+            kind: SymbolKind::Method,
+            path: PathBuf::from("src/Player.cpp"),
+            line: 10,
+            col: 4,
+            end_line: 20,
+            is_definition: true,
+            from_macro: false,
+        };
+        let mut panel = FindPanel::new();
+        panel.current_target = Some(sym.clone());
+        assert!(panel.take_clangd_retry().is_none());
+
+        panel.waiting_for_clangd = true;
+        let (target, pos) = panel.take_clangd_retry().expect("기다리던 찾기");
+        assert_eq!(target, sym);
+        assert_eq!(pos, (PathBuf::from("src/Player.cpp"), 10, 4));
+        assert!(panel.take_clangd_retry().is_none());
+
+        panel.waiting_for_clangd = true;
+        panel.current_query_pos = Some((PathBuf::from("src/Main.cpp"), 3, 7));
+        let (_, pos) = panel.take_clangd_retry().expect("기다리던 찾기");
+        assert_eq!(pos, (PathBuf::from("src/Main.cpp"), 3, 7));
     }
 
     #[test]

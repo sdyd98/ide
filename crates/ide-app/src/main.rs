@@ -2785,9 +2785,11 @@ impl Workbench {
                             return false;
                         }
                         let mut missing_changed = false;
+                        let mut can_answer = false;
                         for ev in batch {
                             match ev {
                                 ClangdEvent::Ready => {
+                                    can_answer = true;
                                     if matches!(
                                         wb.clangd_phase,
                                         ClangdPhase::Starting | ClangdPhase::Restarting
@@ -2799,6 +2801,7 @@ impl Workbench {
                                     wb.clangd_phase = ClangdPhase::Indexing { done, total };
                                 }
                                 ClangdEvent::Indexed => {
+                                    can_answer = true;
                                     wb.clangd_phase = ClangdPhase::Ready;
                                     if let Some(at) = wb.project_installed_at.take() {
                                         eprintln!(
@@ -2830,6 +2833,9 @@ impl Workbench {
                         }
                         if missing_changed {
                             wb.sync_missing_includes_to_editor(cx);
+                        }
+                        if can_answer && wb.clangd_phase.is_active() {
+                            wb.retry_find_waiting_for_clangd(cx);
                         }
                         cx.notify();
                         true
@@ -4486,6 +4492,139 @@ impl Workbench {
         .detach();
     }
 
+    fn run_outgoing_calls(
+        &mut self,
+        target: Symbol,
+        resolved_qpos: (PathBuf, u32, u32),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.symbol_index.clone() else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        let scope = self.find_panel.read(cx).usage_scope();
+        self.flush_clangd_sync_for_path(&resolved_qpos.0, cx);
+        let active_clangd = self
+            .clangd
+            .as_ref()
+            .filter(|_| self.clangd_phase.is_active())
+            .cloned();
+        self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
+        let panel_gen = self.find_panel_generation;
+        let Some(clangd) = active_clangd else {
+            let message = self.clangd_phase.unavailable_message();
+            self.find_panel.update(cx, |p, cx| {
+                p.set_waiting_for_clangd(
+                    target,
+                    resolved_qpos,
+                    FindViewMode::OutgoingCalls,
+                    message,
+                    cx,
+                );
+            });
+            cx.notify();
+            return;
+        };
+
+        self.find_panel.update(cx, |p, cx| {
+            p.set_loading(
+                target.clone(),
+                Some(resolved_qpos.clone()),
+                FindViewMode::OutgoingCalls,
+                true,
+                cx,
+            );
+        });
+        cx.notify();
+
+        let (q_path, q_line, q_col) = resolved_qpos.clone();
+        let qpos_for_ui = resolved_qpos;
+        let clangd_for_bg = clangd.clone();
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    clangd_for_bg.calls(
+                        &index,
+                        &q_path,
+                        q_line,
+                        q_col,
+                        CallDir::Outgoing,
+                        scope,
+                        Duration::from_secs(15),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen || wb.find_panel_generation != panel_gen {
+                    return;
+                }
+                match res {
+                    Ok(Some(calls)) => {
+                        eprintln!(
+                            "[ide] clangd 부르는 대상 완료: {} ({}개 함수, {}ms)",
+                            calls.target.qualified_name(),
+                            calls.edges.len(),
+                            started.elapsed().as_millis()
+                        );
+                        let prefetch = top_prefetch_paths_from_calls(&calls, 4);
+                        if !prefetch.is_empty() {
+                            clangd.prefetch(&prefetch);
+                        }
+                        wb.find_panel.update(cx, |p, cx| {
+                            p.set_calls_result(calls, Some(qpos_for_ui), scope, cx);
+                        });
+                    }
+                    Ok(None) => {
+                        wb.find_panel.update(cx, |p, cx| {
+                            p.set_status_message(
+                                Some(target),
+                                Some(qpos_for_ui),
+                                FindViewMode::OutgoingCalls,
+                                "함수가 아니거나 부르는 대상이 없어요",
+                                cx,
+                            );
+                        });
+                    }
+                    Err(AskError::NotReady | AskError::Stopped) => {
+                        let message = wb.clangd_phase.unavailable_message();
+                        wb.find_panel.update(cx, |p, cx| {
+                            p.set_waiting_for_clangd(
+                                target,
+                                qpos_for_ui,
+                                FindViewMode::OutgoingCalls,
+                                message,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(AskError::Timeout | AskError::Failed(_)) => {
+                        wb.find_panel.update(cx, |p, cx| {
+                            p.set_status_message(
+                                Some(target),
+                                Some(qpos_for_ui),
+                                FindViewMode::OutgoingCalls,
+                                "부르는 대상을 시간 안에 가져오지 못했어요",
+                                cx,
+                            );
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_find_waiting_for_clangd(&mut self, cx: &mut Context<Self>) {
+        let Some((target, query_pos)) = self.find_panel.update(cx, |p, _| p.take_clangd_retry())
+        else {
+            return;
+        };
+        self.run_outgoing_calls(target, query_pos, cx);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_usages_for_symbol(
         &mut self,
@@ -4503,6 +4642,11 @@ impl Workbench {
         let target_name = target.qualified_name();
         let resolved_qpos =
             query_pos.unwrap_or_else(|| (target.path.clone(), target.line, target.col));
+        if follow_up == UsageFollowUp::OutgoingCalls {
+            self.bottom = Some(BottomTool::Find);
+            self.run_outgoing_calls(target, resolved_qpos, cx);
+            return;
+        }
         let scope = match follow_up {
             UsageFollowUp::FindPanelUsages
             | UsageFollowUp::IncomingCalls
@@ -4516,116 +4660,6 @@ impl Workbench {
             .as_ref()
             .filter(|_| self.clangd_phase.is_active())
             .cloned();
-
-        if follow_up == UsageFollowUp::OutgoingCalls {
-            self.find_panel_generation = self.find_panel_generation.wrapping_add(1);
-            let panel_gen = self.find_panel_generation;
-            self.bottom = Some(BottomTool::Find);
-            let Some(clangd) = active_clangd else {
-                self.find_panel.update(cx, |p, cx| {
-                    p.set_status_message(
-                        Some(target),
-                        Some(resolved_qpos),
-                        FindViewMode::OutgoingCalls,
-                        "정밀 탐색이 준비되면 보여요",
-                        cx,
-                    );
-                });
-                cx.notify();
-                return;
-            };
-
-            self.find_panel.update(cx, |p, cx| {
-                p.set_loading(
-                    target.clone(),
-                    Some(resolved_qpos.clone()),
-                    FindViewMode::OutgoingCalls,
-                    true,
-                    cx,
-                );
-            });
-            cx.notify();
-
-            let (q_path, q_line, q_col) = resolved_qpos.clone();
-            let qpos_for_ui = resolved_qpos;
-            let clangd_for_bg = clangd.clone();
-            let started = Instant::now();
-            cx.spawn(async move |this, cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move {
-                        clangd_for_bg.calls(
-                            &index,
-                            &q_path,
-                            q_line,
-                            q_col,
-                            CallDir::Outgoing,
-                            scope,
-                            Duration::from_secs(15),
-                        )
-                    })
-                    .await;
-                let _ = this.update(cx, |wb, cx| {
-                    if wb.project_generation != project_gen || wb.find_panel_generation != panel_gen
-                    {
-                        return;
-                    }
-                    match res {
-                        Ok(Some(calls)) => {
-                            eprintln!(
-                                "[ide] clangd 부르는 대상 완료: {} ({}개 함수, {}ms)",
-                                calls.target.qualified_name(),
-                                calls.edges.len(),
-                                started.elapsed().as_millis()
-                            );
-                            let prefetch = top_prefetch_paths_from_calls(&calls, 4);
-                            if !prefetch.is_empty() {
-                                clangd.prefetch(&prefetch);
-                            }
-                            wb.find_panel.update(cx, |p, cx| {
-                                p.set_calls_result(calls, Some(qpos_for_ui), scope, cx);
-                            });
-                        }
-                        Ok(None) => {
-                            wb.find_panel.update(cx, |p, cx| {
-                                p.set_status_message(
-                                    Some(target),
-                                    Some(qpos_for_ui),
-                                    FindViewMode::OutgoingCalls,
-                                    "함수가 아니거나 부르는 대상이 없어요",
-                                    cx,
-                                );
-                            });
-                        }
-                        Err(AskError::NotReady | AskError::Stopped) => {
-                            wb.find_panel.update(cx, |p, cx| {
-                                p.set_status_message(
-                                    Some(target),
-                                    Some(qpos_for_ui),
-                                    FindViewMode::OutgoingCalls,
-                                    "정밀 탐색이 준비되면 보여요",
-                                    cx,
-                                );
-                            });
-                        }
-                        Err(AskError::Timeout | AskError::Failed(_)) => {
-                            wb.find_panel.update(cx, |p, cx| {
-                                p.set_status_message(
-                                    Some(target),
-                                    Some(qpos_for_ui),
-                                    FindViewMode::OutgoingCalls,
-                                    "부르는 대상을 시간 안에 가져오지 못했어요",
-                                    cx,
-                                );
-                            });
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
 
         let (req_gen, origin_nav, notice_gen) = match follow_up {
             UsageFollowUp::FindPanelUsages => {
@@ -7437,6 +7471,7 @@ impl Workbench {
             })
             .when_some(clangd_view, |d, view| {
                 let tip = view.tooltip.clone();
+                let popover_open = self.clangd_popover_open;
                 let icon = if view.spinning {
                     IconName::LoaderCircle
                 } else if view.color == SUCCESS {
@@ -7454,7 +7489,9 @@ impl Workbench {
                     .items_center()
                     .gap_1()
                     .text_color(rgb(view.color))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .when(!popover_open, |s| {
+                        s.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
                     .when(view.clickable, |s| {
                         s.cursor_pointer()
                             .hover(|h| h.bg(hover_overlay()))
