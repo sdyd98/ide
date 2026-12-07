@@ -2616,6 +2616,35 @@ impl Workbench {
                         ),
                         None => eprintln!("[ide] 측정: 스크롤 프레임을 재지 못했어요"),
                     }
+                    clock.borrow_mut().start_recording();
+                    perf::Step::Typing {
+                        typed: 0,
+                        took_ms: Vec::new(),
+                    }
+                } else {
+                    perf::Step::Scrolling { ticks: ticks + 1 }
+                }
+            }
+            perf::Step::Typing { typed, mut took_ms } => {
+                if typed < perf::TYPED_CHARS {
+                    let started = Instant::now();
+                    self.editor
+                        .update(cx, |e, cx| e.type_into_active_file("x", window, cx));
+                    took_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                    perf::Step::Typing {
+                        typed: typed + 1,
+                        took_ms,
+                    }
+                } else {
+                    let frames = clock.borrow_mut().stop_recording();
+                    if let (Some(e), Some(f)) =
+                        (perf::frame_stats(&took_ms), perf::frame_stats(&frames))
+                    {
+                        eprintln!(
+                            "[ide] 측정: 글자 입력 {}번 · 입력 처리 중간 {:.2}ms · p99 {:.2}ms · 최대 {:.2}ms · 프레임 p99 {:.2}ms · 최대 {:.2}ms",
+                            e.count, e.p50, e.p99, e.max, f.p99, f.max
+                        );
+                    }
                     if edit {
                         self.perf_write_probe(cx);
                         perf::Step::Editing {
@@ -2625,8 +2654,6 @@ impl Workbench {
                     } else {
                         perf::Step::Finishing { ticks: 0 }
                     }
-                } else {
-                    perf::Step::Scrolling { ticks: ticks + 1 }
                 }
             }
             perf::Step::Editing { written, ticks } => {
@@ -9254,6 +9281,7 @@ fn main() {
             theme::load_embedded_fonts(cx);
             theme::apply(cx);
             syntax::register_cpp();
+            editor_folding::prepare_highlighter("cpp");
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

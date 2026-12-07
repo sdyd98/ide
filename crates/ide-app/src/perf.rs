@@ -7,6 +7,7 @@ pub const ENV: &str = "IDE_PERF_RUN";
 pub const SCROLL_FRAMES: usize = 600;
 pub const SCROLL_STEP_PX: f64 = 48.0;
 pub const SETTLE_TICKS: u32 = 60;
+pub const TYPED_CHARS: usize = 120;
 pub const PROBE_FILE: &str = "ide_perf_probe.cpp";
 
 #[derive(Debug, Default)]
@@ -90,6 +91,10 @@ pub enum Step {
     },
     Scrolling {
         ticks: u32,
+    },
+    Typing {
+        typed: usize,
+        took_ms: Vec<f64>,
     },
     Editing {
         written: Option<Instant>,

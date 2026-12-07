@@ -298,6 +298,20 @@ impl EditorWorkspace {
             .map(|t| t.path.as_path())
     }
 
+    pub fn type_into_active_file(&self, text: &str, window: &mut Window, cx: &mut App) -> bool {
+        let Some(tab) = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)
+        else {
+            return false;
+        };
+        let text = text.to_string();
+        tab.editor
+            .update(cx, |state, cx| state.insert(text, window, cx));
+        true
+    }
+
     pub fn scroll_active_file_down(&self, px_down: f64, cx: &mut App) -> bool {
         let Some(tab) = self
             .active

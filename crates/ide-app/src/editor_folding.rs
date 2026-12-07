@@ -1,13 +1,52 @@
+use std::cell::{Cell, RefCell};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use gpui_kit::base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit as BaseInputEdit, InputHighlighter,
     InputHighlighterFactory, Rope, RopeExt as _,
 };
 use gpui_kit::component::highlighter::{LanguageRegistry, SyntaxHighlighter};
-use gpui_kit::{Context, HighlightStyle, SharedString, Window};
+use gpui_kit::{Context, HighlightStyle, SharedString, Task, Window};
 use tree_sitter::{InputEdit, Point};
+
+const BACKGROUND_PARSE_BYTES: usize = 256 * 1024;
+const EDIT_PARSE_BUDGET: Duration = Duration::from_millis(2);
+const EDIT_PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
+
+static SPARE_HIGHLIGHTERS: Mutex<Vec<(String, SyntaxHighlighter)>> = Mutex::new(Vec::new());
+
+fn has_spare_highlighter(language: &str) -> bool {
+    SPARE_HIGHLIGHTERS
+        .lock()
+        .is_ok_and(|spare| spare.iter().any(|(lang, _)| lang == language))
+}
+
+pub fn prepare_highlighter(language: &str) {
+    if has_spare_highlighter(language) {
+        return;
+    }
+    let language = language.to_string();
+    std::thread::spawn(move || {
+        let built = SyntaxHighlighter::new(&language);
+        if let Ok(mut spare) = SPARE_HIGHLIGHTERS.lock()
+            && !spare.iter().any(|(lang, _)| *lang == language)
+        {
+            spare.push((language, built));
+        }
+    });
+}
+
+fn take_highlighter(language: &str) -> SyntaxHighlighter {
+    let spare = SPARE_HIGHLIGHTERS.lock().ok().and_then(|mut spare| {
+        let ix = spare.iter().position(|(lang, _)| lang == language)?;
+        Some(spare.swap_remove(ix).1)
+    });
+    prepare_highlighter(language);
+    spare.unwrap_or_else(|| SyntaxHighlighter::new(language))
+}
 
 pub fn editor_highlighter_factory() -> InputHighlighterFactory {
     Rc::new(|language| {
@@ -59,25 +98,66 @@ pub fn is_include_line(trimmed: &str) -> bool {
         || after.starts_with('"')
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncludeRow {
+    Include,
+    Filler,
+    Other,
+}
+
+fn include_row(text: &Rope, row: usize) -> IncludeRow {
+    let line = text.slice_line(row).to_string();
+    let trimmed = line.trim();
+    if is_include_line(trimmed) {
+        IncludeRow::Include
+    } else if trimmed.is_empty() || trimmed.starts_with("//") {
+        IncludeRow::Filler
+    } else {
+        IncludeRow::Other
+    }
+}
+
 fn find_include_fold_ranges_rope(text: &Rope) -> Vec<FoldRange> {
+    include_fold_ranges_in_rows(text, 0, text.lines_len())
+}
+
+fn include_fold_ranges_near(text: &Rope, start_row: usize, end_row: usize) -> Vec<FoldRange> {
+    let line_count = text.lines_len();
+    if line_count == 0 {
+        return Vec::new();
+    }
+    let mut first = start_row.min(line_count - 1);
+    while first > 0 && include_row(text, first - 1) != IncludeRow::Other {
+        first -= 1;
+    }
+    let mut last = end_row.min(line_count - 1);
+    while last + 1 < line_count && include_row(text, last + 1) != IncludeRow::Other {
+        last += 1;
+    }
+    include_fold_ranges_in_rows(text, first, last + 1)
+}
+
+fn include_fold_ranges_in_rows(text: &Rope, first: usize, end_excl: usize) -> Vec<FoldRange> {
     let mut groups = Vec::new();
     let mut group_start: Option<usize> = None;
     let mut last_include: usize = 0;
-    let line_count = text.lines_len();
 
-    for row in 0..line_count {
-        let line = text.slice_line(row).to_string();
-        let trimmed = line.trim();
-        if is_include_line(trimmed) {
-            if group_start.is_none() {
-                group_start = Some(row);
+    for row in first..end_excl {
+        match include_row(text, row) {
+            IncludeRow::Include => {
+                if group_start.is_none() {
+                    group_start = Some(row);
+                }
+                last_include = row;
             }
-            last_include = row;
-        } else if group_start.is_some() && (trimmed.is_empty() || trimmed.starts_with("//")) {
-        } else if let Some(start) = group_start.take()
-            && last_include > start
-        {
-            groups.push(FoldRange::new(start, last_include + 1));
+            IncludeRow::Filler if group_start.is_some() => {}
+            _ => {
+                if let Some(start) = group_start.take()
+                    && last_include > start
+                {
+                    groups.push(FoldRange::new(start, last_include + 1));
+                }
+            }
         }
     }
     if let Some(start) = group_start
@@ -88,24 +168,85 @@ fn find_include_fold_ranges_rope(text: &Rope) -> Vec<FoldRange> {
     groups
 }
 
-struct IdeInputHighlighter {
-    inner: SyntaxHighlighter,
+fn fold_ranges_with_tree(
+    tree: Option<&tree_sitter::Tree>,
+    text: &Rope,
     is_cpp_like: bool,
+) -> Vec<FoldRange> {
+    let mut ranges = if is_cpp_like {
+        find_include_fold_ranges_rope(text)
+    } else {
+        Vec::new()
+    };
+    if let Some(tree) = tree {
+        ranges.extend(extract_fold_ranges_in_rows(tree, text, 0..=usize::MAX));
+    }
+    ranges.sort_by_key(|r| r.start_line);
+    ranges.dedup_by_key(|r| r.start_line);
+    ranges
+}
+
+struct IdeInputHighlighter {
+    language: String,
+    inner: Rc<RefCell<SyntaxHighlighter>>,
+    is_cpp_like: bool,
+    parse_pending: Rc<Cell<bool>>,
+    parse_task: Option<Task<()>>,
 }
 
 impl IdeInputHighlighter {
     fn new(language: &str) -> Self {
-        let is_cpp_like = matches!(language, "cpp" | "c" | "c++");
         Self {
-            inner: SyntaxHighlighter::new(language),
-            is_cpp_like,
+            language: language.to_string(),
+            inner: Rc::new(RefCell::new(take_highlighter(language))),
+            is_cpp_like: matches!(language, "cpp" | "c" | "c++"),
+            parse_pending: Rc::new(Cell::new(false)),
+            parse_task: None,
         }
+    }
+
+    fn parse_in_background(
+        &mut self,
+        text: &Rope,
+        wait: Duration,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        self.parse_pending.set(true);
+        let language = self.language.clone();
+        let is_cpp_like = self.is_cpp_like;
+        let inner = self.inner.clone();
+        let pending = self.parse_pending.clone();
+        let text = text.clone();
+        self.parse_task = Some(cx.spawn_in(window, async move |editor, cx| {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            let parsed_text = text.clone();
+            let (parsed, folds) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut parsed = take_highlighter(&language);
+                    parsed.update(None, &text, None);
+                    let folds = fold_ranges_with_tree(parsed.tree(), &text, is_cpp_like);
+                    (parsed, folds)
+                })
+                .await;
+            if *inner.borrow().text() != parsed_text {
+                return;
+            }
+            *inner.borrow_mut() = parsed;
+            pending.set(false);
+            let _ = editor.update(cx, |state, cx| {
+                state.apply_highlighter_fold_candidates(folds, cx);
+            });
+        }));
     }
 }
 
 impl InputHighlighter for IdeInputHighlighter {
     fn language(&self) -> SharedString {
-        self.inner.language().clone()
+        self.inner.borrow().language().clone()
     }
 
     fn update(
@@ -113,10 +254,36 @@ impl InputHighlighter for IdeInputHighlighter {
         edit: Option<BaseInputEdit>,
         text: &Rope,
         _folding: bool,
-        _window: &mut Window,
-        _cx: &mut Context<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
     ) {
-        self.inner.update(edit.map(to_tree_sitter_edit), text, None);
+        let edit = edit.map(to_tree_sitter_edit);
+        let has_tree = self.inner.borrow().tree().is_some();
+        let whole = edit.is_none() || self.parse_pending.get() || !has_tree;
+        if text.len() <= BACKGROUND_PARSE_BYTES {
+            self.parse_task = None;
+            self.parse_pending.set(false);
+            let edit = if whole { None } else { edit };
+            self.inner.borrow_mut().update(edit, text, None);
+            return;
+        }
+        if !whole
+            && self
+                .inner
+                .borrow_mut()
+                .update(edit, text, Some(EDIT_PARSE_BUDGET))
+        {
+            return;
+        }
+        if whole {
+            self.inner.borrow_mut().edit_tree(edit, text);
+        }
+        let wait = if has_tree && edit.is_some() {
+            EDIT_PARSE_DEBOUNCE
+        } else {
+            Duration::ZERO
+        };
+        self.parse_in_background(text, wait, window, cx);
     }
 
     fn styles(
@@ -124,21 +291,11 @@ impl InputHighlighter for IdeInputHighlighter {
         range: &Range<usize>,
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        self.inner.styles(range, resolver)
+        self.inner.borrow().styles(range, resolver)
     }
 
     fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
-        let mut ranges = if self.is_cpp_like {
-            find_include_fold_ranges_rope(text)
-        } else {
-            Vec::new()
-        };
-        if let Some(tree) = self.inner.tree() {
-            ranges.extend(extract_fold_ranges_in_rows(tree, text, 0..=usize::MAX));
-        }
-        ranges.sort_by_key(|r| r.start_line);
-        ranges.dedup_by_key(|r| r.start_line);
-        ranges
+        fold_ranges_with_tree(self.inner.borrow().tree(), text, self.is_cpp_like)
     }
 
     fn fold_ranges_for_edit(&self, range: Range<usize>, text: &Rope) -> Vec<FoldRange> {
@@ -146,13 +303,13 @@ impl InputHighlighter for IdeInputHighlighter {
         let end_row = text.offset_to_point(range.end.min(text.len())).row;
         let mut ranges = Vec::new();
         if self.is_cpp_like {
-            for inc in find_include_fold_ranges_rope(text) {
+            for inc in include_fold_ranges_near(text, start_row, end_row) {
                 if inc.start_line <= end_row + 1 && inc.end_line + 1 >= start_row {
                     ranges.push(inc);
                 }
             }
         }
-        if let Some(tree) = self.inner.tree() {
+        if let Some(tree) = self.inner.borrow().tree() {
             ranges.extend(extract_fold_ranges_in_rows(tree, text, start_row..=end_row));
         }
         ranges.sort_by_key(|r| r.start_line);
@@ -246,7 +403,9 @@ fn has_code_after(rest: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::find_include_groups;
+    use gpui_kit::base::input::Rope;
+
+    use super::{find_include_fold_ranges_rope, find_include_groups, include_fold_ranges_near};
 
     #[test]
     fn groups_consecutive_includes_for_folding() {
@@ -266,5 +425,39 @@ class Session {};
 
         let with_ifdef = "#include <a>\n#include <b>\n#ifdef _WIN32\n#include <windows.h>\n#include <winsock2.h>\n#endif\n";
         assert_eq!(find_include_groups(with_ifdef), vec![(0, 2), (3, 5)]);
+    }
+
+    #[test]
+    fn include_groups_near_an_edit_match_the_whole_file_scan() {
+        let src = "#pragma once\n\n#include <a>\n\n// 주석\n#include <b>\n#include <c>\nint x;\n#include <d>\n#include <e>\n\n#ifdef W\n#include <f>\n#endif\nint y;\n#include <g>\n#include <h>";
+        let rope = Rope::from(src);
+        let whole = find_include_fold_ranges_rope(&rope);
+        assert_eq!(
+            whole
+                .iter()
+                .map(|r| (r.start_line, r.end_line))
+                .collect::<Vec<_>>(),
+            vec![(2, 7), (8, 10), (15, 17)]
+        );
+        let as_pairs = |ranges: Vec<_>| -> Vec<(usize, usize)> {
+            ranges
+                .iter()
+                .map(|r: &gpui_kit::base::input::FoldRange| (r.start_line, r.end_line))
+                .collect()
+        };
+        let whole = as_pairs(whole);
+        let lines = src.lines().count();
+        for start in 0..lines {
+            for end in start..lines {
+                let near = as_pairs(include_fold_ranges_near(&rope, start, end));
+                for group in &near {
+                    assert!(whole.contains(group), "rows {start}..={end}: {group:?}");
+                }
+                for group in whole.iter().filter(|(s, e)| *s <= end && *e > start) {
+                    assert!(near.contains(group), "rows {start}..={end}: {group:?}");
+                }
+            }
+        }
+        assert!(include_fold_ranges_near(&Rope::from(""), 0, 0).is_empty());
     }
 }
