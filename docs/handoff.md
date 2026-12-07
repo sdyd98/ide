@@ -6,7 +6,7 @@
 
 ## 2026-12-08 · Claude · 속도 실측과 느린 곳 고치기 (`perf-run`)
 
-사용자가 고름: 개선 후보 "속도 실측". winbox가 꺼져 있어 Mac에서 샘플 프로젝트의 큰 파일로 먼저 쟀다. 키 입력으로 창을 조작하지 않으려고 IDE가 스스로 재는 측정 모드를 넣었다. 자세한 숫자와 쓰는 법은 `docs/perf.md`.
+사용자가 고름: 개선 후보 "속도 실측". 처음엔 winbox가 꺼져 있어 Mac에서 샘플 프로젝트의 큰 파일로 먼저 쟀고, winbox 주소가 바뀐 것을 찾아(Mac 네트워크가 바뀜) 사용자 프로젝트 복사본으로도 쟀다. 키 입력으로 창을 조작하지 않으려고 IDE가 스스로 재는 측정 모드를 넣었다. 자세한 숫자와 쓰는 법은 `docs/perf.md`.
 
 ### 한 일
 - 측정 모드 `IDE_PERF_RUN=1|edit` (`ide-app/src/perf.rs`): 가장 큰 C/C++ 파일 열기, 스크롤 프레임 600개, 글자 120번 넣기, (edit) 시험 파일 저장 → 변경 목록. 프레임 시간은 `Workbench::render` 시작부터 맨 마지막 자식 `canvas`를 그린 때까지.
@@ -14,17 +14,22 @@
   - `editor_folding::IdeInputHighlighter`가 전체 구문 분석을 화면 스레드에서 시간 제한 없이 돌렸다(977KB 파일 열기 127ms, 글자 하나 21ms). 라이브러리 기본 강조기처럼 256KB 넘으면 뒤에서 분석해 바꿔 끼우고, 편집은 2ms까지만 화면 스레드에서. 강조 규칙 컴파일(22ms, 작은 파일도 매번)은 미리 하나 만들어 둔다.
   - 편집할 때마다 파일 전체에서 `#include` 묶음을 다시 찾던 것을 편집 줄 주변만 찾게.
   - 변경 목록 갱신이 감시 100ms 뒤 무조건 300ms를 더 기다렸다(저장 → 반영 517ms). 조용하면 바로, 몰리면 300ms 간격(189~205ms).
+- 사용자 프로젝트(Windows)에서 저장 → 변경 목록이 357~423ms였다. Windows는 git 실행 하나에 약 30ms가 든다.
+  - `review::changes`의 git 실행 5번 → 3번: 기준점을 ref 파일(없으면 packed-refs, 그래도 없으면 git)에서 읽고, `diff-tree --raw --numstat` 한 번으로 이름·줄 수를 함께 받는다(`split_raw_and_numstat`).
+  - `watch::DEBOUNCE` 100ms → 50ms. 결과 280~316ms.
 
 ### 확인한 것
-- macOS: fmt·clippy·전체 테스트. 새 시험 `summarizes_frame_times`, `records_only_while_recording`, `picks_largest_cpp_file`, `review_refresh_runs_at_once_after_quiet_and_waits_out_the_gap_otherwise`, `include_groups_near_an_edit_match_the_whole_file_scan`.
+- macOS: fmt·clippy·전체 테스트. 새 시험 `summarizes_frame_times`, `records_only_while_recording`, `picks_largest_cpp_file`, `review_refresh_runs_at_once_after_quiet_and_waits_out_the_gap_otherwise`, `include_groups_near_an_edit_match_the_whole_file_scan`, `splits_combined_raw_and_numstat_output`, `reads_baseline_after_refs_are_packed`.
+- winbox(`perf-run` `63ed8d5`, main의 `msbuild-conditions` 포함): fmt·clippy·전체 테스트·고친 clangd PCH 시험 통과. 그 뒤 고친 git·감시 변경은 측정 빌드로만 돌렸다(아래 다음 할 일).
+- winbox 사용자 프로젝트 복사본(측정 모드, guictl로 띄움, 키 입력 없음): 숫자는 `docs/perf.md`. 시험 파일은 지워졌고 복사본의 git 상태는 측정 전과 같다.
 - macOS 실제 창(release, 측정 모드, 창 화면만 찍음): 977KB 파일을 연 직후 색이 입혀져 있음, 맨 앞에 글자를 넣은 직후엔 새 글자 색이 없다가 0.6초 뒤 입혀짐. 끈 뒤 `ide` 안 남음, 시험 파일 지워짐.
 
 ### 확인 못 한 것
-- winbox(Windows)에서 검사와 측정: 연결이 안 됨. 사용자 프로젝트 복사본 `mmosvr.sln`으로 재야 한다(가장 큰 실제 파일, 큰 저장소의 변경 목록 계산 시간, Windows 프레임).
+- 저장 → 변경 목록은 목표(300ms) 언저리다. 더 줄이려면 감시가 알려 준 파일만 `git add`하는 방식이 필요하다(`docs/perf.md`).
 - 256KB 넘는 파일에서 다시 불러오기(밖에서 바뀜)는 새 분석이 끝날 때까지(150ms 기다림 + 분석) 옛 색을 쓴다. 눈으로는 아직 안 봤다.
 
 ### 다음 할 일
-- winbox가 켜지면: `msbuild-conditions`·`perf-run`의 Windows 검사(`pr-check.cmd`), 그리고 `IDE_PERF_RUN=1`로 사용자 프로젝트 복사본 측정(`edit`는 복사본이라도 루트에 파일을 쓰니 필요할 때만).
+- 합치기 전에 winbox에서 `perf-run` 마지막 커밋으로 `pr-check.cmd` 한 번 더.
 
 ## 2026-12-07 · Claude · 프로젝트 파일 조건의 and/or 판정 (`msbuild-conditions`)
 
