@@ -20,7 +20,7 @@
 
 ### 확인한 것
 - macOS: fmt·clippy·전체 테스트. 새 시험 `summarizes_frame_times`, `records_only_while_recording`, `picks_largest_cpp_file`, `review_refresh_runs_at_once_after_quiet_and_waits_out_the_gap_otherwise`, `include_groups_near_an_edit_match_the_whole_file_scan`, `splits_combined_raw_and_numstat_output`, `reads_baseline_after_refs_are_packed`.
-- winbox(`perf-run` `63ed8d5`, main의 `msbuild-conditions` 포함): fmt·clippy·전체 테스트·고친 clangd PCH 시험 통과. 그 뒤 고친 git·감시 변경은 측정 빌드로만 돌렸다(아래 다음 할 일).
+- winbox(`perf-run` `64d4e38`, main의 `msbuild-conditions` 포함): fmt·clippy·전체 테스트·고친 clangd PCH 시험 통과.
 - winbox 사용자 프로젝트 복사본(측정 모드, guictl로 띄움, 키 입력 없음): 숫자는 `docs/perf.md`. 시험 파일은 지워졌고 복사본의 git 상태는 측정 전과 같다.
 - macOS 실제 창(release, 측정 모드, 창 화면만 찍음): 977KB 파일을 연 직후 색이 입혀져 있음, 맨 앞에 글자를 넣은 직후엔 새 글자 색이 없다가 0.6초 뒤 입혀짐. 끈 뒤 `ide` 안 남음, 시험 파일 지워짐.
 
@@ -29,7 +29,7 @@
 - 256KB 넘는 파일에서 다시 불러오기(밖에서 바뀜)는 새 분석이 끝날 때까지(150ms 기다림 + 분석) 옛 색을 쓴다. 눈으로는 아직 안 봤다.
 
 ### 다음 할 일
-- 합치기 전에 winbox에서 `perf-run` 마지막 커밋으로 `pr-check.cmd` 한 번 더.
+- (사용자가 원하면) 저장 → 변경 목록을 더 줄이기: 바뀐 파일만 `git add`, 가끔 전체 훑기.
 
 ## 2026-12-07 · Claude · 프로젝트 파일 조건의 and/or 판정 (`msbuild-conditions`)
 
