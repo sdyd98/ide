@@ -360,10 +360,27 @@ impl ReviewRepo {
         Ok(())
     }
 
+    fn read_ref_without_git(&self, name: &str) -> Option<String> {
+        let is_oid =
+            |t: &str| matches!(t.len(), 40 | 64) && t.bytes().all(|b| b.is_ascii_hexdigit());
+        if let Ok(text) = std::fs::read_to_string(self.inner.git_dir.join(name)) {
+            let oid = text.trim();
+            return is_oid(oid).then(|| oid.to_string());
+        }
+        let packed = std::fs::read_to_string(self.inner.git_dir.join("packed-refs")).ok()?;
+        packed.lines().find_map(|line| {
+            let (oid, refname) = line.split_once(' ')?;
+            (refname == name && is_oid(oid)).then(|| oid.to_string())
+        })
+    }
+
     pub fn baseline(&self) -> Result<Baseline, ReviewError> {
-        let tree = self
-            .read_ref(BASELINE_REF)?
-            .ok_or_else(|| ReviewError::Git("기준점이 없음".into()))?;
+        let tree = match self.read_ref_without_git(BASELINE_REF) {
+            Some(tree) => tree,
+            None => self
+                .read_ref(BASELINE_REF)?
+                .ok_or_else(|| ReviewError::Git("기준점이 없음".into()))?,
+        };
         let created_at = std::fs::read_to_string(self.inner.git_dir.join(BASELINE_TIME_FILE))
             .ok()
             .and_then(|s| {
@@ -398,16 +415,17 @@ impl ReviewRepo {
     }
 
     fn diff_files(&self, base: &str, current: &str) -> Result<Vec<FileChange>, ReviewError> {
-        let names = self.git([
+        let out = self.git([
             "diff-tree",
             "-r",
             "-M",
-            "--name-status",
+            "--raw",
+            "--numstat",
             "-z",
             base,
             current,
         ])?;
-        let stats = self.git(["diff-tree", "-r", "-M", "--numstat", "-z", base, current])?;
+        let (names, stats) = split_raw_and_numstat(&out);
         let mut files = parse_name_status(&names);
         let numbers = parse_numstat(&stats);
         for f in &mut files {
@@ -571,6 +589,41 @@ fn parse_name_status(out: &[u8]) -> Vec<FileChange> {
     files
 }
 
+fn split_raw_and_numstat(out: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut names = Vec::new();
+    let mut stats = Vec::new();
+    let mut fields = out.split(|&b| b == 0);
+    let copy = |into: &mut Vec<u8>, field: &[u8]| {
+        into.extend_from_slice(field);
+        into.push(0);
+    };
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        if field[0] == b':' {
+            let status = field.rsplit(|&b| b == b' ').next().unwrap_or(b"M");
+            let paths = if matches!(status.first(), Some(b'R' | b'C')) {
+                2
+            } else {
+                1
+            };
+            copy(&mut names, status);
+            for path in fields.by_ref().take(paths) {
+                copy(&mut names, path);
+            }
+        } else {
+            copy(&mut stats, field);
+            if field.ends_with(b"\t") {
+                for path in fields.by_ref().take(2) {
+                    copy(&mut stats, path);
+                }
+            }
+        }
+    }
+    (names, stats)
+}
+
 fn parse_numstat(out: &[u8]) -> BTreeMap<PathBuf, (u32, u32, bool)> {
     let mut map = BTreeMap::new();
     let mut fields = out.split(|&b| b == 0);
@@ -684,6 +737,32 @@ pub(crate) mod tests {
         assert_eq!((player.additions, player.deletions), (1, 0));
         let guild = &set.files[1];
         assert_eq!(guild.additions, 2);
+    }
+
+    #[test]
+    fn splits_combined_raw_and_numstat_output() {
+        let out = b":000000 100644 0000 8ba3 A\x00added.txt\x00:100644 100644 bdc9 8835 M\x00bin.dat\x00:100644 100644 04c7 04c7 R100\x00old.txt\x00new name.txt\x001\t0\tadded.txt\x00-\t-\tbin.dat\x000\t0\t\x00old.txt\x00new name.txt\x00";
+        let (names, stats) = split_raw_and_numstat(out);
+        assert_eq!(
+            names,
+            b"A\x00added.txt\x00M\x00bin.dat\x00R100\x00old.txt\x00new name.txt\x00".to_vec()
+        );
+        assert_eq!(
+            stats,
+            b"1\t0\tadded.txt\x00-\t-\tbin.dat\x000\t0\t\x00old.txt\x00new name.txt\x00".to_vec()
+        );
+    }
+
+    #[test]
+    fn reads_baseline_after_refs_are_packed() {
+        let dir = copy_sample();
+        let (project, repo) = open(&dir);
+        let before = repo.baseline().unwrap();
+        std::fs::write(project.root().join("src/new.cpp"), "int x;\n").unwrap();
+        repo.git(["pack-refs", "--all"]).unwrap();
+        assert!(!repo.inner.git_dir.join(BASELINE_REF).exists());
+        assert_eq!(repo.baseline().unwrap().tree, before.tree);
+        assert_eq!(repo.changes().unwrap().files.len(), 1);
     }
 
     #[test]
