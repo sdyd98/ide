@@ -15,6 +15,7 @@ pub enum CdbSource {
     Existing(PathBuf),
     MsBuild,
     Vcxproj,
+    Previous,
 }
 
 impl CdbSource {
@@ -23,6 +24,7 @@ impl CdbSource {
             CdbSource::Existing(_) => "이미 있던 compile_commands.json",
             CdbSource::MsBuild => "Visual Studio",
             CdbSource::Vcxproj => "대략(.vcxproj)",
+            CdbSource::Previous => "지난번 컴파일 명령",
         }
     }
 }
@@ -43,6 +45,7 @@ pub struct CdbReport {
     pub failed_projects: Vec<(String, String)>,
     pub stale_index: Vec<String>,
     pub pch_count: usize,
+    pub unchanged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,7 +215,7 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
         let bytes = std::fs::read(req.root.join(&found))?;
         let entries: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let stale_index = write_file(&dir, &bytes)?;
+        let (unchanged, stale_index) = write_file(&dir, &bytes)?;
         return Ok(CdbReport {
             source: CdbSource::Existing(found),
             dir,
@@ -220,6 +223,7 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
             failed_projects: Vec::new(),
             stale_index,
             pch_count: 0,
+            unchanged,
         });
     }
 
@@ -244,7 +248,7 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
             from_msbuild(req.root, solution, vs, req.settings, &configuration);
         if !entries.is_empty() {
             let pch_count = crate::pch::apply(req.pch_clangd, &dir, &mut entries);
-            let stale_index = write_entries(&dir, &entries)?;
+            let (unchanged, stale_index) = write_entries(&dir, &entries)?;
             return Ok(CdbReport {
                 source: CdbSource::MsBuild,
                 dir,
@@ -252,6 +256,7 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
                 failed_projects: failed,
                 stale_index,
                 pch_count,
+                unchanged,
             });
         }
         failed_first = failed;
@@ -268,7 +273,7 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
         return Err(io::Error::other(why));
     }
     let pch_count = crate::pch::apply(req.pch_clangd, &dir, &mut entries);
-    let stale_index = write_entries(&dir, &entries)?;
+    let (unchanged, stale_index) = write_entries(&dir, &entries)?;
     Ok(CdbReport {
         source: CdbSource::Vcxproj,
         dir,
@@ -276,6 +281,38 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
         failed_projects: failed,
         stale_index,
         pch_count,
+        unchanged,
+    })
+}
+
+pub fn previous(root: &Path, pch_clangd: Option<&Path>) -> Option<CdbReport> {
+    previous_in(root, work_dir(root)?, pch_clangd)
+}
+
+pub(crate) fn previous_in(
+    root: &Path,
+    dir: PathBuf,
+    pch_clangd: Option<&Path>,
+) -> Option<CdbReport> {
+    if find_existing(root).is_some() {
+        return None;
+    }
+    let bytes = std::fs::read(dir.join(FILE_NAME)).ok()?;
+    let file_count = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+        .ok()?
+        .len();
+    if file_count == 0 {
+        return None;
+    }
+    let pch_count = crate::pch::reusable_count(&dir, pch_clangd)?;
+    Some(CdbReport {
+        source: CdbSource::Previous,
+        dir,
+        file_count,
+        failed_projects: Vec::new(),
+        stale_index: Vec::new(),
+        pch_count,
+        unchanged: true,
     })
 }
 
@@ -1103,20 +1140,24 @@ fn from_vcxproj(
     (entries, failed)
 }
 
-fn write_entries(dir: &Path, entries: &[Entry]) -> io::Result<Vec<String>> {
+fn write_entries(dir: &Path, entries: &[Entry]) -> io::Result<(bool, Vec<String>)> {
     let json = serde_json::to_vec_pretty(entries).map_err(io::Error::other)?;
     write_file(dir, &json)
 }
 
-fn write_file(dir: &Path, bytes: &[u8]) -> io::Result<Vec<String>> {
-    let changed = std::fs::read(dir.join(FILE_NAME))
+fn write_file(dir: &Path, bytes: &[u8]) -> io::Result<(bool, Vec<String>)> {
+    let old = std::fs::read(dir.join(FILE_NAME)).ok();
+    if old.as_deref() == Some(bytes) {
+        return Ok((true, Vec::new()));
+    }
+    let changed = old
         .map(|old| changed_files(&old, bytes))
         .unwrap_or_default();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
     tmp.persist(dir.join(FILE_NAME)).map_err(|e| e.error)?;
-    Ok(changed)
+    Ok((false, changed))
 }
 
 fn index_dir(dir: &Path) -> PathBuf {
@@ -1814,6 +1855,9 @@ mod tests {
         let again = generate_into(&req, dir.clone()).unwrap();
         assert_eq!(again.pch_count, 1);
         assert!(again.stale_index.is_empty(), "{:?}", again.stale_index);
+        assert!(again.unchanged);
+        let reused = previous_in(&root, dir.clone(), Some(&clangd)).unwrap();
+        assert_eq!(reused.pch_count, 1);
         assert_eq!(
             std::fs::metadata(&pch[0]).unwrap().modified().unwrap(),
             built
@@ -1824,6 +1868,7 @@ mod tests {
             "#pragma once\n#include <vector>\nstruct PlayerInfo { int id; int hp; };\n",
         )
         .unwrap();
+        assert!(previous_in(&root, dir.clone(), Some(&clangd)).is_none());
         let changed = generate_into(&req, dir.clone()).unwrap();
         assert_eq!(changed.pch_count, 1);
         assert!(std::fs::metadata(&pch[0]).unwrap().modified().unwrap() > built);
@@ -1862,7 +1907,10 @@ mod tests {
             entry("b.cpp", r#""-I/p/inc","#),
             entry("c.cpp", "")
         );
-        assert!(write_file(dir.path(), old.as_bytes()).unwrap().is_empty());
+        assert_eq!(
+            write_file(dir.path(), old.as_bytes()).unwrap(),
+            (false, Vec::new())
+        );
 
         let new = format!(
             "[{},{},{}]",
@@ -1870,7 +1918,8 @@ mod tests {
             entry("b.cpp", r#""-I/p/inc","#),
             entry("c.cpp", "")
         );
-        let stale = write_file(dir.path(), new.as_bytes()).unwrap();
+        let (unchanged, stale) = write_file(dir.path(), new.as_bytes()).unwrap();
+        assert!(!unchanged);
         assert_eq!(stale, ["a.cpp"]);
         assert_eq!(std::fs::read_dir(&index).unwrap().count(), 4);
         assert_eq!(forget_index(dir.path(), &stale), 1);
@@ -1887,7 +1936,76 @@ mod tests {
                 "c.cpp.2222222222222222.idx"
             ]
         );
-        assert!(write_file(dir.path(), new.as_bytes()).unwrap().is_empty());
+        let written = std::fs::metadata(dir.path().join(FILE_NAME))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            write_file(dir.path(), new.as_bytes()).unwrap(),
+            (true, Vec::new())
+        );
+        assert_eq!(
+            std::fs::metadata(dir.path().join(FILE_NAME))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            written
+        );
+    }
+
+    #[test]
+    fn reuses_previous_commands_until_they_change() {
+        let app = tempfile::tempdir().unwrap();
+        let dir = app.path().join("w");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/game-server");
+        let root = crate::project::Project::open(&root)
+            .unwrap()
+            .root()
+            .to_path_buf();
+        assert!(previous_in(&root, dir.clone(), None).is_none());
+
+        let sln = crate::solution::load(&root, Path::new("GameServer.sln")).unwrap();
+        let debug = BuildSettings {
+            configuration: Some("Debug|x64".into()),
+            ..BuildSettings::default()
+        };
+        let req = CdbRequest {
+            root: &root,
+            solution: Some(&sln),
+            vs: None,
+            settings: &debug,
+            pch_clangd: None,
+        };
+        let first = generate_into(&req, dir.clone()).unwrap();
+        assert!(!first.unchanged);
+
+        let reused = previous_in(&root, dir.clone(), None).unwrap();
+        assert_eq!(reused.source, CdbSource::Previous);
+        assert_eq!(reused.file_count, first.file_count);
+        assert_eq!(reused.pch_count, 0);
+        assert!(reused.unchanged && reused.stale_index.is_empty());
+
+        let again = generate_into(&req, dir.clone()).unwrap();
+        assert!(again.unchanged && again.stale_index.is_empty());
+
+        let release = BuildSettings {
+            configuration: Some("Release|x64".into()),
+            ..BuildSettings::default()
+        };
+        let switched = generate_into(
+            &CdbRequest {
+                settings: &release,
+                ..req
+            },
+            dir.clone(),
+        )
+        .unwrap();
+        assert!(!switched.unchanged);
+        assert!(!switched.stale_index.is_empty());
+
+        std::fs::write(dir.join(FILE_NAME), "[]").unwrap();
+        assert!(previous_in(&root, dir.clone(), None).is_none());
     }
 
     #[test]
