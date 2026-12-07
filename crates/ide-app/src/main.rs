@@ -298,6 +298,7 @@ struct Workbench {
     changeset: Option<Arc<ChangeSet>>,
     diff_options: DiffOptions,
     review_refresh_pending: bool,
+    last_review_refresh: Option<Instant>,
     review_jobs: ReviewJobs,
     review_generation: u64,
     _watcher: Option<ProjectWatcher>,
@@ -678,6 +679,7 @@ impl Workbench {
             changeset: None,
             diff_options: default_diff_options(),
             review_refresh_pending: false,
+            last_review_refresh: None,
             review_jobs: ReviewJobs::default(),
             review_generation: 0,
             _watcher: None,
@@ -1779,17 +1781,22 @@ impl Workbench {
         if self.review_refresh_pending || self.project.is_none() {
             return;
         }
+        let wait = review_refresh_wait(self.last_review_refresh, Instant::now());
+        if wait.is_zero() {
+            self.last_review_refresh = Some(Instant::now());
+            self.request_review_refresh(false, cx);
+            return;
+        }
         self.review_refresh_pending = true;
         let project_gen = self.project_generation;
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |wb, cx| {
                 if wb.project_generation != project_gen {
                     return;
                 }
                 wb.review_refresh_pending = false;
+                wb.last_review_refresh = Some(Instant::now());
                 wb.request_review_refresh(false, cx);
             });
         })
@@ -1876,7 +1883,7 @@ impl Workbench {
         issues: Vec<BuildFileIssue>,
         cx: &mut Context<Self>,
     ) {
-        self.perf_note_changes(&changeset);
+        self.perf_note_changes(&changeset, cx);
         let arc = Arc::new(changeset.clone());
         self.changeset = Some(arc);
         self.changes_panel.update(cx, |panel, cx| {
@@ -2690,7 +2697,7 @@ impl Workbench {
             .detach();
     }
 
-    fn perf_note_changes(&mut self, changeset: &ChangeSet) {
+    fn perf_note_changes(&mut self, changeset: &ChangeSet, cx: &mut Context<Self>) {
         let Some(run) = self.perf.as_mut() else {
             return;
         };
@@ -2712,6 +2719,7 @@ impl Workbench {
             at.elapsed().as_millis()
         );
         run.step = perf::Step::Finishing { ticks: 0 };
+        self.perf_remove_probe(cx);
     }
 
     fn open_macro_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8768,6 +8776,13 @@ fn is_solution_related_path(path: &Path) -> bool {
     lower.ends_with(".sln") || lower.ends_with(".vcxproj") || lower.ends_with(".vcxproj.filters")
 }
 
+const REVIEW_REFRESH_GAP: Duration = Duration::from_millis(300);
+
+fn review_refresh_wait(last: Option<Instant>, now: Instant) -> Duration {
+    last.map(|t| REVIEW_REFRESH_GAP.saturating_sub(now.saturating_duration_since(t)))
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Default)]
 struct ReviewJobs {
     running: bool,
@@ -9280,9 +9295,9 @@ mod tests {
     use ide_core::symbols::{OutlineItem, Symbol, SymbolKind};
 
     use super::{
-        AppAssets, NavLocation, ReviewJobs, find_enclosing_breadcrumbs, format_build_config,
-        is_git_head_path, is_macro_rules_path, is_solution_related_path, project_initials,
-        should_apply_cursor_request,
+        AppAssets, NavLocation, REVIEW_REFRESH_GAP, ReviewJobs, find_enclosing_breadcrumbs,
+        format_build_config, is_git_head_path, is_macro_rules_path, is_solution_related_path,
+        project_initials, review_refresh_wait, should_apply_cursor_request,
     };
 
     #[test]
@@ -9302,6 +9317,22 @@ mod tests {
         assert!(jobs.request(true));
         assert!(!jobs.finish(true));
         assert!(jobs.request(false));
+    }
+
+    #[test]
+    fn review_refresh_runs_at_once_after_quiet_and_waits_out_the_gap_otherwise() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert_eq!(review_refresh_wait(None, now), Duration::ZERO);
+        assert_eq!(
+            review_refresh_wait(Some(now - REVIEW_REFRESH_GAP * 2), now),
+            Duration::ZERO
+        );
+        assert_eq!(
+            review_refresh_wait(Some(now - Duration::from_millis(100)), now),
+            REVIEW_REFRESH_GAP - Duration::from_millis(100)
+        );
+        assert_eq!(review_refresh_wait(Some(now), now), REVIEW_REFRESH_GAP);
     }
 
     #[test]
