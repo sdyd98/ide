@@ -9,6 +9,7 @@ mod editor_folding;
 mod find_panel;
 mod keymap;
 mod nav_history;
+mod perf;
 mod problems_panel;
 mod project_tree;
 mod quick_open;
@@ -280,6 +281,7 @@ struct Workbench {
     compdb_generation: u64,
     pch_refresh_running: bool,
     pch_refresh_queue: Vec<PathBuf>,
+    perf: Option<perf::PerfRun>,
     project_installed_at: Option<Instant>,
     clangd_popover_open: bool,
     clangd_restart_pending: bool,
@@ -659,6 +661,7 @@ impl Workbench {
             compdb_generation: 0,
             pch_refresh_running: false,
             pch_refresh_queue: Vec::new(),
+            perf: perf::PerfRun::from_env(),
             project_installed_at: None,
             clangd_popover_open: false,
             clangd_restart_pending: false,
@@ -696,6 +699,22 @@ impl Workbench {
         });
 
         wb.start_vs_discovery(false, cx);
+        if wb.perf.is_some() {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(8))
+                        .await;
+                    let keep_going = this
+                        .update_in(cx, |wb, window, cx| wb.perf_tick(window, cx))
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         if let Some(path) = initial_dir {
             wb.load_recent_list_on_startup(false, window, cx);
             wb.open_path_with_plan(path, window, cx);
@@ -1857,6 +1876,7 @@ impl Workbench {
         issues: Vec<BuildFileIssue>,
         cx: &mut Context<Self>,
     ) {
+        self.perf_note_changes(&changeset);
         let arc = Arc::new(changeset.clone());
         self.changeset = Some(arc);
         self.changes_panel.update(cx, |panel, cx| {
@@ -2349,6 +2369,9 @@ impl Workbench {
                 let (warnings, files, syms, took_ms) = outcome;
                 eprintln!("[ide] 심볼 색인 완료: 파일 {files}개 · 심볼 {syms}개 ({took_ms}ms)");
                 wb.symbol_indexing = None;
+                if let Some(run) = &mut wb.perf {
+                    run.index_ready = true;
+                }
                 wb.macro_warnings = warnings.clone();
                 if let Some(first) = warnings.first() {
                     wb.set_transient_notice(
@@ -2512,6 +2535,183 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    fn perf_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(run) = self.perf.as_ref() else {
+            return false;
+        };
+        let clock = run.clock.clone();
+        let edit = run.edit;
+        let recorded = run.recorded_frames();
+        let next = match run.step.clone() {
+            perf::Step::WaitIndex => match (run.index_ready, &self.project, &self.file_index) {
+                (true, Some(project), Some(files)) => {
+                    let root = project.root().to_path_buf();
+                    let files = files.paths().to_vec();
+                    cx.spawn(async move |this, cx| {
+                        let found = cx
+                            .background_executor()
+                            .spawn(async move { perf::largest_cpp_file(&root, &files) })
+                            .await;
+                        let _ = this.update(cx, |wb, _| {
+                            let Some(run) = wb.perf.as_mut() else {
+                                return;
+                            };
+                            run.step = match found {
+                                Some((path, len)) => {
+                                    eprintln!(
+                                        "[ide] 측정: 가장 큰 C/C++ 파일 {} ({} KB)",
+                                        path.display(),
+                                        len / 1024
+                                    );
+                                    perf::Step::Opening { path, ticks: 0 }
+                                }
+                                None => perf::Step::Finishing { ticks: 0 },
+                            };
+                        });
+                    })
+                    .detach();
+                    perf::Step::FindingFile
+                }
+                _ => perf::Step::WaitIndex,
+            },
+            perf::Step::FindingFile => return true,
+            perf::Step::Opening { path, ticks } => {
+                if ticks == 0 {
+                    let root = self.project.as_ref().map(|p| p.root().to_path_buf());
+                    let open_path = path.clone();
+                    self.editor.update(cx, |e, cx| {
+                        e.open_file_at_line(open_path, root, None, window, cx);
+                    });
+                }
+                let opened = self.editor.read(cx).active_file_path() == Some(path.as_path());
+                if opened && ticks >= perf::SETTLE_TICKS {
+                    clock.borrow_mut().start_recording();
+                    perf::Step::Scrolling { ticks: 0 }
+                } else {
+                    perf::Step::Opening {
+                        path,
+                        ticks: ticks + 1,
+                    }
+                }
+            }
+            perf::Step::Scrolling { ticks } => {
+                self.editor.update(cx, |e, cx| {
+                    e.scroll_active_file_down(perf::SCROLL_STEP_PX, cx)
+                });
+                if recorded >= perf::SCROLL_FRAMES || ticks >= perf::SCROLL_FRAMES as u32 * 3 {
+                    let samples = clock.borrow_mut().stop_recording();
+                    match perf::frame_stats(&samples) {
+                        Some(s) => eprintln!(
+                            "[ide] 측정: 스크롤 프레임 {}개 · 평균 {:.2}ms · 중간 {:.2}ms · p99 {:.2}ms · 최대 {:.2}ms",
+                            s.count, s.mean, s.p50, s.p99, s.max
+                        ),
+                        None => eprintln!("[ide] 측정: 스크롤 프레임을 재지 못했어요"),
+                    }
+                    if edit {
+                        self.perf_write_probe(cx);
+                        perf::Step::Editing {
+                            written: None,
+                            ticks: 0,
+                        }
+                    } else {
+                        perf::Step::Finishing { ticks: 0 }
+                    }
+                } else {
+                    perf::Step::Scrolling { ticks: ticks + 1 }
+                }
+            }
+            perf::Step::Editing { written, ticks } => {
+                if ticks > 1250 {
+                    eprintln!("[ide] 측정: 10초 안에 변경 목록에 반영되지 않았어요");
+                    self.perf_remove_probe(cx);
+                    perf::Step::Finishing { ticks: 0 }
+                } else {
+                    perf::Step::Editing {
+                        written,
+                        ticks: ticks + 1,
+                    }
+                }
+            }
+            perf::Step::Finishing { ticks } => {
+                if ticks >= perf::SETTLE_TICKS * 2 {
+                    self.perf = None;
+                    self.quit_gracefully(cx);
+                    return false;
+                }
+                perf::Step::Finishing { ticks: ticks + 1 }
+            }
+        };
+        if let Some(run) = self.perf.as_mut() {
+            run.step = next;
+        }
+        true
+    }
+
+    fn perf_write_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let path = project.root().join(perf::PROBE_FILE);
+        cx.spawn(async move |this, cx| {
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    let at = Instant::now();
+                    std::fs::write(
+                        &path,
+                        "int IdePerfProbe(int value) {\n    return value + 1;\n}\n",
+                    )
+                    .ok()
+                    .map(|_| at)
+                })
+                .await;
+            let _ = this.update(cx, |wb, _| {
+                if let Some(run) = wb.perf.as_mut()
+                    && let perf::Step::Editing { ticks, .. } = run.step
+                {
+                    run.step = perf::Step::Editing { written, ticks };
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn perf_remove_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let path = project.root().join(perf::PROBE_FILE);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = std::fs::remove_file(path);
+            })
+            .detach();
+    }
+
+    fn perf_note_changes(&mut self, changeset: &ChangeSet) {
+        let Some(run) = self.perf.as_mut() else {
+            return;
+        };
+        let perf::Step::Editing {
+            written: Some(at), ..
+        } = run.step
+        else {
+            return;
+        };
+        if !changeset
+            .files
+            .iter()
+            .any(|f| f.path == Path::new(perf::PROBE_FILE))
+        {
+            return;
+        }
+        eprintln!(
+            "[ide] 측정: 파일 저장 → 변경 목록 반영 {}ms",
+            at.elapsed().as_millis()
+        );
+        run.step = perf::Step::Finishing { ticks: 0 };
     }
 
     fn open_macro_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8171,6 +8371,10 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_clock = self.perf.as_ref().map(|run| {
+            run.clock.borrow_mut().frame_started();
+            run.clock.clone()
+        });
         let left_visible = self.left.is_some();
         let bottom_visible = self.bottom.is_some();
         let gap = px(ISLAND_GAP);
@@ -8314,6 +8518,16 @@ impl Render for Workbench {
             .when_some(self.quick_open.clone(), |d, modal| d.child(modal))
             .when_some(self.symbol_popup.clone(), |d, popup| d.child(popup))
             .when_some(close_confirm, |d, modal| d.child(modal))
+            .when_some(frame_clock, |d, clock| {
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, _, _| clock.borrow_mut().frame_painted(),
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            })
     }
 }
 
