@@ -517,12 +517,13 @@ fn intellisense_toolsets(
     vs: &VsInstall,
     settings: &BuildSettings,
     projects: &[&SolutionProject],
+    configuration: &str,
 ) -> Vec<Option<String>> {
     let needs: Vec<bool> = projects
         .iter()
         .map(|p| {
-            let own = crate::build::project_toolsets(&root.join(&p.path));
-            !crate::build::missing_toolsets(&own, vs).is_empty()
+            crate::build::project_toolset(&root.join(&p.path), &p.configuration_for(configuration))
+                .is_some_and(|own| !vs.has_toolset(&own))
         })
         .collect();
     let replacement = settings.toolset_override.clone().or_else(|| {
@@ -599,7 +600,7 @@ fn from_msbuild(
         .iter()
         .filter(|p| p.loaded && is_vcxproj(&p.path))
         .collect();
-    let toolsets = intellisense_toolsets(root, vs, settings, &projects);
+    let toolsets = intellisense_toolsets(root, vs, settings, &projects, configuration);
     let jobs: Vec<(&SolutionProject, Option<String>)> =
         projects.iter().copied().zip(toolsets).collect();
     let results: Vec<(String, io::Result<String>, PathBuf)> = std::thread::scope(|s| {
@@ -736,7 +737,7 @@ impl PchSetting {
     }
 }
 
-fn condition_matches(condition: Option<&str>, configuration: &str) -> bool {
+pub(crate) fn condition_matches(condition: Option<&str>, configuration: &str) -> bool {
     let Some(cond) = condition.map(str::trim).filter(|c| !c.is_empty()) else {
         return true;
     };
@@ -765,7 +766,7 @@ fn condition_matches(condition: Option<&str>, configuration: &str) -> bool {
     equal != negate
 }
 
-fn blocks<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
+pub(crate) fn blocks<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut out = Vec::new();
@@ -1604,24 +1605,77 @@ mod tests {
             prerelease: false,
         };
         let projects = [&protocol, &server];
-        let auto = intellisense_toolsets(tmp.path(), &vs, &BuildSettings::default(), &projects);
+        let cfg = "Release|x64";
+        let auto =
+            intellisense_toolsets(tmp.path(), &vs, &BuildSettings::default(), &projects, cfg);
         assert_eq!(auto, vec![None, Some("v143".to_string())]);
 
         let chosen = BuildSettings {
             toolset_override: Some("v142".into()),
             ..BuildSettings::default()
         };
-        let picked = intellisense_toolsets(tmp.path(), &vs, &chosen, &projects);
+        let picked = intellisense_toolsets(tmp.path(), &vs, &chosen, &projects, cfg);
         assert_eq!(picked, vec![None, Some("v142".to_string())]);
 
         let only_installed = [&protocol];
         assert_eq!(
-            intellisense_toolsets(tmp.path(), &vs, &BuildSettings::default(), &only_installed),
+            intellisense_toolsets(
+                tmp.path(),
+                &vs,
+                &BuildSettings::default(),
+                &only_installed,
+                cfg
+            ),
             vec![None]
         );
         assert_eq!(
-            intellisense_toolsets(tmp.path(), &vs, &chosen, &only_installed),
+            intellisense_toolsets(tmp.path(), &vs, &chosen, &only_installed, cfg),
             vec![Some("v142".to_string())]
+        );
+    }
+
+    #[test]
+    fn keeps_toolset_when_only_unselected_configuration_lacks_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("Core.vcxproj"),
+            r#"<Project>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='UnityRelease|Win32'" Label="Configuration">
+    <PlatformToolset>v141</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='UnityRelease|x64'" Label="Configuration">
+    <PlatformToolset>v142</PlatformToolset>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        let core = SolutionProject {
+            name: "Core".into(),
+            path: PathBuf::from("Core.vcxproj"),
+            solution_folder: Vec::new(),
+            items: Vec::new(),
+            loaded: true,
+            configuration_map: vec![
+                ("UnityRelease|x64".into(), "UnityRelease|x64".into()),
+                ("UnityRelease|x86".into(), "UnityRelease|Win32".into()),
+            ],
+        };
+        let vs = VsInstall {
+            name: "VS".into(),
+            version: "17.14".into(),
+            path: PathBuf::new(),
+            msbuild: PathBuf::new(),
+            toolsets: vec!["v142".into(), "v143".into()],
+            prerelease: false,
+        };
+        let settings = BuildSettings::default();
+        assert_eq!(
+            intellisense_toolsets(tmp.path(), &vs, &settings, &[&core], "UnityRelease|x64"),
+            vec![None]
+        );
+        assert_eq!(
+            intellisense_toolsets(tmp.path(), &vs, &settings, &[&core], "UnityRelease|x86"),
+            vec![Some("v143".to_string())]
         );
     }
 

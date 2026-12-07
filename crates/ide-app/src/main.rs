@@ -33,7 +33,7 @@ use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::{prelude::*, *};
 use ide_core::build::{
     self, BuildAction, BuildEvent, BuildHandle, BuildOutcome, BuildRequest, BuildSettings,
-    Diagnostic as BuildDiagnostic, VsInstall,
+    Diagnostic as BuildDiagnostic, ToolsetNeeds, VsInstall,
 };
 use ide_core::buildfiles::{self, BuildFileIssue};
 use ide_core::clangd::{
@@ -245,7 +245,7 @@ struct Workbench {
     vs_scanned: bool,
     vs_scanning: bool,
     build_settings: BuildSettings,
-    required_toolsets: Vec<String>,
+    toolset_needs: ToolsetNeeds,
     active_build: Option<BuildHandle>,
     build_generation: u64,
     pending_build: Option<PendingBuild>,
@@ -620,7 +620,7 @@ impl Workbench {
             vs_scanned: false,
             vs_scanning: false,
             build_settings: BuildSettings::default(),
-            required_toolsets: Vec::new(),
+            toolset_needs: ToolsetNeeds::default(),
             active_build: None,
             build_generation: 0,
             pending_build: None,
@@ -1413,7 +1413,7 @@ impl Workbench {
         }
         self.build_generation = self.build_generation.wrapping_add(1);
         self.build_settings = BuildSettings::default();
-        self.required_toolsets.clear();
+        self.toolset_needs = ToolsetNeeds::default();
         self.pending_build = None;
         self.build_diagnostics.clear();
         self._build_task = None;
@@ -1531,9 +1531,9 @@ impl Workbench {
                         let sln = solution::load(&root, rel).ok()?;
                         let nodes = sln.tree();
                         let missing = project_tree::collect_missing_solution_files(&root, &sln);
-                        let req_toolsets = build::required_toolsets(&root, &sln);
+                        let toolset_needs = ToolsetNeeds::read(&root, &sln);
                         let vs_config = solution::last_vs_configuration(&root, &sln);
-                        Some((sln, nodes, missing, req_toolsets, vs_config))
+                        Some((sln, nodes, missing, toolset_needs, vs_config))
                     });
                     if let Some(index) = &symbol_index {
                         index.set_solution(sln_bundle.as_ref().map(|(sln, _, _, _, _)| sln));
@@ -1556,8 +1556,8 @@ impl Workbench {
                 wb.build_panel.update(cx, |panel, cx| {
                     panel.set_toolset_override(saved_toolset, cx);
                 });
-                if let Some((sln, nodes, missing, req_toolsets, vs_config)) = sln_bundle {
-                    wb.required_toolsets = req_toolsets;
+                if let Some((sln, nodes, missing, toolset_needs, vs_config)) = sln_bundle {
+                    wb.toolset_needs = toolset_needs;
                     if initial_load
                         && let Some(cfg) = saved_config
                         && sln.configurations.contains(&cfg)
@@ -1597,7 +1597,7 @@ impl Workbench {
                     });
                 } else {
                     wb.solution = None;
-                    wb.required_toolsets.clear();
+                    wb.toolset_needs = ToolsetNeeds::default();
                     wb.selected_configuration = None;
                     wb.selected_run_target = None;
                     wb.project_panel.update(cx, |panel, cx| {
@@ -2516,6 +2516,25 @@ impl Workbench {
         self.launch_clangd(cx);
     }
 
+    fn active_configuration(&self) -> Option<&str> {
+        self.selected_configuration
+            .as_deref()
+            .or(self.build_settings.configuration.as_deref())
+            .or_else(|| {
+                self.solution
+                    .as_ref()?
+                    .configurations
+                    .first()
+                    .map(String::as_str)
+            })
+    }
+
+    fn required_toolsets(&self) -> &[String] {
+        self.active_configuration()
+            .map(|c| self.toolset_needs.for_configuration(c))
+            .unwrap_or_default()
+    }
+
     fn effective_build_settings_for_compdb(&self) -> BuildSettings {
         let mut settings = self.build_settings.clone();
         if self.selected_configuration.is_some() {
@@ -2546,7 +2565,7 @@ impl Workbench {
         let solution = self.solution.clone();
         let vs = select_vs_for_build(
             &self.vs_installs,
-            &self.required_toolsets,
+            self.required_toolsets(),
             self.build_settings.toolset_override.as_deref(),
         )
         .cloned();
@@ -2841,7 +2860,7 @@ impl Workbench {
         let solution = self.solution.clone();
         let vs = select_vs_for_build(
             &self.vs_installs,
-            &self.required_toolsets,
+            self.required_toolsets(),
             self.build_settings.toolset_override.as_deref(),
         )
         .cloned();
@@ -3259,7 +3278,7 @@ impl Workbench {
         };
         let Some(vs) = select_vs_for_build(
             &self.vs_installs,
-            &self.required_toolsets,
+            self.required_toolsets(),
             self.build_settings.toolset_override.as_deref(),
         )
         .cloned() else {
@@ -3273,7 +3292,7 @@ impl Workbench {
         };
 
         if self.build_settings.toolset_override.is_none() {
-            let missing = build::missing_toolsets(&self.required_toolsets, &vs);
+            let missing = build::missing_toolsets(self.required_toolsets(), &vs);
             if !missing.is_empty() {
                 let available = collect_available_toolsets(&self.vs_installs);
                 self.pending_build = Some(req);
@@ -3291,11 +3310,9 @@ impl Workbench {
 
         self.pending_build = None;
         let configuration = self
-            .selected_configuration
-            .clone()
-            .or_else(|| self.build_settings.configuration.clone())
-            .or_else(|| sln.configurations.first().cloned())
-            .unwrap_or_else(|| "Debug|x64".to_string());
+            .active_configuration()
+            .unwrap_or("Debug|x64")
+            .to_string();
 
         let (project_target_arg, project_display) = if req.only_current_project {
             let active_rel = self.editor.read(cx).active_relative_path();
