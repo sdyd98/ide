@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use notify_debouncer_full::notify::event::{ModifyKind, RenameMode};
-use notify_debouncer_full::notify::{EventKind, RecommendedWatcher, RecursiveMode};
+use notify_debouncer_full::notify::{Event, EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache, new_debouncer};
 
 use crate::project::Project;
@@ -16,12 +16,16 @@ pub enum FileEvent {
     Changed(PathBuf),
     Created(PathBuf),
     Removed(PathBuf),
+    Rescan(PathBuf),
 }
 
 impl FileEvent {
     pub fn path(&self) -> &PathBuf {
         match self {
-            FileEvent::Changed(p) | FileEvent::Created(p) | FileEvent::Removed(p) => p,
+            FileEvent::Changed(p)
+            | FileEvent::Created(p)
+            | FileEvent::Removed(p)
+            | FileEvent::Rescan(p) => p,
         }
     }
 }
@@ -55,20 +59,7 @@ impl ProjectWatcher {
             let Ok(events) = result else {
                 return;
             };
-            let mut out = Vec::new();
-            let mut seen = HashSet::new();
-            for event in events {
-                for file_event in convert(&event.event.kind, &event.event.paths) {
-                    let path = file_event.path();
-                    let is_dir = path.is_dir();
-                    if filter.is_ignored(path, is_dir) {
-                        continue;
-                    }
-                    if seen.insert(file_event.clone()) {
-                        out.push(file_event);
-                    }
-                }
-            }
+            let out = file_events(&filter, events.iter().map(|e| &e.event));
             if !out.is_empty() {
                 on_events(out);
             }
@@ -81,6 +72,30 @@ impl ProjectWatcher {
             _debouncer: debouncer,
         })
     }
+}
+
+fn file_events<'a>(
+    project: &Project,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> Vec<FileEvent> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for event in events {
+        let converted = if event.need_rescan() {
+            vec![FileEvent::Rescan(project.root().to_path_buf())]
+        } else {
+            convert(&event.kind, &event.paths)
+                .into_iter()
+                .filter(|e| !project.is_ignored(e.path(), e.path().is_dir()))
+                .collect()
+        };
+        for file_event in converted {
+            if seen.insert(file_event.clone()) {
+                out.push(file_event);
+            }
+        }
+    }
+    out
 }
 
 fn convert(kind: &EventKind, paths: &[PathBuf]) -> Vec<FileEvent> {
@@ -141,6 +156,27 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn lost_events_become_one_rescan_of_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::open(dir.path()).unwrap();
+        let file = project.root().join("a.cpp");
+        std::fs::write(&file, "x").unwrap();
+        let rescan = || {
+            Event::new(EventKind::Other)
+                .set_flag(notify_debouncer_full::notify::event::Flag::Rescan)
+        };
+        let changed = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.clone());
+        let events = [rescan(), changed, rescan()];
+        assert_eq!(
+            file_events(&project, &events),
+            [
+                FileEvent::Rescan(project.root().to_path_buf()),
+                FileEvent::Changed(file),
+            ]
+        );
     }
 
     #[test]

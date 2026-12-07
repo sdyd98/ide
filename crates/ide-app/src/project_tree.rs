@@ -351,7 +351,7 @@ impl ProjectPanel {
                         }
                     }
                 }
-                FileEvent::Changed(_) => {}
+                FileEvent::Changed(_) | FileEvent::Rescan(_) => {}
             }
         }
 

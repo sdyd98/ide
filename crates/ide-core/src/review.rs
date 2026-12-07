@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::project::{ALWAYS_IGNORED, Project};
 use crate::text::{self, Encoding};
@@ -18,6 +18,61 @@ const LARGE_FILES_BEGIN: &str = "# >>> ide: 큰 파일 (자동 생성)";
 const LARGE_FILES_END: &str = "# <<< ide: 큰 파일";
 const WRITE_GUARD_FILE: &str = "ide-write-guard";
 const GIT_LOCK_FILES: &[&str] = &["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock"];
+pub const FULL_SCAN_EVERY: Duration = Duration::from_secs(60);
+const MAX_SCOPED_PATHS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanScope {
+    Everything,
+    Paths(Vec<PathBuf>),
+}
+
+#[derive(Debug, Default)]
+pub struct PendingScan {
+    paths: BTreeSet<PathBuf>,
+    everything: bool,
+    last_full: Option<Instant>,
+}
+
+impl PendingScan {
+    pub fn note(&mut self, relative: &Path) {
+        if self.everything {
+            return;
+        }
+        if relative.as_os_str().is_empty() || !relative.is_relative() {
+            self.note_everything();
+            return;
+        }
+        self.paths.insert(relative.to_path_buf());
+        if self.paths.len() > MAX_SCOPED_PATHS {
+            self.note_everything();
+        }
+    }
+
+    pub fn note_everything(&mut self) {
+        self.everything = true;
+        self.paths.clear();
+    }
+
+    pub fn take_everything(&mut self, now: Instant) {
+        self.everything = false;
+        self.paths.clear();
+        self.last_full = Some(now);
+    }
+
+    pub fn take(&mut self, now: Instant) -> ScanScope {
+        let paths = std::mem::take(&mut self.paths);
+        let full_due = self
+            .last_full
+            .is_none_or(|t| now.saturating_duration_since(t) >= FULL_SCAN_EVERY);
+        if std::mem::take(&mut self.everything) || full_due || paths.is_empty() {
+            self.last_full = Some(now);
+            ScanScope::Everything
+        } else {
+            ScanScope::Paths(paths.into_iter().collect())
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReviewRepo {
@@ -318,8 +373,29 @@ impl ReviewRepo {
 
     fn snapshot(&self) -> Result<String, ReviewError> {
         let _guard = self.write_guard()?;
-        self.git(["add", "--all", "--", "."])?;
+        self.stage(&ScanScope::Everything)?;
         self.git_text(["write-tree"])
+    }
+
+    fn stage(&self, scope: &ScanScope) -> Result<(), ReviewError> {
+        if let ScanScope::Paths(paths) = scope
+            && let Some(specs) = scoped_pathspecs(self.root(), paths)
+        {
+            let mut args = vec![
+                "--literal-pathspecs".to_string(),
+                "add".into(),
+                "--all".into(),
+                "--".into(),
+            ];
+            args.extend(specs);
+            match self.git(&args) {
+                Ok(_) => return Ok(()),
+                Err(ReviewError::Git(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.git(["add", "--all", "--", "."])?;
+        Ok(())
     }
 
     fn read_ref(&self, name: &str) -> Result<Option<String>, ReviewError> {
@@ -400,30 +476,37 @@ impl ReviewRepo {
     }
 
     pub fn changes(&self) -> Result<ChangeSet, ReviewError> {
+        self.changes_in(&ScanScope::Everything)
+    }
+
+    pub fn changes_in(&self, scope: &ScanScope) -> Result<ChangeSet, ReviewError> {
         let baseline = self.baseline()?;
-        let current_tree = self.snapshot()?;
-        let files = if current_tree == baseline.tree {
-            Vec::new()
-        } else {
-            self.diff_files(&baseline.tree, &current_tree)?
-        };
+        let _guard = self.write_guard()?;
+        self.stage(scope)?;
+        let (current_tree, files) = std::thread::scope(|s| {
+            let tree = s.spawn(|| self.git_text(["write-tree"]));
+            let files = self.diff_index_against(&baseline.tree);
+            let tree = tree
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (tree, files)
+        });
         Ok(ChangeSet {
             baseline,
-            current_tree,
-            files,
+            current_tree: current_tree?,
+            files: files?,
         })
     }
 
-    fn diff_files(&self, base: &str, current: &str) -> Result<Vec<FileChange>, ReviewError> {
+    fn diff_index_against(&self, base: &str) -> Result<Vec<FileChange>, ReviewError> {
         let out = self.git([
-            "diff-tree",
-            "-r",
+            "diff-index",
+            "--cached",
             "-M",
             "--raw",
             "--numstat",
             "-z",
             base,
-            current,
         ])?;
         let (names, stats) = split_raw_and_numstat(&out);
         let mut files = parse_name_status(&names);
@@ -504,6 +587,18 @@ impl ReviewRepo {
             binary: false,
         })
     }
+}
+
+fn scoped_pathspecs(root: &Path, paths: &[PathBuf]) -> Option<Vec<String>> {
+    let mut specs = BTreeSet::new();
+    for path in paths {
+        let existing = path
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .find(|p| root.join(p).symlink_metadata().is_ok())?;
+        specs.insert(to_git_path(existing));
+    }
+    (!specs.is_empty()).then(|| specs.into_iter().collect())
 }
 
 fn remove_stale_git_locks(git_dir: &Path) -> Result<(), ReviewError> {
@@ -737,6 +832,143 @@ pub(crate) mod tests {
         assert_eq!((player.additions, player.deletions), (1, 0));
         let guild = &set.files[1];
         assert_eq!(guild.additions, 2);
+    }
+
+    #[test]
+    fn scoped_scan_matches_full_scan() {
+        let dir = copy_sample();
+        let (project, repo) = open(&dir);
+        let root = project.root();
+        std::fs::write(root.join("src/game/Guild.cpp"), "int guild;\n").unwrap();
+        let player = root.join("src/game/Player.cpp");
+        let mut text = std::fs::read_to_string(&player).unwrap();
+        text.push_str("// 추가한 줄\n");
+        std::fs::write(&player, text).unwrap();
+        std::fs::remove_file(root.join("src/main.cpp")).unwrap();
+        std::fs::rename(
+            root.join("src/game/Inventory.cpp"),
+            root.join("src/game/Bag.cpp"),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/game/.tmp1234"), "x").unwrap();
+        std::fs::remove_file(root.join("src/game/.tmp1234")).unwrap();
+
+        let scope = ScanScope::Paths(
+            [
+                "src/game/Guild.cpp",
+                "src/game/Player.cpp",
+                "src/main.cpp",
+                "src/game/Inventory.cpp",
+                "src/game/Bag.cpp",
+                "src/game/.tmp1234",
+            ]
+            .map(PathBuf::from)
+            .to_vec(),
+        );
+        let scoped = repo.changes_in(&scope).unwrap();
+        let full = repo.changes().unwrap();
+        assert_eq!(statuses(&scoped), statuses(&full));
+        assert_eq!(scoped.current_tree, full.current_tree);
+        assert_eq!(scoped.files, full.files);
+        assert_eq!(statuses(&scoped).len(), 4);
+    }
+
+    #[test]
+    fn scoped_scan_sees_only_named_paths() {
+        let dir = copy_sample();
+        let (project, repo) = open(&dir);
+        let root = project.root();
+        std::fs::write(root.join("src/game/Guild.cpp"), "int guild;\n").unwrap();
+        std::fs::write(root.join("README.md"), "바뀜\n").unwrap();
+        let scope = ScanScope::Paths(vec![PathBuf::from("src/game/Guild.cpp")]);
+        let scoped = repo.changes_in(&scope).unwrap();
+        assert_eq!(
+            statuses(&scoped),
+            [("src/game/Guild.cpp".to_string(), ChangeStatus::Added)]
+        );
+        let full = repo.changes().unwrap();
+        assert_eq!(full.files.len(), 2);
+    }
+
+    #[test]
+    fn scoped_scan_falls_back_when_git_refuses_a_path() {
+        let dir = copy_sample();
+        let (project, repo) = open(&dir);
+        let root = project.root();
+        std::fs::write(
+            root.join("big.dat"),
+            vec![b'a'; (MAX_FILE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        repo.mark_reviewed().unwrap();
+        std::fs::write(
+            root.join("big.dat"),
+            vec![b'b'; (MAX_FILE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        std::fs::write(root.join("README.md"), "바뀜\n").unwrap();
+        let scope = ScanScope::Paths(vec![PathBuf::from("big.dat")]);
+        let set = repo.changes_in(&scope).unwrap();
+        assert_eq!(
+            statuses(&set),
+            [("README.md".to_string(), ChangeStatus::Modified)]
+        );
+    }
+
+    #[test]
+    fn pathspecs_use_nearest_existing_folder_and_give_up_at_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/c.cpp"), "").unwrap();
+        let specs = |paths: &[&str]| {
+            scoped_pathspecs(root, &paths.iter().map(PathBuf::from).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            specs(&["a/b/c.cpp", "a/b/gone/x.cpp", "a/b/c.cpp"]),
+            Some(vec!["a/b".to_string(), "a/b/c.cpp".to_string()])
+        );
+        assert_eq!(specs(&["a/b/c.cpp", "gone.cpp"]), None);
+        assert_eq!(specs(&[]), None);
+    }
+
+    #[test]
+    fn pending_scan_runs_everything_first_then_only_noted_paths() {
+        let start = Instant::now();
+        let mut pending = PendingScan::default();
+        pending.note(Path::new("src/a.cpp"));
+        assert_eq!(pending.take(start), ScanScope::Everything);
+        assert_eq!(pending.take(start), ScanScope::Everything);
+
+        pending.note(Path::new("src/b.cpp"));
+        pending.note(Path::new("src/a.cpp"));
+        pending.note(Path::new("src/b.cpp"));
+        assert_eq!(
+            pending.take(start + Duration::from_secs(1)),
+            ScanScope::Paths(vec![PathBuf::from("src/a.cpp"), PathBuf::from("src/b.cpp")])
+        );
+
+        pending.note(Path::new("src/a.cpp"));
+        pending.note_everything();
+        pending.note(Path::new("src/c.cpp"));
+        assert_eq!(
+            pending.take(start + Duration::from_secs(2)),
+            ScanScope::Everything
+        );
+
+        let later = start + Duration::from_secs(3);
+        pending.note(Path::new(""));
+        assert_eq!(pending.take(later), ScanScope::Everything);
+
+        for i in 0..=MAX_SCOPED_PATHS {
+            pending.note(&PathBuf::from(format!("f{i}.cpp")));
+        }
+        assert_eq!(pending.take(later), ScanScope::Everything);
+
+        pending.note(Path::new("src/a.cpp"));
+        assert!(matches!(pending.take(later), ScanScope::Paths(_)));
+        pending.note(Path::new("src/a.cpp"));
+        assert_eq!(pending.take(later + FULL_SCAN_EVERY), ScanScope::Everything);
     }
 
     #[test]
