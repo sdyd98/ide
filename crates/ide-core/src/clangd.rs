@@ -2389,6 +2389,29 @@ mod tests {
             "내 코드만: {names:?}"
         );
 
+        let registered_by = live
+            .clangd
+            .calls(
+                &live.index,
+                handler,
+                ol,
+                oc,
+                CallDir::Incoming,
+                UsageScope::Project,
+                Duration::from_secs(20),
+            )
+            .unwrap()
+            .unwrap();
+        let register = registered_by
+            .edges
+            .iter()
+            .find(|e| e.other.name == "RegisterHandlers")
+            .unwrap_or_else(|| panic!("패킷 표를 만드는 함수도 부르는 곳: {registered_by:?}"));
+        assert!(
+            register.sites.is_empty(),
+            "매크로로 등록하면 clangd가 다른 파일의 줄을 버림: {register:?}"
+        );
+
         live.clangd.stop();
         assert_eq!(
             live.clangd.lookup(
