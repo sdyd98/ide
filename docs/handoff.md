@@ -4,6 +4,22 @@
 
 ---
 
+## 2026-12-07 · Claude · 다시 열 때 지난번 컴파일 명령으로 clangd 먼저 띄우기 (`quick-reopen`)
+
+사용자가 고름: 개선 후보 중 "다시 열 때 2초 안에". 2026-12-03 제안(지난번 명령으로 먼저 띄우고 다르면 다시 시작)을 그대로 했다.
+
+### 한 일
+- `compdb::previous`: 앱 데이터에 남은 지난번 `compile_commands.json`을 `CdbSource::Previous`("지난번 컴파일 명령")로 돌려준다. 프로젝트에 `compile_commands.json`이 있거나, 남은 PCH가 낡았거나(의존 파일이 더 새것) 다른 clangd로 만든 것이면 쓰지 않는다(`pch::reusable_count`). 쓰는 중인 PCH를 새로 만들기가 덮어쓰지 않게 하려는 것.
+- `CdbReport.unchanged`: 새로 만든 내용이 지난번과 같으면 파일을 다시 쓰지 않고 `true`.
+- 화면: 프로젝트를 열고 처음 띄울 때만(`maybe_start_clangd_when_ready`, 솔루션이 있을 때) 지난번 명령으로 바로 띄우고, 뒤에서 새로 만든다(`refresh_commands_after_reuse`). 같으면 그대로, 다르면 바뀐 파일 색인을 지우고 clangd를 다시 시작한다. 새로 만들기가 실패하면 지난번 것으로 계속 쓰고 알린다. 구성 바꾸기 등과 겹치면 늦게 시작한 쪽만 반영한다(`compdb_generation`).
+
+### 확인한 것
+- macOS: fmt·clippy·전체 테스트, 고친 clangd로 실제 PCH 시험(지난번 PCH 다시 쓰기, pch.h를 고치면 안 씀).
+- macOS 실제 창(샘플 복사본, 시험 앱 데이터): 두 번째 열 때 0.32초에 "지난번 컴파일 명령"으로 clangd 시작, 새로 만든 명령이 같아 그대로. 저장한 구성을 Debug로 바꾸고 열면 지난번 명령으로 띄운 뒤 "바뀌어 clangd 다시 시작", 상태 줄 "정밀 탐색"까지 옴.
+
+### 확인 못 한 것
+- winbox가 꺼져 있어 Windows 검사와 사용자 프로젝트에서 다시 열 때 "정밀 탐색"까지 걸리는 시간(전 2.5초, 목표 2초)을 재지 못했다. 이 고침의 효과(컴파일 명령 만드는 약 0.6초)는 Windows MSBuild 길에서 난다.
+
 ## 2026-12-07 · Claude · 툴셋은 고른 구성 것만 본다 (`config-toolset`)
 
 사용자가 문제점·계획을 붙여 줌: 서버 프로젝트(예: Core.vcxproj)는 x64 구성이 v142, Win32 구성이 v141(이 PC에 없음)인데, IDE가 파일 안 모든 구성을 훑다가 쓰지 않는 Win32의 v141을 보고 프로젝트를 v143으로 바꿨다. 그래서 실제 빌드(14.29)와 다른 14.44로 읽고 Protocol PCH 11개 중 10개를 못 만들었다. 전에 winbox 쪽에서 같은 방식으로 고친 커밋(a5cb07e)이 GitHub `main`에 들어가 있지 않았다. 사용자가 말한 `eval-ide` 폴더는 이 Mac에 없어서(winbox에 있는 것으로 보임) 이 Mac 저장소에 브랜치를 만들었다.
