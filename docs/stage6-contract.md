@@ -264,7 +264,9 @@ impl Clangd {
 10. **블로킹 금지:** `find`, `download`, `generate`, `start`, `stop`, `restart`, `lookup`, `usages`, `calls`는 모두 백그라운드 (`stop`·`restart`는 프로세스가 끝나기를 최대 1초 기다린다). `did_change`·`did_close`·`prefetch`·`file_state`·`status`는 UI 스레드에서 불러도 된다 (바로 돌아옴). 마지막 `Clangd`를 버리면 프로세스는 따로 끝난다.
 11. **`on_event` 안에서 `Clangd` 메서드를 부르지 않는다.** 이벤트는 채널로 화면에 넘기고(5단계 `BuildEvent`처럼 50ms 묶음), 처리는 그 뒤에 한다.
 
-## 5. 6-2 프로젝트 규칙으로 호출 관계 더하기 (나중)
+## 5. 6-2 프로젝트 규칙으로 호출 관계 더하기 (뺌, 2026-12-08)
+
+2026-12-08 사용자 결정으로 만들지 않는다(`decisions.md`). 아래는 처음 생각한 것으로 남긴다.
 
 clangd 호출 관계는 `RegisterHandler(PKT_LOGIN, &PacketHandler::OnLogin)`처럼 함수를 값으로 넘겨 등록하는 곳을 "호출"로 보지 않는다. 6-1이 끝나면 `.ide/calls.txt` 같은 규칙(등록 매크로·함수 → 디스패치 함수에서 핸들러로 가는 연결)을 더해 "부르는 곳"에 "등록으로 불림" 묶음을 보여 준다. 사용자 코드의 실제 등록 모양을 보고 약속을 따로 쓴다.
 
