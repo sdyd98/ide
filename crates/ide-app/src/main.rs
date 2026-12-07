@@ -278,6 +278,8 @@ struct Workbench {
     clangd_cdb: Option<CdbReport>,
     clangd_generation: u64,
     compdb_generation: u64,
+    pch_refresh_running: bool,
+    pch_refresh_queue: Vec<PathBuf>,
     project_installed_at: Option<Instant>,
     clangd_popover_open: bool,
     clangd_restart_pending: bool,
@@ -655,6 +657,8 @@ impl Workbench {
             clangd_cdb: None,
             clangd_generation: 0,
             compdb_generation: 0,
+            pch_refresh_running: false,
+            pch_refresh_queue: Vec::new(),
             project_installed_at: None,
             clangd_popover_open: false,
             clangd_restart_pending: false,
@@ -2436,6 +2440,9 @@ impl Workbench {
         let Some(project) = self.project.clone() else {
             return;
         };
+        if symbols::is_cpp_file(&saved_abs_path) {
+            self.schedule_pch_refresh(saved_abs_path.clone(), cx);
+        }
         let is_macros = is_macro_rules_path(
             &saved_abs_path,
             project.root(),
@@ -2455,6 +2462,56 @@ impl Workbench {
             self.pending_symbol_updates.insert(rel.to_path_buf(), true);
             self.schedule_symbol_updates(cx);
         }
+    }
+
+    fn schedule_pch_refresh(&mut self, saved: PathBuf, cx: &mut Context<Self>) {
+        let uses_pch = self.clangd_binary.as_ref().is_some_and(|b| b.pch)
+            && self.clangd_cdb.as_ref().is_some_and(|c| c.pch_count > 0);
+        if !uses_pch {
+            return;
+        }
+        if !self.pch_refresh_queue.contains(&saved) {
+            self.pch_refresh_queue.push(saved);
+        }
+        if !self.pch_refresh_running {
+            self.run_pch_refresh(cx);
+        }
+    }
+
+    fn run_pch_refresh(&mut self, cx: &mut Context<Self>) {
+        let saved = std::mem::take(&mut self.pch_refresh_queue);
+        let target = self
+            .clangd_binary
+            .as_ref()
+            .filter(|b| b.pch)
+            .map(|b| b.path.clone())
+            .zip(self.clangd_cdb.as_ref().map(|c| c.dir.clone()));
+        let Some((clangd_path, cdb_dir)) = target.filter(|_| !saved.is_empty()) else {
+            return;
+        };
+        self.pch_refresh_running = true;
+        let started = Instant::now();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { compdb::refresh_pch_after_save(&cdb_dir, &clangd_path, &saved) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.pch_refresh_running = false;
+                if result.rebuilt + result.failed > 0 {
+                    eprintln!(
+                        "[ide] 저장한 헤더로 미리 컴파일된 헤더 다시 만들기: {}개, 실패 {}개 ({}ms)",
+                        result.rebuilt,
+                        result.failed,
+                        started.elapsed().as_millis()
+                    );
+                }
+                if !wb.pch_refresh_queue.is_empty() {
+                    wb.run_pch_refresh(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_macro_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
