@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-07 · Claude · 툴셋은 고른 구성 것만 본다 (`config-toolset`)
+
+사용자가 문제점·계획을 붙여 줌: 서버 프로젝트(예: Core.vcxproj)는 x64 구성이 v142, Win32 구성이 v141(이 PC에 없음)인데, IDE가 파일 안 모든 구성을 훑다가 쓰지 않는 Win32의 v141을 보고 프로젝트를 v143으로 바꿨다. 그래서 실제 빌드(14.29)와 다른 14.44로 읽고 Protocol PCH 11개 중 10개를 못 만들었다. 전에 winbox 쪽에서 같은 방식으로 고친 커밋(a5cb07e)이 GitHub `main`에 들어가 있지 않았다. 사용자가 말한 `eval-ide` 폴더는 이 Mac에 없어서(winbox에 있는 것으로 보임) 이 Mac 저장소에 브랜치를 만들었다.
+
+### 한 일
+- `build::ToolsetNeeds`: 솔루션을 열 때 솔루션 구성마다 필요한 툴셋을 읽어 둔다. 프로젝트마다 그 솔루션 구성에 맞는 프로젝트 구성(`configuration_for`)으로, 조건이 맞는 `PropertyGroup`·`PlatformToolset`만 읽고 마지막 값을 쓴다. `$(...)`나 빈 값이 마지막이면 요구 없음. 조건 판정은 대략 읽기와 같은 `compdb::condition_matches`.
+- 컴파일 명령(`intellisense_toolsets`): 고른 구성의 툴셋이 정말 없을 때만 바꾼다.
+- 화면(`ide-app`): VS 고르기 세 곳(clangd 시작, 컴파일 명령 다시 만들기, 빌드)과 "툴셋 없음" 안내가 지금 구성(고른 구성 → 저장한 구성 → 첫 구성)의 툴셋을 쓴다. 구성을 바꿔도 파일을 다시 읽지 않는다.
+- 예전 `required_toolsets`·`project_toolsets`(모든 구성을 훑음)는 지웠다.
+- 시험: `reads_toolset_of_selected_configuration_only`, `keeps_toolset_when_only_unselected_configuration_lacks_it`(Win32 v141·x64 v142, x64를 고르면 안 바꾸고 x86을 고르면 v143으로 바꿈).
+
+### 확인한 것
+- macOS: fmt·clippy·전체 테스트 통과. 새 시험은 예전 방식이면 실패한다.
+
+### 확인 못 한 것
+- winbox가 꺼져 있어(SSH·ping 응답 없음) Windows 검사와 실제 확인을 못 했다. 사용자가 "지금 main에 합치기"를 골라 확인 없이 로컬 `main`에 합쳤다(push 안 함).
+- winbox가 켜지면: Windows fmt·clippy·테스트 → IDE 다시 빌드해 사용자 서버 프로젝트(UnityRelease|x64) 열기 → 컴파일 명령이 바뀌므로 전체 다시 색인(약 11분) → 컴파일러가 14.29인지, Protocol 포함 PCH 11개가 모두 만들어지는지, 빌드할 때 "툴셋 없음" 안내가 안 뜨는지 본다.
+- 조건이 `and`/`or`로 묶인 경우는 예전처럼 맞는 것으로 친다(대략 읽기 전체와 같은 한계).
+
 ## 2026-12-05 · Claude · winbox에서 못 했던 확인 (`windows-check`)
 
 사용자: "윗박스 켜졌다고 그쪽에 테스트 못 했던 거 테스트 돌리라고 전해". winbox에는 다른 에이전트 세션이 없어서 직접 했다.

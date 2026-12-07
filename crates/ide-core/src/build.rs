@@ -23,6 +23,14 @@ pub struct VsInstall {
     pub prerelease: bool,
 }
 
+impl VsInstall {
+    pub fn has_toolset(&self, toolset: &str) -> bool {
+        self.toolsets
+            .iter()
+            .any(|have| have.eq_ignore_ascii_case(toolset))
+    }
+}
+
 pub fn find_visual_studio() -> Vec<VsInstall> {
     let Some(vswhere) = vswhere_path() else {
         return Vec::new();
@@ -139,33 +147,72 @@ fn installed_toolsets(install: &Path) -> Vec<String> {
     found
 }
 
-pub fn required_toolsets(root: &Path, solution: &Solution) -> Vec<String> {
-    let mut found: Vec<String> = solution
-        .projects
-        .iter()
-        .filter(|p| p.loaded)
-        .flat_map(|p| project_toolsets(&root.join(&p.path)))
-        .collect();
-    found.sort();
-    found.dedup();
-    found
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolsetNeeds {
+    by_configuration: Vec<(String, Vec<String>)>,
 }
 
-pub(crate) fn project_toolsets(project: &Path) -> Vec<String> {
-    crate::text::load(project)
-        .map(|d| {
-            element_values(&d.text, "PlatformToolset")
-                .into_iter()
-                .filter(|v| !v.is_empty() && !v.contains("$("))
-                .collect()
-        })
-        .unwrap_or_default()
+impl ToolsetNeeds {
+    pub fn read(root: &Path, solution: &Solution) -> ToolsetNeeds {
+        let projects: Vec<(&SolutionProject, String)> = solution
+            .projects
+            .iter()
+            .filter(|p| p.loaded)
+            .filter_map(|p| Some((p, crate::text::load(&root.join(&p.path)).ok()?.text)))
+            .collect();
+        let by_configuration = solution
+            .configurations
+            .iter()
+            .map(|configuration| {
+                let mut found: Vec<String> = projects
+                    .iter()
+                    .filter_map(|(p, xml)| {
+                        toolset_in_project(xml, &p.configuration_for(configuration))
+                    })
+                    .collect();
+                found.sort();
+                found.dedup();
+                (configuration.clone(), found)
+            })
+            .collect();
+        ToolsetNeeds { by_configuration }
+    }
+
+    pub fn for_configuration(&self, configuration: &str) -> &[String] {
+        self.by_configuration
+            .iter()
+            .find(|(c, _)| c.eq_ignore_ascii_case(configuration))
+            .map(|(_, toolsets)| toolsets.as_slice())
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) fn project_toolset(project: &Path, configuration: &str) -> Option<String> {
+    toolset_in_project(&crate::text::load(project).ok()?.text, configuration)
+}
+
+fn toolset_in_project(xml: &str, configuration: &str) -> Option<String> {
+    use crate::compdb::{blocks, condition_matches};
+    use crate::solution::attribute;
+    let mut found = None;
+    for (group_head, group) in blocks(xml, "PropertyGroup") {
+        if !condition_matches(attribute(group_head, "Condition").as_deref(), configuration) {
+            continue;
+        }
+        for (head, value) in blocks(group, "PlatformToolset") {
+            if condition_matches(attribute(head, "Condition").as_deref(), configuration) {
+                let value = value.trim();
+                found = (!value.is_empty() && !value.contains("$(")).then(|| value.to_string());
+            }
+        }
+    }
+    found
 }
 
 pub fn missing_toolsets(required: &[String], vs: &VsInstall) -> Vec<String> {
     required
         .iter()
-        .filter(|t| !vs.toolsets.iter().any(|have| have.eq_ignore_ascii_case(t)))
+        .filter(|t| !vs.has_toolset(t))
         .cloned()
         .collect()
 }
@@ -959,8 +1006,10 @@ mod tests {
     fn toolsets_required_and_missing() {
         let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/game-server");
         let solution = crate::solution::load(&sample, Path::new("GameServer.sln")).unwrap();
-        let required = required_toolsets(&sample, &solution);
+        let needs = ToolsetNeeds::read(&sample, &solution);
+        let required = needs.for_configuration("release|X64").to_vec();
         assert_eq!(required, vec!["v143"]);
+        assert!(needs.for_configuration("Profile|x64").is_empty());
         let vs = VsInstall {
             name: String::new(),
             version: String::new(),
@@ -981,6 +1030,78 @@ mod tests {
                 "PlatformToolset"
             ),
             vec!["v145"]
+        );
+    }
+
+    #[test]
+    fn reads_toolset_of_selected_configuration_only() {
+        let xml = r#"<Project>
+  <PropertyGroup Label="Globals"><PlatformToolset>v140</PlatformToolset></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='UnityRelease|Win32'" Label="Configuration">
+    <PlatformToolset>v141</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='UnityRelease|x64'" Label="Configuration">
+    <PlatformToolset>v142</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Tool|x64'" Label="Configuration">
+    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup>
+    <PlatformToolset Condition="'$(Configuration)'=='Old'">v120</PlatformToolset>
+  </PropertyGroup>
+</Project>"#;
+        assert_eq!(
+            toolset_in_project(xml, "UnityRelease|x64").as_deref(),
+            Some("v142")
+        );
+        assert_eq!(
+            toolset_in_project(xml, "UnityRelease|Win32").as_deref(),
+            Some("v141")
+        );
+        assert_eq!(
+            toolset_in_project(xml, "UnityRelease|x86").as_deref(),
+            Some("v141")
+        );
+        assert_eq!(toolset_in_project(xml, "Tool|x64"), None);
+        assert_eq!(toolset_in_project(xml, "Old|x64").as_deref(), Some("v120"));
+        assert_eq!(
+            toolset_in_project(xml, "Debug|x64").as_deref(),
+            Some("v140")
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Core.vcxproj"), xml).unwrap();
+        let solution = Solution {
+            path: PathBuf::from("Server.sln"),
+            name: "Server".into(),
+            projects: vec![SolutionProject {
+                name: "Core".into(),
+                path: PathBuf::from("Core.vcxproj"),
+                solution_folder: Vec::new(),
+                items: Vec::new(),
+                loaded: true,
+                configuration_map: vec![
+                    ("UnityRelease|x64".into(), "UnityRelease|x64".into()),
+                    ("UnityRelease|x86".into(), "UnityRelease|Win32".into()),
+                ],
+            }],
+            configurations: vec!["UnityRelease|x64".into(), "UnityRelease|x86".into()],
+        };
+        let needs = ToolsetNeeds::read(tmp.path(), &solution);
+        assert_eq!(needs.for_configuration("UnityRelease|x64"), ["v142"]);
+        assert_eq!(needs.for_configuration("UnityRelease|x86"), ["v141"]);
+        let vs2019 = VsInstall {
+            name: String::new(),
+            version: String::new(),
+            path: PathBuf::new(),
+            msbuild: PathBuf::new(),
+            toolsets: vec!["v142".into()],
+            prerelease: false,
+        };
+        assert!(missing_toolsets(needs.for_configuration("UnityRelease|x64"), &vs2019).is_empty());
+        assert_eq!(
+            missing_toolsets(needs.for_configuration("UnityRelease|x86"), &vs2019),
+            ["v141"]
         );
     }
 
@@ -1166,7 +1287,14 @@ mod tests {
             .next()
             .unwrap();
         let solution = crate::solution::load(&root, &sln).unwrap();
-        let required = required_toolsets(&root, &solution);
+        let configuration = solution
+            .configurations
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Debug|x64".into());
+        let required = ToolsetNeeds::read(&root, &solution)
+            .for_configuration(&configuration)
+            .to_vec();
         let missing = missing_toolsets(&required, vs);
         println!("프로젝트 도구 집합 {required:?}, 없는 것 {missing:?}");
         let toolset_override = (!missing.is_empty())
@@ -1180,11 +1308,7 @@ mod tests {
             .flatten();
         let req = BuildRequest {
             solution: sln,
-            configuration: solution
-                .configurations
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "Debug|x64".into()),
+            configuration,
             action: BuildAction::Rebuild,
             project: None,
             toolset_override,
