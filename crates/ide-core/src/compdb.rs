@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use serde::Serialize;
 
 use crate::build::{BuildSettings, VsInstall};
+pub use crate::pch::PchRefresh;
 use crate::solution::{ItemKind, Solution, SolutionProject};
 
 pub const FILE_NAME: &str = "compile_commands.json";
@@ -283,6 +284,10 @@ pub(crate) fn generate_into(req: &CdbRequest, dir: PathBuf) -> io::Result<CdbRep
         pch_count,
         unchanged,
     })
+}
+
+pub fn refresh_pch_after_save(cdb_dir: &Path, pch_clangd: &Path, saved: &[PathBuf]) -> PchRefresh {
+    crate::pch::refresh_for_saved(cdb_dir, pch_clangd, saved)
 }
 
 pub fn previous(root: &Path, pch_clangd: Option<&Path>) -> Option<CdbReport> {
@@ -1871,7 +1876,54 @@ mod tests {
         assert!(previous_in(&root, dir.clone(), Some(&clangd)).is_none());
         let changed = generate_into(&req, dir.clone()).unwrap();
         assert_eq!(changed.pch_count, 1);
-        assert!(std::fs::metadata(&pch[0]).unwrap().modified().unwrap() > built);
+        let rebuilt = std::fs::metadata(&pch[0]).unwrap().modified().unwrap();
+        assert!(rebuilt > built);
+
+        let saved_header = root.join("Game/src/pch.h");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(
+            &saved_header,
+            "#pragma once\n#include <vector>\nstruct PlayerInfo { int id; int hp; int mp; };\n",
+        )
+        .unwrap();
+        assert!(previous_in(&root, dir.clone(), Some(&clangd)).is_none());
+        assert_eq!(
+            refresh_pch_after_save(&dir, &clangd, &[root.join("Game/src/a.cpp")]),
+            PchRefresh::default()
+        );
+        assert_eq!(
+            refresh_pch_after_save(&dir, &clangd, std::slice::from_ref(&saved_header)),
+            PchRefresh {
+                rebuilt: 1,
+                failed: 0
+            }
+        );
+        let after_save = std::fs::metadata(&pch[0]).unwrap().modified().unwrap();
+        assert!(after_save > rebuilt);
+        assert_eq!(
+            previous_in(&root, dir.clone(), Some(&clangd))
+                .unwrap()
+                .pch_count,
+            1
+        );
+        assert_eq!(
+            refresh_pch_after_save(&dir, &clangd, std::slice::from_ref(&saved_header)),
+            PchRefresh::default()
+        );
+        let leftovers: Vec<PathBuf> = std::fs::read_dir(dir.join("pch"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.to_string_lossy().ends_with(".new") || p.to_string_lossy().ends_with(".new.d")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        generate_into(&req, dir.clone()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&pch[0]).unwrap().modified().unwrap(),
+            after_save
+        );
 
         let req_off = CdbRequest {
             pch_clangd: None,

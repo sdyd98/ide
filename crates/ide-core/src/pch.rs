@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use crate::compdb::{Entry, FILE_NAME, PchRole, fnv1a};
@@ -44,7 +45,9 @@ pub(crate) fn apply(clangd: Option<&Path>, cdb_dir: &Path, entries: &mut [Entry]
                 .map(|g| {
                     let file = entries[g.emit].file.clone();
                     let dir = &dir;
-                    s.spawn(move || is_fresh(g) || emit(clangd, dir, g, &file))
+                    s.spawn(move || {
+                        is_fresh(g) || emit(clangd, dir, &g.header, &g.out, &g.key, &file)
+                    })
                 })
                 .collect();
             out.extend(handles.into_iter().map(|h| h.join().unwrap_or(false)));
@@ -248,12 +251,22 @@ fn deps_unchanged(out: &Path) -> bool {
         })
 }
 
-fn emit(clangd: &Path, dir: &Path, g: &Group, file: &str) -> bool {
-    let _ = std::fs::remove_file(side_file(&g.out, ".key"));
+fn emit(clangd: &Path, dir: &Path, header: &Path, out: &Path, key_text: &str, file: &str) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = side_file(
+        out,
+        &format!(
+            ".{}-{}.new",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ),
+    );
+    let tmp_deps = side_file(&tmp, ".d");
+    let started = SystemTime::now();
     let mut cmd = Command::new(clangd);
     cmd.arg("--emit-pch")
-        .arg(&g.header)
-        .arg(&g.out)
+        .arg(header)
+        .arg(&tmp)
         .arg(dir)
         .arg(file)
         .current_dir(dir)
@@ -261,12 +274,104 @@ fn emit(clangd: &Path, dir: &Path, g: &Group, file: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     crate::build::hide_window(&mut cmd);
-    let ok = cmd.status().is_ok_and(|s| s.success()) && g.out.is_file();
-    if !ok {
-        let _ = std::fs::remove_file(&g.out);
+    let built = cmd.status().is_ok_and(|s| s.success())
+        && tmp.is_file()
+        && tmp_deps.is_file()
+        && std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.set_modified(started))
+            .is_ok();
+    let key = side_file(out, ".key");
+    let placed = built
+        && (!key.exists() || std::fs::remove_file(&key).is_ok())
+        && std::fs::rename(&tmp_deps, side_file(out, ".d")).is_ok()
+        && std::fs::rename(&tmp, out).is_ok();
+    if !placed {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&tmp_deps);
         return false;
     }
-    std::fs::write(side_file(&g.out, ".key"), &g.key).is_ok()
+    std::fs::write(key, key_text).is_ok()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PchRefresh {
+    pub rebuilt: usize,
+    pub failed: usize,
+}
+
+pub(crate) fn refresh_for_saved(cdb_dir: &Path, clangd: &Path, saved: &[PathBuf]) -> PchRefresh {
+    let dir = cdb_dir.join(DIR_NAME);
+    let stale = stale_after_save(&dir, &binary_key(clangd), saved);
+    let built: Vec<bool> = std::thread::scope(|s| {
+        let mut out = Vec::new();
+        for chunk in stale.chunks(4) {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|p| {
+                    let dir = &dir;
+                    s.spawn(move || emit(clangd, dir, &p.header, &p.out, &p.key, &p.file))
+                })
+                .collect();
+            out.extend(handles.into_iter().map(|h| h.join().unwrap_or(false)));
+        }
+        out
+    });
+    let rebuilt = built.iter().filter(|ok| **ok).count();
+    PchRefresh {
+        rebuilt,
+        failed: built.len() - rebuilt,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StalePch {
+    out: PathBuf,
+    key: String,
+    header: PathBuf,
+    file: String,
+}
+
+fn stale_after_save(dir: &Path, binary: &str, saved: &[PathBuf]) -> Vec<StalePch> {
+    let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let names: HashSet<String> = saved.iter().filter_map(|p| name_of(p)).collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut outs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "pch"))
+        .collect();
+    outs.sort();
+    outs.into_iter()
+        .filter_map(|out| {
+            let key = std::fs::read_to_string(side_file(&out, ".key")).ok()?;
+            let (header, file) = header_and_file_in_key(&key, binary)?;
+            let (header, file) = (PathBuf::from(header), file.to_string());
+            let deps = std::fs::read_to_string(side_file(&out, ".d")).ok()?;
+            let touched = parse_depfile(&deps)
+                .iter()
+                .filter_map(|d| name_of(Path::new(&d.replace('\\', "/"))))
+                .any(|n| names.contains(&n));
+            (touched && !deps_unchanged(&out)).then_some(StalePch {
+                out,
+                key,
+                header,
+                file,
+            })
+        })
+        .collect()
+}
+
+fn header_and_file_in_key<'a>(key: &'a str, binary: &str) -> Option<(&'a str, &'a str)> {
+    let rest = key.strip_prefix(binary)?.strip_prefix('\n')?;
+    let (header, rest) = rest.split_once('\n')?;
+    let (_, file) = rest.rsplit_once('\n')?;
+    Some((header, file))
 }
 
 fn remove_unused(dir: &Path, used: &HashSet<PathBuf>) {
@@ -387,6 +492,87 @@ mod tests {
             .set_modified(built + std::time::Duration::from_secs(60))
             .unwrap();
         assert_eq!(reusable_count(&cdb, Some(&clangd)), None);
+    }
+
+    #[test]
+    fn picks_only_stale_pch_that_depend_on_saved_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(DIR_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let set_time = |p: &Path, t: SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        let built = SystemTime::now() - std::time::Duration::from_secs(600);
+        let make = |stem: &str, binary: &str, header: &Path, deps: &[&Path]| {
+            let out = dir.join(format!("{stem}.pch"));
+            std::fs::write(&out, "pch").unwrap();
+            set_time(&out, built);
+            let file = src.join(format!("{stem}.cpp"));
+            std::fs::write(
+                side_file(&out, ".key"),
+                format!(
+                    "{binary}\n{}\n-DX\n-c\n{}",
+                    header.display(),
+                    file.display()
+                ),
+            )
+            .unwrap();
+            let list: Vec<String> = deps.iter().map(|d| d.display().to_string()).collect();
+            std::fs::write(
+                side_file(&out, ".d"),
+                format!("{}: {}\n", out.display(), list.join(" \\\n  ")),
+            )
+            .unwrap();
+            (out, file)
+        };
+        let pch_h = src.join("pch.h");
+        let other_h = src.join("Other.h");
+        for h in [&pch_h, &other_h] {
+            std::fs::write(h, "#pragma once\n").unwrap();
+            set_time(h, built - std::time::Duration::from_secs(60));
+        }
+        let (game, game_cpp) = make("0000000a", "clangd 1", &pch_h, &[&pch_h]);
+        make("0000000b", "clangd 1", &other_h, &[&other_h]);
+        make("0000000c", "clangd 2", &pch_h, &[&pch_h]);
+
+        assert!(stale_after_save(&dir, "clangd 1", std::slice::from_ref(&pch_h)).is_empty());
+
+        set_time(&pch_h, SystemTime::now());
+        set_time(&other_h, SystemTime::now());
+        let stale = stale_after_save(&dir, "clangd 1", &[PathBuf::from("/elsewhere/PCH.H")]);
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        assert_eq!(stale[0].out, game);
+        assert_eq!(stale[0].header, pch_h);
+        assert_eq!(stale[0].file, game_cpp.display().to_string());
+
+        let both = stale_after_save(&dir, "clangd 1", &[pch_h.clone(), other_h.clone()]);
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(stale_after_save(&dir, "clangd 1", &[src.join("a.cpp")]).is_empty());
+        assert!(stale_after_save(&dir, "clangd 3", std::slice::from_ref(&pch_h)).is_empty());
+    }
+
+    #[test]
+    fn reads_header_and_file_from_key() {
+        assert_eq!(
+            header_and_file_in_key("b 1 2\n/w/pch.h\n-DX\n-c\n/w/a.cpp", "b 1 2"),
+            Some(("/w/pch.h", "/w/a.cpp"))
+        );
+        assert_eq!(
+            header_and_file_in_key("b\nC:\\w\\pch.h\n\nC:\\w\\a.cpp", "b"),
+            Some(("C:\\w\\pch.h", "C:\\w\\a.cpp"))
+        );
+        assert_eq!(
+            header_and_file_in_key("b\n/w/pch.h\n-DX\n/w/a.cpp", "c"),
+            None
+        );
+        assert_eq!(header_and_file_in_key("b\n/w/pch.h", "b"), None);
     }
 
     #[test]
