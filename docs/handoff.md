@@ -4,6 +4,25 @@
 
 ---
 
+## 2026-12-07 · Claude · 프로젝트 파일 조건의 and/or 판정 (`msbuild-conditions`)
+
+사용자가 고름: 개선 후보 "조건의 and/or 읽기". 예전에는 조건에 `and`/`or`가 있으면 판정하지 않고 맞는 것으로 쳤다. 그래서 `'$(Configuration)'=='Debug' and '$(Platform)'=='Win32'` 같은 블록이 Debug|x64에서도 읽혀, 다른 구성 블록이 뒤에 있으면 툴셋·include 경로·define·PCH 설정을 덮었다(대략 읽기와 `ToolsetNeeds` 모두).
+
+### 한 일
+- `ide-core::condition`(새 모듈), `compdb::condition_matches`는 이것을 부른다.
+  - 따옴표 문자열, `==` `!=` `<` `>` `<=` `>=`, `and`·`or`(대소문자 무관), `!`, 괄호, 함수 호출(`Exists(...)` 등). XML 문자 참조(`&apos;` 등)도 푼다.
+  - `$(Configuration)`·`$(Platform)`만 펼친다(속성 이름 대소문자 무관). 다른 속성은 글자 그대로 비교한다: 예전과 같은 결과(`'$(X)'=='true'`는 아님, `!=`는 맞음).
+  - 함수와 숫자가 아닌 크기 비교는 "모름". `and`·`or`는 모름을 넣어 셈하고(한쪽이 아니면 `and`는 아님), 끝까지 모름이면 맞음으로 친다. 해석할 수 없는 조건도 맞음(예전과 같음).
+  - 구성의 플랫폼이 x86이면 `$(Platform)`을 Win32로 펼친다(예전의 x86=Win32 맞춤과 같은 뜻).
+- 예전 `matches_simple_conditions` 시험은 새 모듈 시험으로 옮겼다.
+
+### 확인한 것
+- macOS: fmt·clippy·전체 테스트. 새 시험 `evaluates_single_comparisons_like_before`, `evaluates_and_or_not_and_parentheses`, `unknown_parts_only_decide_when_the_rest_does_not`, `reads_settings_of_and_or_conditions_for_selected_configuration_only`(include·define·PCH), `reads_toolset_of_selected_configuration_only`에 and 조건 경우 더함(Win32 블록이 뒤에 있어도 x64는 v142).
+
+### 확인 못 한 것
+- Windows 검사: winbox 연결이 끊겼다(글자 처리만 바뀌어 OS 차이는 없을 것으로 봄).
+- 다른 속성 값(`$(UseDebugLibraries)` 등)은 여전히 모른다. 프로젝트 파일 안의 속성 정의를 따라가 읽지는 않는다.
+
 ## 2026-12-07 · Claude · 저장한 헤더로 PCH 다시 만들기 (`pch-refresh`)
 
 사용자가 고름: 개선 후보 "pch.h 저장 때 PCH 다시 만들기". 후보에 적은 "그 세션 동안 PCH 없이 색인"은 정확하지 않았다: LLVM 23.1.0 소스를 보니 실행 중인 clangd는 저장한 헤더 때문에 다른 파일을 다시 색인하지 않는다(배경 색인은 컴파일 명령이 바뀔 때만). 낡은 PCH가 실제로 문제 되는 때는 (1) 다음에 열 때 지난번 명령을 못 쓰고 PCH부터 다시 만드느라 늦게 뜨는 것(사용자 프로젝트 복사본에서 PCH 만들기 5.5~6.3초), (2) 세션 중 clangd가 다시 뜰 때(멈춘 뒤 다시 뜨기 등) PCH 없이 색인하는 것. 저장 때 다시 만들면 둘 다 없어진다.
@@ -84,7 +103,7 @@
 - winbox가 꺼져 있어 확인 없이 로컬 `main`에 합쳤고, 사용자가 고른 뒤 GitHub에 올렸다.
 - 뒤에 winbox가 켜져 Windows fmt·clippy·전체 테스트는 통과했다(`quick-reopen` 위에서).
 - 실제 확인은 winbox에서 할 수 없다: 문제의 서버 프로젝트(Core·Protocol, x64 v142·Win32 v141, UnityRelease|x64)와 `eval-ide` 폴더가 winbox에 없고(a5cb07e도 없음, 다른 PC로 보임), winbox에는 Visual Studio 18 Insiders(v145) 하나뿐이라 v142/v143이 섞인 상황을 만들 수 없다. 그 PC에서: IDE 다시 빌드 → 서버 프로젝트 열기 → 전체 다시 색인(약 11분) → 컴파일러 14.29, Protocol 포함 PCH 11개, 빌드 때 "툴셋 없음" 안내가 안 뜨는지 본다.
-- 조건이 `and`/`or`로 묶인 경우는 예전처럼 맞는 것으로 친다(대략 읽기 전체와 같은 한계).
+- 조건이 `and`/`or`로 묶인 경우는 예전처럼 맞는 것으로 친다(대략 읽기 전체와 같은 한계). → 2026-12-07 `msbuild-conditions`에서 판정하게 고침.
 
 ## 2026-12-05 · Claude · winbox에서 못 했던 확인 (`windows-check`)
 
