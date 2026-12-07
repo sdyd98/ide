@@ -1069,6 +1069,24 @@ mod tests {
             Some("v140")
         );
 
+        let joined = r#"<Project>
+  <PropertyGroup Condition="'$(Configuration)'=='UnityRelease' and '$(Platform)'=='x64'">
+    <PlatformToolset>v142</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='UnityRelease' and '$(Platform)'=='Win32'">
+    <PlatformToolset>v141</PlatformToolset>
+  </PropertyGroup>
+</Project>"#;
+        assert_eq!(
+            toolset_in_project(joined, "UnityRelease|x64").as_deref(),
+            Some("v142")
+        );
+        assert_eq!(
+            toolset_in_project(joined, "UnityRelease|Win32").as_deref(),
+            Some("v141")
+        );
+        assert_eq!(toolset_in_project(joined, "Debug|x64"), None);
+
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("Core.vcxproj"), xml).unwrap();
         let solution = Solution {

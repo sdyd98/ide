@@ -2,6 +2,7 @@ pub mod build;
 pub mod buildfiles;
 pub mod clangd;
 pub mod compdb;
+mod condition;
 mod pch;
 pub mod project;
 pub mod recent;

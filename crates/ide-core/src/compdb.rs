@@ -780,32 +780,7 @@ impl PchSetting {
 }
 
 pub(crate) fn condition_matches(condition: Option<&str>, configuration: &str) -> bool {
-    let Some(cond) = condition.map(str::trim).filter(|c| !c.is_empty()) else {
-        return true;
-    };
-    let (op, negate) = if cond.contains("!=") {
-        ("!=", true)
-    } else if cond.contains("==") {
-        ("==", false)
-    } else {
-        return true;
-    };
-    let Some((lhs, rhs)) = cond.split_once(op) else {
-        return true;
-    };
-    if cond.contains(" and ") || cond.contains(" or ") || cond.contains(" And ") {
-        return true;
-    }
-    let (config, platform) = configuration.split_once('|').unwrap_or((configuration, ""));
-    let unquote = |s: &str| s.trim().trim_matches('\'').to_string();
-    let lhs = unquote(lhs)
-        .replace("$(Configuration)", config)
-        .replace("$(Platform)", platform);
-    let rhs = unquote(rhs);
-    let equal = lhs.eq_ignore_ascii_case(&rhs)
-        || (platform.eq_ignore_ascii_case("x86")
-            && lhs.replace(platform, "Win32").eq_ignore_ascii_case(&rhs));
-    equal != negate
+    crate::condition::matches(condition, configuration)
 }
 
 pub(crate) fn blocks<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
@@ -1312,28 +1287,6 @@ mod tests {
     }
 
     #[test]
-    fn matches_simple_conditions() {
-        let c = "'$(Configuration)|$(Platform)'=='Debug|x64'";
-        assert!(condition_matches(Some(c), "Debug|x64"));
-        assert!(!condition_matches(Some(c), "Release|x64"));
-        assert!(condition_matches(Some(c), "debug|X64"));
-        assert!(condition_matches(
-            Some("'$(Configuration)'=='Debug'"),
-            "Debug|x64"
-        ));
-        assert!(!condition_matches(
-            Some("'$(Configuration)'!='Debug'"),
-            "Debug|x64"
-        ));
-        assert!(condition_matches(
-            Some("'$(Configuration)|$(Platform)'=='Debug|Win32'"),
-            "Debug|x86"
-        ));
-        assert!(condition_matches(Some("Exists('a.props')"), "Debug|x64"));
-        assert!(condition_matches(None, "Debug|x64"));
-    }
-
-    #[test]
     fn reads_sample_vcxproj_settings() {
         let xml = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1359,6 +1312,36 @@ mod tests {
         let r = read_vcxproj_settings(&xml, "Release|x64");
         assert!(r.defines.contains(&"NDEBUG".to_string()));
         assert!(!r.defines.contains(&"_DEBUG".to_string()));
+    }
+
+    #[test]
+    fn reads_settings_of_and_or_conditions_for_selected_configuration_only() {
+        let xml = r#"<Project>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug' and '$(Platform)'=='x64'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>x64inc</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN64;_DEBUG</PreprocessorDefinitions>
+      <PrecompiledHeader>Use</PrecompiledHeader>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug' And '$(Platform)'=='Win32'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>win32inc</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32;_DEBUG</PreprocessorDefinitions>
+      <PrecompiledHeader Condition="'$(Configuration)'=='Debug' or '$(Configuration)'=='Test'">NotUsing</PrecompiledHeader>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>"#;
+        let x64 = read_vcxproj_settings(xml, "Debug|x64");
+        assert_eq!(x64.include_dirs, vec!["x64inc"]);
+        assert_eq!(x64.defines, vec!["WIN64", "_DEBUG"]);
+        assert_eq!(x64.pch.mode.as_deref(), Some("Use"));
+        let win32 = read_vcxproj_settings(xml, "Debug|Win32");
+        assert_eq!(win32.include_dirs, vec!["win32inc"]);
+        assert_eq!(win32.defines, vec!["WIN32", "_DEBUG"]);
+        assert_eq!(win32.pch.mode.as_deref(), Some("NotUsing"));
+        let release = read_vcxproj_settings(xml, "Release|x64");
+        assert!(release.include_dirs.is_empty() && release.defines.is_empty());
     }
 
     #[test]
