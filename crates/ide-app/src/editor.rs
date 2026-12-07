@@ -291,6 +291,45 @@ impl EditorWorkspace {
             .map(|t| t.relative_path.as_path())
     }
 
+    pub fn active_file_path(&self) -> Option<&Path> {
+        self.active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)
+            .map(|t| t.path.as_path())
+    }
+
+    pub fn type_into_active_file(&self, text: &str, window: &mut Window, cx: &mut App) -> bool {
+        let Some(tab) = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)
+        else {
+            return false;
+        };
+        let text = text.to_string();
+        tab.editor
+            .update(cx, |state, cx| state.insert(text, window, cx));
+        true
+    }
+
+    pub fn scroll_active_file_down(&self, px_down: f64, cx: &mut App) -> bool {
+        let Some(tab) = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)
+        else {
+            return false;
+        };
+        tab.editor.update(cx, |state, cx| {
+            let before = state.scroll_y_f64();
+            state.scroll_by_y_f64(-px_down, cx);
+            if (state.scroll_y_f64() - before).abs() < 0.5 {
+                state.scroll_by_y_f64(-before, cx);
+            }
+        });
+        true
+    }
+
     pub fn active_relative_path(&self) -> Option<PathBuf> {
         match self.active.and_then(|ix| self.tabs.get(ix)) {
             Some(WorkspaceTab::File(t)) => Some(t.rel_path_buf.clone()),
