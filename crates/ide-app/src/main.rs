@@ -278,6 +278,7 @@ struct Workbench {
     clangd_cdb: Option<CdbReport>,
     clangd_generation: u64,
     compdb_generation: u64,
+    project_installed_at: Option<Instant>,
     clangd_popover_open: bool,
     clangd_restart_pending: bool,
     clangd_started_for_project: bool,
@@ -654,6 +655,7 @@ impl Workbench {
             clangd_cdb: None,
             clangd_generation: 0,
             compdb_generation: 0,
+            project_installed_at: None,
             clangd_popover_open: false,
             clangd_restart_pending: false,
             clangd_started_for_project: false,
@@ -1397,6 +1399,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.project_installed_at = Some(Instant::now());
         window.set_window_title(&window_title_for(&project, plan.solution.as_deref()));
         self.project = Some(project.clone());
         self.solution = None;
@@ -2797,6 +2800,12 @@ impl Workbench {
                                 }
                                 ClangdEvent::Indexed => {
                                     wb.clangd_phase = ClangdPhase::Ready;
+                                    if let Some(at) = wb.project_installed_at.take() {
+                                        eprintln!(
+                                            "[ide] 정밀 탐색 준비: 프로젝트를 연 뒤 {}ms",
+                                            at.elapsed().as_millis()
+                                        );
+                                    }
                                 }
                                 ClangdEvent::FileReady { .. } => {}
                                 ClangdEvent::MissingIncludes { path, includes } => {
