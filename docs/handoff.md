@@ -4,6 +4,30 @@
 
 ---
 
+## 2026-12-08 · Claude · 저장 → 변경 목록 더 빠르게 (`review-scoped`)
+
+사용자가 고름: "저장 → 변경 목록 더 빠르게". Windows 사용자 프로젝트에서 280~316ms로 목표(300ms)에 겨우 맞던 것.
+
+### 한 일
+- winbox에서 단계별로 쟀다(자세한 값은 `docs/perf.md`). git을 한 번 띄울 때마다 약 50ms가 고정으로 들고, 전체 `add --all`의 폴더 훑기는 33ms였다.
+- `ide-core::review`
+  - `ScanScope`(전체 / 경로 목록)와 `PendingScan`(감시·저장이 알려 준 경로를 모았다가 이번에 무엇을 훑을지 정함)을 더했다. `ReviewRepo::changes_in(scope)`. `changes()`는 전체.
+  - 경로 목록이면 `git --literal-pathspecs add --all -- <경로>`. 없어진 경로는 가장 가까운 남은 폴더로, 맨 위까지 가면 전체로. git이 거부하면 전체로 다시.
+  - 전체로 훑는 때: 처음, 수동 새로 고침, 실패 뒤, Rescan, 경로 64개 넘음, 마지막 전체 훑기에서 60초 지남.
+  - `write-tree`와 `diff-index --cached`(기준점 비교)를 두 스레드로 동시에.
+- `ide-core::watch`: `FileEvent::Rescan(루트)`를 더했다. notify가 이벤트를 놓쳤다고 알리면(Windows 버퍼 넘침, macOS MustScanSubDirs) 보낸다. 앱은 파일 색인을 다시 훑고 다음 변경 목록은 전체로 훑는다. 전에는 이 알림을 버렸다.
+- `ide-app`: 감시 이벤트와 저장한 파일 경로를 `PendingScan`에 적고, 갱신 때 꺼내 쓴다. 로그 `[ide] 변경 목록 갱신: … (Nms · 전체 | 바뀐 곳 N개)`.
+
+### 결과 (release, 측정 모드 `IDE_PERF_RUN=edit`)
+- Mac 샘플(462KB 파일 있는 복사본): 189~205ms → 118~167ms.
+- Windows 사용자 프로젝트(`mmosvr.sln`): 정밀 탐색 끔 147~185ms, 켬 180~199ms(전에는 280~316ms).
+- 검사: Mac과 winbox 모두 fmt·clippy·test 통과, winbox 실제 PCH 테스트 통과.
+
+### 남은 것 / 확인 못 한 것
+- 맨 위 폴더 파일을 지우거나 IDE가 맨 위 폴더 파일을 저장하면(임시 파일 → 바꿔 끼움) 전체를 훑는다. 사용자 프로젝트는 소스가 하위 폴더에 있어 해당이 적다.
+- 감시가 걸러 낸 경로(맨 위 `.gitignore`)인데 그림자 저장소가 이미 추적하던 파일이 바뀌면 다음 전체 훑기(최대 60초 뒤 첫 갱신)까지 목록에 늦게 뜬다.
+- 실제 창에서 손으로 저장해 보는 확인은 하지 않았다(측정 모드는 파일을 직접 쓴다). 테스트로 IDE 저장 방식(임시 파일 → 바꿔 끼움)과 같은 경로 묶음이 전체 훑기와 같은 결과를 내는 것은 확인했다.
+
 ## 2026-12-08 · Claude · Windows 화면 점검 (`windows-screen-check`, 기록만)
 
 사용자가 고름: "Windows 화면 점검". 12-04 이후 Windows 창으로 확인하지 않고 합친 것을 winbox에서 봤다. winbox를 쓰는 중일 수 있어 키 입력·클릭은 보내지 않았다. 창은 guictl로 띄우고, 화면이 아니라 IDE 창만 `PrintWindow`로 받았다. 최소화·복원은 `ShowWindow`(복원은 활성화하지 않는 4번). 쓴 스크립트는 winbox `%USERPROFILE%\guictl\W.cs`, `wincheck2.ps1`, `closecheck.ps1`, `perfshot.ps1`.

@@ -44,7 +44,7 @@ use ide_core::clangd::{
 use ide_core::compdb::{self, CdbReport, CdbRequest, CdbSource};
 use ide_core::project::{FileIndex, Project};
 use ide_core::recent::{RecentEntry, RecentList};
-use ide_core::review::{ChangeSet, DiffOptions, FileChange, ReviewRepo};
+use ide_core::review::{ChangeSet, DiffOptions, FileChange, PendingScan, ReviewRepo, ScanScope};
 use ide_core::solution::{self, OpenPlan, Solution, SolutionProject};
 use ide_core::symbols::{
     self, MacroRules, OutlineItem, Symbol, SymbolIndex, SymbolKind, UsageScope,
@@ -299,6 +299,7 @@ struct Workbench {
     diff_options: DiffOptions,
     review_refresh_pending: bool,
     last_review_refresh: Option<Instant>,
+    review_pending: PendingScan,
     review_jobs: ReviewJobs,
     review_generation: u64,
     _watcher: Option<ProjectWatcher>,
@@ -680,6 +681,7 @@ impl Workbench {
             diff_options: default_diff_options(),
             review_refresh_pending: false,
             last_review_refresh: None,
+            review_pending: PendingScan::default(),
             review_jobs: ReviewJobs::default(),
             review_generation: 0,
             _watcher: None,
@@ -1483,6 +1485,7 @@ impl Workbench {
         self.review_repo = None;
         self.changeset = None;
         self.review_refresh_pending = false;
+        self.review_pending = PendingScan::default();
         self.review_jobs = ReviewJobs::default();
         self.review_generation = self.review_generation.wrapping_add(1);
         self.status_notice_generation = self.status_notice_generation.wrapping_add(1);
@@ -1695,6 +1698,7 @@ impl Workbench {
     }
 
     fn start_review_repo(&mut self, project: Project, project_gen: u64, cx: &mut Context<Self>) {
+        self.review_pending.take_everything(Instant::now());
         self.review_generation = self.review_generation.wrapping_add(1);
         let review_gen = self.review_generation;
         self.changes_panel
@@ -1803,9 +1807,20 @@ impl Workbench {
         .detach();
     }
 
+    fn note_review_path(&mut self, root: &std::path::Path, path: &std::path::Path) {
+        let abs = project_tree::resolve_path(root, path);
+        match abs.strip_prefix(root) {
+            Ok(rel) => self.review_pending.note(rel),
+            Err(_) => self.review_pending.note_everything(),
+        }
+    }
+
     fn request_review_refresh(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.project.is_none() {
             return;
+        }
+        if manual {
+            self.review_pending.note_everything();
         }
         if self.review_jobs.request(manual) {
             self.run_review_job(cx);
@@ -1813,6 +1828,9 @@ impl Workbench {
     }
 
     fn finish_review_job(&mut self, ok: bool, cx: &mut Context<Self>) {
+        if !ok {
+            self.review_pending.note_everything();
+        }
         if self.review_jobs.finish(ok) {
             self.run_review_job(cx);
         }
@@ -1835,11 +1853,16 @@ impl Workbench {
             .update(cx, |p, cx| p.set_loading(true, cx));
 
         let started = Instant::now();
+        let scope = self.review_pending.take(started);
+        let scope_label = match &scope {
+            ScanScope::Everything => "전체".to_string(),
+            ScanScope::Paths(paths) => format!("바뀐 곳 {}개", paths.len()),
+        };
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let changeset = repo.changes()?;
+                    let changeset = repo.changes_in(&scope)?;
                     let issues = buildfiles::check(&project, &changeset);
                     Ok::<_, ide_core::review::ReviewError>((changeset, issues))
                 })
@@ -1857,7 +1880,7 @@ impl Workbench {
                 match outcome {
                     Ok((changeset, issues)) => {
                         eprintln!(
-                            "[ide] 변경 목록 갱신: 파일 {}개 · 빌드 경고 {}개 ({}ms)",
+                            "[ide] 변경 목록 갱신: 파일 {}개 · 빌드 경고 {}개 ({}ms · {scope_label})",
                             changeset.files.len(),
                             issues.len(),
                             started.elapsed().as_millis()
@@ -2185,11 +2208,8 @@ impl Workbench {
         let mut needs_compdb_restart = false;
 
         for event in events {
-            let event_path = match &event {
-                FileEvent::Changed(p) | FileEvent::Created(p) | FileEvent::Removed(p) => {
-                    p.as_path()
-                }
-            };
+            let event_path = event.path().as_path();
+            self.note_review_path(root, event_path);
             if is_solution_related_path(event_path) {
                 needs_solution_reload = true;
             }
@@ -2259,6 +2279,9 @@ impl Workbench {
                     }
                     needs_rescan = true;
                     tree_events.push(event);
+                }
+                FileEvent::Rescan(_) => {
+                    needs_rescan = true;
                 }
             }
         }
@@ -2466,10 +2489,11 @@ impl Workbench {
     }
 
     fn handle_file_saved(&mut self, saved_abs_path: PathBuf, cx: &mut Context<Self>) {
-        self.schedule_review_refresh(cx);
         let Some(project) = self.project.clone() else {
             return;
         };
+        self.note_review_path(project.root(), &saved_abs_path);
+        self.schedule_review_refresh(cx);
         if symbols::is_cpp_file(&saved_abs_path) {
             self.schedule_pch_refresh(saved_abs_path.clone(), cx);
         }
