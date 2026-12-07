@@ -40,7 +40,7 @@ use ide_core::clangd::{
     self, AskError, CallDir, Clangd, ClangdBinary, ClangdConfig, ClangdEvent, ClangdSettings,
     DOWNLOAD_MB, FileState,
 };
-use ide_core::compdb::{self, CdbReport, CdbRequest};
+use ide_core::compdb::{self, CdbReport, CdbRequest, CdbSource};
 use ide_core::project::{FileIndex, Project};
 use ide_core::recent::{RecentEntry, RecentList};
 use ide_core::review::{ChangeSet, DiffOptions, FileChange, ReviewRepo};
@@ -277,6 +277,7 @@ struct Workbench {
     clangd_binary: Option<ClangdBinary>,
     clangd_cdb: Option<CdbReport>,
     clangd_generation: u64,
+    compdb_generation: u64,
     clangd_popover_open: bool,
     clangd_restart_pending: bool,
     clangd_started_for_project: bool,
@@ -652,6 +653,7 @@ impl Workbench {
             clangd_binary: None,
             clangd_cdb: None,
             clangd_generation: 0,
+            compdb_generation: 0,
             clangd_popover_open: false,
             clangd_restart_pending: false,
             clangd_started_for_project: false,
@@ -2513,7 +2515,7 @@ impl Workbench {
             return;
         }
         self.clangd_started_for_project = true;
-        self.launch_clangd(cx);
+        self.launch_clangd_reusing(true, cx);
     }
 
     fn active_configuration(&self) -> Option<&str> {
@@ -2544,6 +2546,10 @@ impl Workbench {
     }
 
     fn launch_clangd(&mut self, cx: &mut Context<Self>) {
+        self.launch_clangd_reusing(false, cx);
+    }
+
+    fn launch_clangd_reusing(&mut self, reuse_previous_commands: bool, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
             self.clangd_phase = ClangdPhase::NoProject;
             cx.notify();
@@ -2562,6 +2568,8 @@ impl Workbench {
         self.clangd_phase = ClangdPhase::Starting;
         cx.notify();
 
+        self.compdb_generation = self.compdb_generation.wrapping_add(1);
+        let reuse_previous_commands = reuse_previous_commands && self.solution.is_some();
         let solution = self.solution.clone();
         let vs = select_vs_for_build(
             &self.vs_installs,
@@ -2608,21 +2616,30 @@ impl Workbench {
                     let Some(binary) = clangd::find(&settings) else {
                         return LaunchOutcome::MissingBinary(settings);
                     };
-                    let req = CdbRequest {
-                        root: &root,
-                        solution: solution.as_ref(),
-                        vs: vs.as_ref(),
-                        settings: &build_settings,
-                        pch_clangd: binary.pch.then_some(binary.path.as_path()),
-                    };
-                    let cdb = match compdb::generate(&req) {
-                        Ok(report) => report,
-                        Err(err) => {
-                            return LaunchOutcome::CompdbFailed {
-                                settings,
-                                binary,
-                                error: err.to_string(),
+                    let pch_clangd = binary.pch.then_some(binary.path.as_path());
+                    let previous = reuse_previous_commands
+                        .then(|| compdb::previous(&root, pch_clangd))
+                        .flatten();
+                    let cdb = match previous {
+                        Some(report) => report,
+                        None => {
+                            let req = CdbRequest {
+                                root: &root,
+                                solution: solution.as_ref(),
+                                vs: vs.as_ref(),
+                                settings: &build_settings,
+                                pch_clangd,
                             };
+                            match compdb::generate(&req) {
+                                Ok(report) => report,
+                                Err(err) => {
+                                    return LaunchOutcome::CompdbFailed {
+                                        settings,
+                                        binary,
+                                        error: err.to_string(),
+                                    };
+                                }
+                            }
                         }
                     };
                     let (tx, rx) = watch_bridge::channel::<ClangdEvent>();
@@ -2716,6 +2733,7 @@ impl Workbench {
                         if let Some(notice) = format_failed_projects_notice(&cdb.failed_projects) {
                             wb.set_transient_notice(notice, cx);
                         }
+                        let reused = matches!(cdb.source, CdbSource::Previous);
                         wb.clangd_settings = settings;
                         wb.clangd_binary = Some(binary);
                         wb.clangd_cdb = Some(cdb);
@@ -2727,6 +2745,9 @@ impl Workbench {
                         wb.last_prefetched_active = None;
                         wb.prefetch_counterparts_for_active_tab(cx);
                         wb.start_clangd_event_loop(project_gen, clangd_gen, rx, cx);
+                        if reused {
+                            wb.refresh_commands_after_reuse(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -2844,10 +2865,95 @@ impl Workbench {
         .detach();
     }
 
+    fn refresh_commands_after_reuse(&mut self, cx: &mut Context<Self>) {
+        let Some(binary) = self.clangd.as_ref().map(|c| c.binary().clone()) else {
+            return;
+        };
+        let Some(root) = self.project.as_ref().map(|p| p.root().to_path_buf()) else {
+            return;
+        };
+        let project_gen = self.project_generation;
+        let clangd_gen = self.clangd_generation;
+        self.compdb_generation = self.compdb_generation.wrapping_add(1);
+        let compdb_gen = self.compdb_generation;
+        let solution = self.solution.clone();
+        let vs = select_vs_for_build(
+            &self.vs_installs,
+            self.required_toolsets(),
+            self.build_settings.toolset_override.as_deref(),
+        )
+        .cloned();
+        let build_settings = self.effective_build_settings_for_compdb();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let req = CdbRequest {
+                        root: &root,
+                        solution: solution.as_ref(),
+                        vs: vs.as_ref(),
+                        settings: &build_settings,
+                        pch_clangd: binary.pch.then_some(binary.path.as_path()),
+                    };
+                    compdb::generate(&req)
+                })
+                .await;
+
+            let _ = this.update(cx, |wb, cx| {
+                if wb.project_generation != project_gen
+                    || wb.clangd_generation != clangd_gen
+                    || wb.compdb_generation != compdb_gen
+                {
+                    return;
+                }
+                match result {
+                    Ok(cdb) => {
+                        eprintln!(
+                            "[ide] 컴파일 명령 새로 만듦: {} ({}개 파일, {})",
+                            cdb.source.label(),
+                            cdb.file_count,
+                            if cdb.unchanged {
+                                "지난번과 같음"
+                            } else {
+                                "바뀌어 clangd 다시 시작"
+                            }
+                        );
+                        if let Some(notice) = format_failed_projects_notice(&cdb.failed_projects) {
+                            wb.set_transient_notice(notice, cx);
+                        }
+                        if !cdb.unchanged
+                            && let Some(clangd) = wb.clangd.clone()
+                        {
+                            let next = cdb.clone();
+                            cx.background_executor()
+                                .spawn(async move { clangd.restart(next) })
+                                .detach();
+                            wb.clangd_missing_includes.clear_active();
+                            wb.sync_missing_includes_to_editor(cx);
+                            wb.clangd_phase = ClangdPhase::Starting;
+                        }
+                        wb.clangd_cdb = Some(cdb);
+                    }
+                    Err(err) => {
+                        eprintln!("[ide] 컴파일 명령 새로 만들기 실패: {err}");
+                        wb.set_transient_notice(
+                            format!("컴파일 명령을 새로 만들지 못해 지난번 것으로 탐색해요: {err}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn restart_clangd_with_fresh_compdb(&mut self, cx: &mut Context<Self>) {
         if self.clangd_settings.disabled {
             return;
         }
+        self.compdb_generation = self.compdb_generation.wrapping_add(1);
         let Some(clangd) = self.clangd.clone() else {
             self.launch_clangd(cx);
             return;

@@ -342,6 +342,7 @@ mod tests {
             failed_projects: Vec::new(),
             stale_index: Vec::new(),
             pch_count: 2,
+            unchanged: false,
         }
     }
 

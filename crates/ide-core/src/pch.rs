@@ -204,18 +204,39 @@ fn side_file(out: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+pub(crate) fn reusable_count(cdb_dir: &Path, clangd: Option<&Path>) -> Option<usize> {
+    let outs: Vec<PathBuf> = std::fs::read_dir(cdb_dir.join(DIR_NAME))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "pch"))
+        .collect();
+    if outs.is_empty() {
+        return Some(0);
+    }
+    let binary = format!("{}\n", binary_key(clangd?));
+    outs.iter()
+        .all(|out| {
+            std::fs::read_to_string(side_file(out, ".key")).is_ok_and(|k| k.starts_with(&binary))
+                && deps_unchanged(out)
+        })
+        .then_some(outs.len())
+}
+
 fn is_fresh(g: &Group) -> bool {
-    let Ok(built) = std::fs::metadata(&g.out).and_then(|m| m.modified()) else {
-        return false;
-    };
-    if std::fs::read_to_string(side_file(&g.out, ".key"))
+    std::fs::read_to_string(side_file(&g.out, ".key"))
         .ok()
         .as_deref()
-        != Some(&g.key)
-    {
+        == Some(&g.key)
+        && deps_unchanged(&g.out)
+}
+
+fn deps_unchanged(out: &Path) -> bool {
+    let Ok(built) = std::fs::metadata(out).and_then(|m| m.modified()) else {
         return false;
-    }
-    let Ok(deps) = std::fs::read_to_string(side_file(&g.out, ".d")) else {
+    };
+    let Ok(deps) = std::fs::read_to_string(side_file(out, ".d")) else {
         return false;
     };
     let deps = parse_depfile(&deps);
@@ -318,6 +339,54 @@ mod tests {
             command: None,
             pch,
         }
+    }
+
+    #[test]
+    fn reuses_previous_pch_only_when_fresh_and_from_same_clangd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clangd = tmp.path().join("clangd");
+        std::fs::write(&clangd, "a").unwrap();
+        let other = tmp.path().join("clangd-other");
+        std::fs::write(&other, "b").unwrap();
+        let cdb = tmp.path().join("cdb");
+        assert_eq!(reusable_count(&cdb, None), Some(0));
+
+        let dir = cdb.join(DIR_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = tmp.path().join("pch.h");
+        std::fs::write(&header, "#pragma once\n").unwrap();
+        let out = dir.join("0000abcd.pch");
+        std::fs::write(&out, "pch").unwrap();
+        std::fs::write(
+            side_file(&out, ".key"),
+            format!("{}\n{}\n-DX\na.cpp", binary_key(&clangd), header.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            side_file(&out, ".d"),
+            format!("{}: {}\n", out.display(), header.display()),
+        )
+        .unwrap();
+        let built = std::fs::metadata(&out).unwrap().modified().unwrap();
+        let older = built - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&header)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        assert_eq!(reusable_count(&cdb, Some(&clangd)), Some(1));
+        assert_eq!(reusable_count(&cdb, Some(&other)), None);
+        assert_eq!(reusable_count(&cdb, None), None);
+
+        std::fs::File::options()
+            .write(true)
+            .open(&header)
+            .unwrap()
+            .set_modified(built + std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(reusable_count(&cdb, Some(&clangd)), None);
     }
 
     #[test]
