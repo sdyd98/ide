@@ -1667,7 +1667,7 @@ impl Workbench {
 
         self.start_file_scan(project.clone(), generation, cx);
         self.start_solution_and_branch_load(project.clone(), generation, true, cx);
-        self.start_symbol_index(project.clone(), generation, cx);
+        self.start_symbol_index(project.clone(), generation, true, cx);
         self.request_review_refresh(true, cx);
         self.start_watcher(project, generation, window, cx);
         cx.notify();
@@ -2468,7 +2468,13 @@ impl Workbench {
         notice_gen
     }
 
-    fn start_symbol_index(&mut self, project: Project, project_gen: u64, cx: &mut Context<Self>) {
+    fn start_symbol_index(
+        &mut self,
+        project: Project,
+        project_gen: u64,
+        reuse_cache: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self.symbol_index.clone() else {
             return;
         };
@@ -2515,7 +2521,7 @@ impl Workbench {
                         Err(e) => vec![format!(".ide/macros.txt 읽기 실패: {e}")],
                     };
                     let mut last_sent = Instant::now() - Duration::from_secs(1);
-                    index_for_bg.build(|done, total| {
+                    let report = |done: usize, total: usize| {
                         if done == 0
                             || done >= total
                             || last_sent.elapsed() >= Duration::from_millis(50)
@@ -2523,23 +2529,32 @@ impl Workbench {
                             progress_tx.send((done, total));
                             last_sent = Instant::now();
                         }
-                    });
+                    };
+                    let reused = if reuse_cache {
+                        index_for_bg.build_reusing_cache(report)
+                    } else {
+                        index_for_bg.build(report);
+                        0
+                    };
                     drop(progress_tx);
                     (
                         warnings,
                         index_for_bg.file_count(),
                         index_for_bg.symbol_count(),
+                        reused,
                         started.elapsed().as_millis(),
                     )
                 })
                 .await;
 
-            let _ = this.update(cx, |wb, cx| {
+            let current = this.update(cx, |wb, cx| {
                 if wb.project_generation != project_gen || wb.symbol_generation != sym_gen {
-                    return;
+                    return false;
                 }
-                let (warnings, files, syms, took_ms) = outcome;
-                eprintln!("[ide] 심볼 색인 완료: 파일 {files}개 · 심볼 {syms}개 ({took_ms}ms)");
+                let (warnings, files, syms, reused, took_ms) = outcome;
+                eprintln!(
+                    "[ide] 심볼 색인 완료: 파일 {files}개 · 심볼 {syms}개 ({took_ms}ms · 저장해 둔 것 {reused}개 재사용)"
+                );
                 wb.symbol_indexing = None;
                 if let Some(run) = &mut wb.perf {
                     run.index_ready = true;
@@ -2563,7 +2578,23 @@ impl Workbench {
                 }
                 wb.refresh_open_diff_changed_symbols(cx);
                 cx.notify();
+                true
             });
+            if !matches!(current, Ok(true)) {
+                return;
+            }
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let started = Instant::now();
+                    (index.save_cache(), started.elapsed().as_millis())
+                })
+                .await;
+            match saved {
+                (Ok(true), took_ms) => eprintln!("[ide] 심볼 색인 저장 ({took_ms}ms)"),
+                (Ok(false), _) => {}
+                (Err(e), _) => eprintln!("[ide] 심볼 색인 저장 실패: {e}"),
+            }
         })
         .detach();
     }
@@ -2950,7 +2981,7 @@ impl Workbench {
         };
         let project_gen = self.project_generation;
         self.set_transient_notice("매크로 규칙을 반영해 심볼을 다시 색인해요…", cx);
-        self.start_symbol_index(project, project_gen, cx);
+        self.start_symbol_index(project, project_gen, false, cx);
     }
 
     fn stop_clangd_process(&mut self, cx: &mut Context<Self>) {
