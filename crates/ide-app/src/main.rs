@@ -9494,7 +9494,6 @@ fn format_unsaved_prompt(dirty_names: &[String]) -> (String, String) {
     (message, lines.join("\n"))
 }
 
-#[cfg(target_os = "macos")]
 fn vim_status_segment(status: VimStatus) -> impl IntoElement {
     let (fg, bg) = match status.mode {
         VimMode::Normal => (TEXT, SELECTED_INACTIVE_BG),
@@ -9527,6 +9526,7 @@ fn vim_status_segment(status: VimStatus) -> impl IntoElement {
         })
 }
 
+#[cfg(target_os = "macos")]
 actions!(ide_app_menu, [Quit]);
 
 #[cfg(target_os = "macos")]
