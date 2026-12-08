@@ -4,6 +4,24 @@
 
 ---
 
+## 2026-12-08 · Claude · Windows 컴파일 깨짐 고침 (`fix-windows-cfg`)
+
+다른 작업에서 "최신판(d09dfbc)이 Windows에서 컴파일되지 않는다"는 알림이 옴. GitHub CI(Windows)도 같은 커밋에서 실패.
+
+### 원인
+- Vim 모드 커밋에서 상태 줄 함수 `vim_status_segment`를 `actions!(ide_app_menu, [Quit])` 바로 위에 넣으면서, 그 위의 `#[cfg(target_os = "macos")]` 한 줄이 새 함수에 붙었다. Windows에서는 함수가 빠지고(E0425) 그 함수만 쓰던 가져오기 2개가 안 쓰임 경고(-D warnings로 오류)가 됐다. Mac 검사로는 잡히지 않는다.
+
+### 한 일
+- 그 줄을 원래 자리(`actions!(ide_app_menu, [Quit])` 위)로 되돌렸다. Vim 모드 전과 비교해 `cfg` 줄 차이가 없다.
+
+### 확인한 것
+- Mac fmt·clippy·test 통과.
+- winbox가 꺼져 있어, Mac에서 `ide-app/src`의 `target_os = "macos"`를 잠시 `"linux"`로 바꿔 clippy를 돌렸다. 고치기 전 판은 CI와 같은 오류 3개, 고친 판은 오류 없음. (Windows 전용 `cfg(windows)` 코드는 이 방법으로 검사되지 않는다. 다만 Vim 모드는 Windows 전용 코드를 건드리지 않았다.)
+
+### 다음 할 일
+- 합쳐서 올린 뒤 GitHub CI(Windows) 통과 확인.
+- 앞으로 `cfg` 근처를 고친 변경은 위 방법으로 Mac에서 macOS 아닌 쪽도 검사한다.
+
 ## 2026-12-08 · Claude · Vim 모드 (`vim-mode`)
 
 사용자 요청: "ide 조작 vim 으로 할 수 있게해줘". 범위 카드에서 "기본기 + 패널도 j/k"를 고름.
