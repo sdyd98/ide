@@ -9,6 +9,7 @@ use ide_core::clangd::{CallDir, CallEdge, Calls};
 use ide_core::symbols::{Symbol, Usage, UsageKind, UsageScope, Usages};
 
 use crate::keymap::{self, ShortcutId};
+use crate::list_nav::{self, ListFocus, ListKey};
 use crate::symbols_ui::{format_symbol_location, symbol_kind_visual, usage_kind_visual};
 use crate::theme::*;
 
@@ -132,7 +133,10 @@ pub struct FindPanel {
     library_mentions: usize,
     collapsed_groups: HashSet<String>,
     selected_key: Option<(PathBuf, u32, u32)>,
+    list: Option<ListFocus>,
 }
+
+type RowKey = (PathBuf, u32, u32);
 
 impl EventEmitter<FindPanelEvent> for FindPanel {}
 
@@ -155,6 +159,102 @@ impl FindPanel {
             library_mentions: 0,
             collapsed_groups: default_collapsed_groups(),
             selected_key: None,
+            list: None,
+        }
+    }
+
+    pub fn with_list(mut self, list: ListFocus) -> Self {
+        self.list = Some(list);
+        self
+    }
+
+    pub fn focus_handle(&self) -> Option<FocusHandle> {
+        self.list.as_ref().map(|l| l.focus_handle().clone())
+    }
+
+    fn marker(&self) -> Option<AnyElement> {
+        self.list.as_ref().map(|l| l.marker().into_any_element())
+    }
+
+    fn push_group_rows(&self, key: &str, items: &[&Usage], rows: &mut Vec<RowKey>) {
+        if self.collapsed_groups.contains(key) {
+            return;
+        }
+        rows.extend(items.iter().map(|u| (u.path.clone(), u.line, u.col)));
+    }
+
+    fn result_rows(&self) -> Vec<RowKey> {
+        let mut rows = Vec::new();
+        if !self.project_opened || self.status_message.is_some() {
+            return rows;
+        }
+        if let Some(calls) = &self.calls {
+            for (ix, edge) in calls.edges.iter().enumerate() {
+                let group_key = format!("call-edge:{ix}:{}", edge.other.qualified_name());
+                if edge.sites.is_empty() {
+                    rows.push((edge.other.path.clone(), edge.other.line, edge.other.col));
+                } else if !self.collapsed_groups.contains(&group_key) {
+                    rows.extend(
+                        edge.sites
+                            .iter()
+                            .map(|site| (site.path.clone(), site.line, site.col)),
+                    );
+                }
+            }
+        } else if let Some(usages) = &self.usages {
+            match self.mode {
+                FindViewMode::Usages => {
+                    let groups = group_usages(&usages.items);
+                    self.push_group_rows("group:calls", &groups.calls, &mut rows);
+                    self.push_group_rows("group:defs", &groups.defs_decls, &mut rows);
+                    self.push_group_rows("group:others", &groups.others, &mut rows);
+                    if !self.is_exact {
+                        self.push_group_rows(GROUP_UNCERTAIN, &groups.uncertain, &mut rows);
+                    }
+                }
+                FindViewMode::IncomingCalls => {
+                    let groups = group_incoming_calls(&usages.items);
+                    for (ix, (caller, list)) in groups.callers.iter().enumerate() {
+                        self.push_group_rows(&format!("caller:{ix}:{caller}"), list, &mut rows);
+                    }
+                    if !self.is_exact {
+                        self.push_group_rows(
+                            GROUP_UNCERTAIN_CALLS,
+                            &groups.uncertain_calls,
+                            &mut rows,
+                        );
+                    }
+                }
+                FindViewMode::OutgoingCalls => {}
+            }
+        }
+        let mut seen = HashSet::new();
+        rows.retain(|row| seen.insert(row.clone()));
+        rows
+    }
+
+    fn on_list_key(&mut self, key: ListKey, cx: &mut Context<Self>) -> bool {
+        match key {
+            ListKey::Open => {
+                let Some((path, line, col)) = self.selected_key.clone() else {
+                    return false;
+                };
+                cx.emit(FindPanelEvent::JumpTo { path, line, col });
+                true
+            }
+            ListKey::Expand | ListKey::Collapse => false,
+            _ => {
+                let rows = self.result_rows();
+                let Some(next) = list_nav::step(&rows, self.selected_key.as_ref(), key) else {
+                    return false;
+                };
+                self.selected_key = Some(next);
+                if let Some(list) = &self.list {
+                    list.request_reveal();
+                }
+                cx.notify();
+                true
+            }
         }
     }
 
@@ -910,6 +1010,8 @@ impl FindPanel {
         let other_col = edge.other.col;
         let has_sites = !edge.sites.is_empty();
         let other_path_for_hdr = other_path.clone();
+        let header_selected = !has_sites
+            && self.selected_key.as_ref() == Some(&(other_path.clone(), other_line, other_col));
 
         div()
             .flex()
@@ -917,12 +1019,16 @@ impl FindPanel {
             .child(
                 div()
                     .id(SharedString::from(format!("find-edge-hdr-{ix}")))
+                    .relative()
                     .mx_2()
                     .px_2()
                     .py_1()
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .when(header_selected, |d| {
+                        d.bg(rgb(SELECTED_BG)).children(self.marker())
+                    })
+                    .when(!header_selected, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -1020,6 +1126,7 @@ impl FindPanel {
 
                     div()
                         .id(SharedString::from(format!("find-edge-site-{ix}-{site_ix}")))
+                        .relative()
                         .mx_2()
                         .pl(px(22.))
                         .pr_2()
@@ -1030,7 +1137,9 @@ impl FindPanel {
                         .items_center()
                         .gap_1p5()
                         .text_size(px(FONT_SMALL))
-                        .when(is_selected, |r| r.bg(rgb(SELECTED_BG)))
+                        .when(is_selected, |r| {
+                            r.bg(rgb(SELECTED_BG)).children(self.marker())
+                        })
                         .when(!is_selected, |r| r.hover(|s| s.bg(rgb(HOVER_BG))))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_key = Some(row_key.clone());
@@ -1151,6 +1260,7 @@ impl FindPanel {
 
                     div()
                         .id(SharedString::from(format!("find-row-{group_key}-{ix}")))
+                        .relative()
                         .mx_2()
                         .pl(px(22.))
                         .pr_2()
@@ -1161,7 +1271,9 @@ impl FindPanel {
                         .items_center()
                         .gap_1p5()
                         .text_size(px(FONT_SMALL))
-                        .when(is_selected, |r| r.bg(rgb(SELECTED_BG)))
+                        .when(is_selected, |r| {
+                            r.bg(rgb(SELECTED_BG)).children(self.marker())
+                        })
                         .when(!is_selected, |r| r.hover(|s| s.bg(rgb(HOVER_BG))))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_key = Some(row_key.clone());
@@ -1203,7 +1315,17 @@ impl FindPanel {
 
 impl Render for FindPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.focus_handle();
+        let scroll = self.list.as_ref().map(|l| l.scroll().clone());
         div()
+            .when_some(focus, |d, focus| d.track_focus(&focus))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if let Some(key) = this.list.as_ref().and_then(|l| l.key(event, window, cx))
+                    && this.on_list_key(key, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -1212,6 +1334,7 @@ impl Render for FindPanel {
             .child(
                 div()
                     .id("find-panel-body")
+                    .when_some(scroll, |d, scroll| d.track_scroll(&scroll))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

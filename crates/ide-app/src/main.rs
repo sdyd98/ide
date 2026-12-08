@@ -8,6 +8,7 @@ mod editor;
 mod editor_folding;
 mod find_panel;
 mod keymap;
+mod list_nav;
 mod nav_history;
 mod perf;
 mod problems_panel;
@@ -323,11 +324,11 @@ impl Workbench {
         let h_split = cx.new(|_| ResizableState::default());
         let v_split = cx.new(|_| ResizableState::default());
         let project_panel = cx.new(ProjectPanel::new);
-        let changes_panel = cx.new(|_| ChangesPanel::new());
-        let structure_panel = cx.new(|_| StructurePanel::new());
-        let find_panel = cx.new(|_| FindPanel::new());
+        let changes_panel = cx.new(ChangesPanel::new);
+        let structure_panel = cx.new(StructurePanel::new);
+        let find_panel = cx.new(|cx| FindPanel::new().with_list(list_nav::ListFocus::new(cx)));
         let build_panel = cx.new(BuildPanel::new);
-        let problems_panel = cx.new(|_| ProblemsPanel::new());
+        let problems_panel = cx.new(ProblemsPanel::new);
         let editor = cx.new(EditorWorkspace::new);
 
         let mut subscriptions = Vec::new();
@@ -757,6 +758,7 @@ impl Workbench {
             let _ = this.update(cx, |wb, cx| {
                 let enabled = settings.enabled;
                 wb.vim_settings = settings;
+                cx.set_global(list_nav::VimKeys(enabled));
                 wb.editor
                     .update(cx, |ed, cx| ed.set_vim_enabled(enabled, cx));
                 cx.notify();
@@ -777,6 +779,7 @@ impl Workbench {
         self.toolbar_dropdown = None;
         let enabled = !self.vim_settings.enabled;
         self.vim_settings.enabled = enabled;
+        cx.set_global(list_nav::VimKeys(enabled));
         self.editor
             .update(cx, |ed, cx| ed.set_vim_enabled(enabled, cx));
         self.set_transient_notice(
@@ -4398,25 +4401,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.bottom = toggle(self.bottom, BottomTool::Build);
-        if self.bottom == Some(BottomTool::Build) {
-            let handle = self.build_panel.read(cx).focus_handle();
-            window.focus(&handle, cx);
-        } else {
-            let handle = self.default_focus_handle(cx);
-            window.focus(&handle, cx);
-        }
-        cx.notify();
+        self.toggle_bottom_tool(BottomTool::Build, window, cx);
     }
 
     fn on_toggle_problems_panel(
         &mut self,
         _: &ToggleProblemsPanel,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.bottom = toggle(self.bottom, BottomTool::Problems);
-        cx.notify();
+        self.toggle_bottom_tool(BottomTool::Problems, window, cx);
     }
 
     fn on_next_build_error(
@@ -5934,10 +5928,72 @@ impl Workbench {
     fn on_toggle_project_panel(
         &mut self,
         _: &ToggleProjectPanel,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.left = toggle(self.left, LeftTool::Project);
+        self.toggle_left_tool(LeftTool::Project, window, cx);
+    }
+
+    fn left_tool_focus(&self, tool: LeftTool, cx: &App) -> FocusHandle {
+        match tool {
+            LeftTool::Project => self.project_panel.read(cx).focus_handle(),
+            LeftTool::Changes => self.changes_panel.read(cx).focus_handle(),
+            LeftTool::Structure => self.structure_panel.read(cx).focus_handle(),
+        }
+    }
+
+    fn bottom_tool_focus(&self, tool: BottomTool, cx: &App) -> Option<FocusHandle> {
+        match tool {
+            BottomTool::Find => self.find_panel.read(cx).focus_handle(),
+            BottomTool::Build => Some(self.build_panel.read(cx).focus_handle()),
+            BottomTool::Problems => Some(self.problems_panel.read(cx).focus_handle()),
+        }
+    }
+
+    fn toggle_left_tool(&mut self, tool: LeftTool, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.left_tool_focus(tool, cx);
+        if self.left == Some(tool) && !handle.contains_focused(window, cx) {
+            window.focus(&handle, cx);
+        } else {
+            self.left = toggle(self.left, tool);
+            if self.left == Some(tool) {
+                if tool == LeftTool::Structure {
+                    self.sync_structure_for_active_tab(cx);
+                }
+                window.focus(&handle, cx);
+            } else {
+                let editor = self.default_focus_handle(cx);
+                window.focus(&editor, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_bottom_tool(
+        &mut self,
+        tool: BottomTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = self.bottom_tool_focus(tool, cx);
+        let focused = handle
+            .as_ref()
+            .is_some_and(|h| h.contains_focused(window, cx));
+        if self.bottom == Some(tool) && !focused {
+            if let Some(handle) = &handle {
+                window.focus(handle, cx);
+            }
+        } else {
+            self.bottom = toggle(self.bottom, tool);
+            if self.bottom == Some(tool) {
+                if let Some(handle) = &handle {
+                    window.focus(handle, cx);
+                }
+            } else {
+                let editor = self.default_focus_handle(cx);
+                window.focus(&editor, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -6089,14 +6145,10 @@ impl Workbench {
     fn on_toggle_structure_panel(
         &mut self,
         _: &ToggleStructurePanel,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.left = toggle(self.left, LeftTool::Structure);
-        if self.left == Some(LeftTool::Structure) {
-            self.sync_structure_for_active_tab(cx);
-        }
-        cx.notify();
+        self.toggle_left_tool(LeftTool::Structure, window, cx);
     }
 
     fn on_go_to_symbol(&mut self, _: &GoToSymbol, window: &mut Window, cx: &mut Context<Self>) {
@@ -6171,11 +6223,10 @@ impl Workbench {
     fn on_toggle_find_panel(
         &mut self,
         _: &ToggleFindPanel,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.bottom = toggle(self.bottom, BottomTool::Find);
-        cx.notify();
+        self.toggle_bottom_tool(BottomTool::Find, window, cx);
     }
 
     fn on_open_macro_rules(
@@ -7626,10 +7677,14 @@ impl Workbench {
         stripe()
             .children(top.map(|(tool, icon, id, label, badge)| {
                 stripe_button(id, icon, label, self.left == Some(tool), badge).on_click(
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         this.left = toggle(this.left, tool);
                         if this.left == Some(LeftTool::Structure) {
                             this.sync_structure_for_active_tab(cx);
+                        }
+                        if this.left == Some(tool) {
+                            let handle = this.left_tool_focus(tool, cx);
+                            window.focus(&handle, cx);
                         }
                         cx.notify();
                     }),
@@ -7638,8 +7693,13 @@ impl Workbench {
             .child(div().flex_1())
             .children(bottom.map(|(tool, icon, id, label, badge)| {
                 stripe_button(id, icon, label, self.bottom == Some(tool), badge).on_click(
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         this.bottom = toggle(this.bottom, tool);
+                        if this.bottom == Some(tool)
+                            && let Some(handle) = this.bottom_tool_focus(tool, cx)
+                        {
+                            window.focus(&handle, cx);
+                        }
                         cx.notify();
                     }),
                 )

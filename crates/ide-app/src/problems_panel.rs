@@ -7,6 +7,7 @@ use gpui_kit::{prelude::*, *};
 use ide_core::buildfiles::{BuildFileIssue, IssueKind};
 
 use crate::changes_panel::normalize_rel_path;
+use crate::list_nav::{self, ListFocus, ListKey};
 use crate::theme::*;
 
 pub enum ProblemsPanelEvent {
@@ -17,16 +18,45 @@ pub enum ProblemsPanelEvent {
 pub struct ProblemsPanel {
     project_opened: bool,
     issues: Vec<BuildFileIssue>,
+    list: ListFocus,
+    selected: Option<usize>,
 }
 
 impl EventEmitter<ProblemsPanelEvent> for ProblemsPanel {}
 
 impl ProblemsPanel {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             project_opened: false,
             issues: Vec::new(),
+            list: ListFocus::new(cx),
+            selected: None,
         }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.list.focus_handle().clone()
+    }
+
+    fn on_list_key(&mut self, key: ListKey, cx: &mut Context<Self>) -> bool {
+        if key == ListKey::Open {
+            let Some(issue) = self.selected.and_then(|ix| self.issues.get(ix)) else {
+                return false;
+            };
+            cx.emit(ProblemsPanelEvent::OpenBuildFile(issue.build_file.clone()));
+            return true;
+        }
+        if matches!(key, ListKey::Expand | ListKey::Collapse) {
+            return false;
+        }
+        let indices: Vec<usize> = (0..self.issues.len()).collect();
+        let Some(next) = list_nav::step(&indices, self.selected.as_ref(), key) else {
+            return false;
+        };
+        self.selected = Some(next);
+        self.list.request_reveal();
+        cx.notify();
+        true
     }
 
     pub fn issue_count(&self) -> usize {
@@ -36,12 +66,14 @@ impl ProblemsPanel {
     pub fn reset_for_project(&mut self, project_opened: bool, cx: &mut Context<Self>) {
         self.project_opened = project_opened;
         self.issues.clear();
+        self.selected = None;
         cx.notify();
     }
 
     pub fn set_issues(&mut self, issues: Vec<BuildFileIssue>, cx: &mut Context<Self>) {
         if self.issues != issues {
             self.issues = issues;
+            self.selected = self.selected.filter(|ix| *ix < self.issues.len());
             cx.notify();
         }
     }
@@ -135,18 +167,25 @@ impl ProblemsPanel {
                 let (kind_tag, kind_color) = issue_kind_label(issue.kind);
                 let can_open_source = issue.kind == IssueKind::Missing;
                 let row_tip = format!("{build_display} 열기");
+                let is_selected = self.selected == Some(ix);
 
                 div()
                     .id(("problem-row", ix))
+                    .relative()
                     .mx_2()
                     .px_2()
                     .py_1p5()
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER_BG)))
+                    .when(is_selected, |d| {
+                        d.bg(rgb(SELECTED_BG)).child(self.list.marker())
+                    })
+                    .when(!is_selected, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
                     .tooltip(move |window, cx| Tooltip::new(row_tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(ix);
                         cx.emit(ProblemsPanelEvent::OpenBuildFile(build_file.clone()));
+                        cx.notify();
                     }))
                     .flex()
                     .items_center()
@@ -227,6 +266,14 @@ impl ProblemsPanel {
 impl Render for ProblemsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(self.list.focus_handle())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if let Some(key) = this.list.key(event, window, cx)
+                    && this.on_list_key(key, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -235,6 +282,7 @@ impl Render for ProblemsPanel {
             .child(
                 div()
                     .id("problems-panel-body")
+                    .track_scroll(self.list.scroll())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

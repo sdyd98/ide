@@ -8,6 +8,7 @@ use gpui_kit::{prelude::*, *};
 use ide_core::buildfiles::BuildFileIssue;
 use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange};
 
+use crate::list_nav::{self, ListFocus, ListKey};
 use crate::theme::*;
 
 pub fn default_diff_options() -> DiffOptions {
@@ -49,13 +50,15 @@ pub struct ChangesPanel {
     issues: Vec<BuildFileIssue>,
     selected_path: Option<String>,
     diff_options: DiffOptions,
+    list: ListFocus,
 }
 
 impl EventEmitter<ChangesPanelEvent> for ChangesPanel {}
 
 impl ChangesPanel {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            list: ListFocus::new(cx),
             project_opened: false,
             loading: false,
             initializing_baseline: false,
@@ -152,6 +155,45 @@ impl ChangesPanel {
         if self.diff_options != options {
             self.diff_options = options;
             cx.notify();
+        }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.list.focus_handle().clone()
+    }
+
+    fn on_list_key(&mut self, key: ListKey, cx: &mut Context<Self>) -> bool {
+        let Some(changeset) = &self.changeset else {
+            return false;
+        };
+        let paths: Vec<String> = changeset
+            .files
+            .iter()
+            .map(|c| normalize_rel_path(&c.path))
+            .collect();
+        match key {
+            ListKey::Open => {
+                let Some(change) = self.selected_path.as_ref().and_then(|sel| {
+                    paths
+                        .iter()
+                        .position(|p| p == sel)
+                        .map(|ix| changeset.files[ix].clone())
+                }) else {
+                    return false;
+                };
+                cx.emit(ChangesPanelEvent::OpenDiff(change));
+                true
+            }
+            ListKey::Expand | ListKey::Collapse => false,
+            _ => {
+                let Some(next) = list_nav::step(&paths, self.selected_path.as_ref(), key) else {
+                    return false;
+                };
+                self.selected_path = Some(next);
+                self.list.request_reveal();
+                cx.notify();
+                true
+            }
         }
     }
 
@@ -531,12 +573,15 @@ impl ChangesPanel {
             .child(
                 div()
                     .id(("change-row", ix))
+                    .relative()
                     .mx_1()
                     .px_2()
                     .py_1()
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .when(is_selected, |d| d.bg(rgb(SELECTED_BG)))
+                    .when(is_selected, |d| {
+                        d.bg(rgb(SELECTED_BG)).child(self.list.marker())
+                    })
                     .when(!is_selected, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -632,6 +677,14 @@ impl Render for ChangesPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let confirm = self.confirm_review_bar(cx);
         div()
+            .track_focus(self.list.focus_handle())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if let Some(key) = this.list.key(event, window, cx)
+                    && this.on_list_key(key, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -642,6 +695,7 @@ impl Render for ChangesPanel {
             .child(
                 div()
                     .id("changes-panel-body")
+                    .track_scroll(self.list.scroll())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
