@@ -17,6 +17,8 @@ nucleo-matcher = "0.3"
 # 파일 감시와 묶음 처리
 notify = "9"
 notify-debouncer-full = "0.8"
+# Vim 찾기(/)와 바꾸기(:s)
+regex = "1"
 # 혼합 줄바꿈 파일에서 고치지 않은 줄 찾기
 similar = "3"
 # 저장할 때 임시 파일에 쓰고 바꿔치기

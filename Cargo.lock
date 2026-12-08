@@ -3486,6 +3486,7 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "nucleo-matcher",
+ "regex",
  "serde",
  "serde_json",
  "similar 3.2.1",

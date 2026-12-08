@@ -13,7 +13,7 @@ use gpui_kit::component::diff::{
 };
 use gpui_kit::component::input::{
     Editor, EditorState, GutterStyle, InputEvent, InputHitArea, LineDecorationCollection, Position,
-    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo, RopeExt as _, Undo,
     default_context_menu,
 };
 use gpui_kit::component::tooltip::Tooltip;
@@ -22,6 +22,7 @@ use ide_core::build::Diagnostic as BuildDiagnostic;
 use ide_core::review::{ChangeSet, ChangeStatus, DiffOptions, FileChange, FilePatch};
 use ide_core::symbols::{self, OutlineItem, Symbol, SymbolKind};
 use ide_core::text::{self, Encoding, TextFormat};
+use ide_core::vim::{Buffer, Effect, IdeCommand, Key, Mode, ScrollTo, Vim, clamp_normal};
 
 use crate::build_diagnostics::{
     BuildDiagLineDecorations, TrackedDiagnostic, build_gpui_diagnostics, shift_tracked_for_edits,
@@ -34,6 +35,7 @@ use crate::keymap;
 use crate::nav_history::NavLocation;
 use crate::symbols_ui::{byte_col_to_char_col, extract_changed_line_ranges, symbol_kind_visual};
 use crate::theme::{self, *};
+use crate::vim_ui::{self, RopeText, VimInputProxy};
 
 pub const LARGE_FILE_BYTES: usize = 1024 * 1024;
 const SELF_SAVE_GRACE: Duration = Duration::from_secs(1);
@@ -249,6 +251,43 @@ pub struct EditorWorkspace {
     missing_includes: HashMap<String, Vec<String>>,
     last_status: Option<ActiveTabStatus>,
     banner_error: Option<String>,
+    vim: Option<VimSession>,
+}
+
+struct VimSession {
+    engine: Vim,
+    block_text: Rc<Cell<bool>>,
+    proxy: Option<Entity<VimInputProxy>>,
+    editor_id: Option<EntityId>,
+}
+
+impl VimSession {
+    fn new() -> VimSession {
+        VimSession {
+            engine: Vim::new(),
+            block_text: Rc::new(Cell::new(true)),
+            proxy: None,
+            editor_id: None,
+        }
+    }
+
+    fn sync_gate(&self) {
+        self.block_text.set(!self.engine.wants_text_input());
+    }
+}
+
+#[derive(Default)]
+pub struct VimKeyResult {
+    pub handled: bool,
+    pub commands: Vec<IdeCommand>,
+    pub messages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VimStatus {
+    pub mode: Mode,
+    pub pending: String,
+    pub command_line: Option<String>,
 }
 
 impl EventEmitter<EditorWorkspaceEvent> for EditorWorkspace {}
@@ -271,7 +310,226 @@ impl EditorWorkspace {
             missing_includes: HashMap::new(),
             last_status: None,
             banner_error: None,
+            vim: None,
         }
+    }
+
+    pub fn set_vim_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled == self.vim.is_some() {
+            return;
+        }
+        self.vim = enabled.then(VimSession::new);
+        cx.notify();
+    }
+
+    pub fn vim_status(&self) -> Option<VimStatus> {
+        let vim = self.vim.as_ref()?;
+        self.active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)?;
+        Some(VimStatus {
+            mode: vim.engine.mode(),
+            pending: vim.engine.pending_keys(),
+            command_line: vim.engine.command_line(),
+        })
+    }
+
+    pub fn vim_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.vim.is_some()
+            && self
+                .active
+                .and_then(|ix| self.tabs.get(ix))
+                .and_then(WorkspaceTab::as_file)
+                .is_some_and(|tab| tab.editor.focus_handle(cx).is_focused(window))
+    }
+
+    fn reset_vim(&mut self) {
+        if let Some(vim) = self.vim.as_mut() {
+            vim.engine.reset();
+            vim.editor_id = None;
+            vim.sync_gate();
+        }
+    }
+
+    pub fn handle_vim_key(
+        &mut self,
+        key: Key,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> VimKeyResult {
+        let mut result = VimKeyResult::default();
+        if !self.vim_editor_focused(window, cx) {
+            return result;
+        }
+        let Some(tab) = self
+            .active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)
+        else {
+            return result;
+        };
+        let editor = tab.editor.clone();
+        let editable = !tab.format.is_lossy();
+        self.attach_vim(&editor, cx);
+        self.feed_vim(key, &editor, editable, true, window, cx, &mut result);
+        if let Some(vim) = self.vim.as_ref() {
+            vim.sync_gate();
+        }
+        cx.notify();
+        result
+    }
+
+    fn attach_vim(&mut self, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+        let Some(vim) = self.vim.as_mut() else {
+            return;
+        };
+        let id = editor.entity_id();
+        if vim.editor_id == Some(id) {
+            return;
+        }
+        vim.engine.reset();
+        vim.engine
+            .set_indent_unit(vim_ui::detect_indent_unit(editor.read(cx).text()));
+        vim.editor_id = Some(id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed_vim(
+        &mut self,
+        key: Key,
+        editor: &Entity<EditorState>,
+        editable: bool,
+        allow_repeat: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        result: &mut VimKeyResult,
+    ) {
+        let outcome = {
+            let Some(vim) = self.vim.as_mut() else {
+                return;
+            };
+            let state = editor.read(cx);
+            let text = RopeText(state.text());
+            let buf = Buffer {
+                text: &text,
+                selection: state.selected_range(),
+                reversed: state.is_selection_reversed(),
+                visible_lines: state.visible_row_range().unwrap_or(0..1),
+                editable,
+            };
+            let app: &App = cx;
+            let mut read_clipboard = || app.read_from_clipboard().and_then(|item| item.text());
+            vim.engine.handle_key(key, &buf, &mut read_clipboard)
+        };
+        result.handled |= outcome.handled;
+        for effect in outcome.effects {
+            match effect {
+                Effect::Select { range, reversed } => {
+                    editor.update(cx, |s, cx| vim_select(s, range, reversed, window, cx));
+                }
+                Effect::Edit { range, text } => {
+                    if range.is_empty() && text.is_empty() {
+                        continue;
+                    }
+                    editor.update(cx, |s, cx| {
+                        s.set_selected_range(range, cx);
+                        s.replace(text, window, cx);
+                    });
+                }
+                Effect::Undo | Effect::Redo => {
+                    let action: Box<dyn Action> = if effect == Effect::Undo {
+                        Box::new(Undo)
+                    } else {
+                        Box::new(Redo)
+                    };
+                    window.dispatch_action(action, cx);
+                    let editor = editor.clone();
+                    window.defer(cx, move |_, cx| {
+                        editor.update(cx, |s, cx| {
+                            let start = s.selected_range().start;
+                            let at = clamp_normal(&RopeText(s.text()), start);
+                            s.set_selected_range(at..at, cx);
+                        });
+                    });
+                }
+                Effect::Clipboard(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Effect::ScrollLines(lines) => editor.update(cx, |s, cx| {
+                    let line = s
+                        .line_height()
+                        .map_or(f64::from(EDITOR_LINE_HEIGHT), |h| f64::from(f32::from(h)));
+                    s.scroll_by_y_f64(-(lines as f64) * line, cx);
+                }),
+                Effect::ScrollCursor(to) => editor.update(cx, |s, cx| vim_scroll_cursor(s, to, cx)),
+                Effect::Ide(IdeCommand::NextTab) => self.activate_relative_tab(1, window, cx),
+                Effect::Ide(IdeCommand::PrevTab) => self.activate_relative_tab(-1, window, cx),
+                Effect::Ide(command) => result.commands.push(command),
+                Effect::Message(message) => result.messages.push(message),
+                Effect::Repeat { keys, inserted } => {
+                    if !allow_repeat {
+                        continue;
+                    }
+                    for key in keys {
+                        self.feed_vim(key, editor, editable, false, window, cx, result);
+                    }
+                    let inserting = self
+                        .vim
+                        .as_ref()
+                        .is_some_and(|v| v.engine.mode() == Mode::Insert);
+                    if inserting {
+                        if let Some(text) = inserted {
+                            editor.update(cx, |s, cx| s.insert(text, window, cx));
+                        }
+                        self.feed_vim(Key::Escape, editor, editable, false, window, cx, result);
+                    }
+                }
+            }
+        }
+    }
+
+    fn activate_relative_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.tabs.len();
+        let Some(current) = self.active.filter(|_| count > 1) else {
+            return;
+        };
+        let next = (current as isize + step).rem_euclid(count as isize) as usize;
+        self.activate_tab(next, window, cx);
+    }
+
+    fn vim_overlay(
+        &mut self,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let vim = self.vim.as_mut()?;
+        let proxy = match vim.proxy.as_ref() {
+            Some(proxy) => {
+                if proxy.read(cx).editor() != editor {
+                    proxy.update(cx, |p, _| p.set_editor(editor.clone()));
+                }
+                proxy.clone()
+            }
+            None => {
+                let gate = Rc::clone(&vim.block_text);
+                let proxy = cx.new(|_| VimInputProxy::new(editor.clone(), gate));
+                vim.proxy = Some(proxy.clone());
+                proxy
+            }
+        };
+        let attached = vim.editor_id == Some(editor.entity_id());
+        if !attached {
+            vim.block_text.set(true);
+        }
+        let mode = if attached {
+            vim.engine.mode()
+        } else {
+            Mode::Normal
+        };
+        let block_at = match mode {
+            Mode::Insert => None,
+            Mode::Visual | Mode::VisualLine => vim.engine.visual_head(),
+            Mode::Normal => Some(editor.read(cx).cursor()),
+        };
+        Some(vim_ui::vim_overlay(editor.clone(), proxy, block_at).into_any_element())
     }
 
     pub fn active_path(&self) -> Option<&Path> {
@@ -1248,6 +1506,7 @@ impl EditorWorkspace {
         if self.active != Some(ix) {
             self.cmd_click_down = None;
             self.middle_click_down = None;
+            self.reset_vim();
         }
         self.active = Some(ix);
         if let Some(file_tab) = self.tabs[ix].as_file() {
@@ -1259,6 +1518,23 @@ impl EditorWorkspace {
         self.refresh_active_occurrences(cx);
         self.emit_status_if_changed(cx);
         cx.notify();
+    }
+
+    pub fn active_tab_dirty(&self) -> bool {
+        self.active
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(WorkspaceTab::as_file)
+            .is_some_and(|tab| tab.dirty)
+    }
+
+    pub fn close_file_tab(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self
+            .tabs
+            .iter()
+            .position(|tab| tab.as_file().is_some_and(|t| t.path == path));
+        if let Some(ix) = found {
+            self.close_tab(ix, window, cx);
+        }
     }
 
     pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2564,6 +2840,13 @@ impl Render for EditorWorkspace {
                 .child(self.empty_state());
         };
 
+        let vim_overlay = match self.tabs[active_ix].as_file() {
+            Some(tab) => {
+                let editor = tab.editor.clone();
+                self.vim_overlay(&editor, cx)
+            }
+            None => None,
+        };
         match &self.tabs[active_ix] {
             WorkspaceTab::File(active_tab) => {
                 let readonly = active_tab.format.is_lossy();
@@ -2732,7 +3015,8 @@ impl Render for EditorWorkspace {
                                 ed.style().text.font_fallbacks = Some(fallbacks);
                                 ed
                             })
-                            .child(editor_guides_overlay(editor_for_overlay, separator_rows)),
+                            .child(editor_guides_overlay(editor_for_overlay, separator_rows))
+                            .children(vim_overlay),
                     )
             }
             WorkspaceTab::Diff(active_diff) => {
@@ -2840,6 +3124,39 @@ fn build_configured_editor(
         }
         state
     })
+}
+
+fn vim_select(
+    state: &mut EditorState,
+    range: Range<usize>,
+    reversed: bool,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    if range.is_empty() {
+        state.set_selected_range(range, cx);
+        return;
+    }
+    state.set_selected_range_with_direction(range.clone(), reversed, cx);
+    let rope = state.text();
+    let utf16 = rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end);
+    EntityInputHandler::set_selected_text_range(state, utf16, window, cx);
+}
+
+fn vim_scroll_cursor(state: &mut EditorState, to: ScrollTo, cx: &mut Context<EditorState>) {
+    let at = state.cursor();
+    let Some(rect) = state.range_to_bounds(&(at..at)) else {
+        return;
+    };
+    let viewport = state.input_bounds();
+    let delta = match to {
+        ScrollTo::Top => rect.top() - viewport.top(),
+        ScrollTo::Center => {
+            (rect.top() + rect.bottom()) / 2. - (viewport.top() + viewport.bottom()) / 2.
+        }
+        ScrollTo::Bottom => rect.bottom() - viewport.bottom(),
+    };
+    state.scroll_by_y_f64(-f64::from(f32::from(delta)), cx);
 }
 
 fn editor_guides_overlay(

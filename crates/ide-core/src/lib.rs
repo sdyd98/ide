@@ -10,4 +10,5 @@ pub mod review;
 pub mod solution;
 pub mod symbols;
 pub mod text;
+pub mod vim;
 pub mod watch;

@@ -40,6 +40,7 @@ actions!(
         ToggleProblemsPanel,
         NextBuildError,
         PrevBuildError,
+        ToggleVimMode,
     ]
 );
 

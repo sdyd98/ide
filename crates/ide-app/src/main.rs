@@ -18,6 +18,7 @@ mod symbol_popup;
 mod symbols_ui;
 mod syntax;
 mod theme;
+mod vim_ui;
 mod watch_bridge;
 
 use std::collections::{HashMap, HashSet};
@@ -50,6 +51,7 @@ use ide_core::symbols::{
     self, MacroRules, OutlineItem, Symbol, SymbolIndex, SymbolKind, UsageScope,
 };
 use ide_core::text;
+use ide_core::vim::{IdeCommand, Mode as VimMode, VimSettings};
 use ide_core::watch::{FileEvent, ProjectWatcher};
 
 use build_panel::{BuildPanel, BuildPanelEvent, BuildSetupBanner};
@@ -58,7 +60,7 @@ use clangd_ui::{
     ClangdPhase, MissingIncludesState, format_failed_projects_notice, status_bar_view,
     top_prefetch_paths_from_calls, top_prefetch_paths_from_usages,
 };
-use editor::{ActiveTabStatus, EditorWorkspace, EditorWorkspaceEvent};
+use editor::{ActiveTabStatus, EditorWorkspace, EditorWorkspaceEvent, VimStatus};
 use find_panel::{FindPanel, FindPanelEvent, FindViewMode};
 use keymap::{
     BuildCurrentProject, BuildSolution, CancelBuild, CleanSolution, CloseTab, DoubleShiftTracker,
@@ -67,7 +69,7 @@ use keymap::{
     OpenProject, PrevBuildError, RebuildSolution, RecentFiles, SaveFile, SearchEverywhere,
     ShortcutId, ShowIncomingCalls, ShowOutgoingCalls, ShowUsages, SwitchHeaderSource,
     ToggleBuildPanel, ToggleFindPanel, ToggleProblemsPanel, ToggleProjectPanel,
-    ToggleStructurePanel,
+    ToggleStructurePanel, ToggleVimMode,
 };
 use nav_history::{NavHistory, NavLocation};
 use problems_panel::{ProblemsPanel, ProblemsPanelEvent};
@@ -310,6 +312,8 @@ struct Workbench {
     close_confirm: Option<CloseConfirmState>,
     allow_close_confirmed: bool,
     double_shift: DoubleShiftTracker,
+    vim_settings: VimSettings,
+    vim_close_after_save: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -365,6 +369,11 @@ impl Workbench {
                 }
                 EditorWorkspaceEvent::FileSaved(saved_path) => {
                     this.handle_file_saved(saved_path.clone(), cx);
+                    if this.vim_close_after_save.as_ref() == Some(saved_path) {
+                        this.vim_close_after_save = None;
+                        this.editor
+                            .update(cx, |ed, cx| ed.close_file_tab(saved_path, window, cx));
+                    }
                 }
                 EditorWorkspaceEvent::ActiveBufferEdited => {
                     this.goto_generation = this.goto_generation.wrapping_add(1);
@@ -591,6 +600,13 @@ impl Workbench {
             }
             this.double_shift.on_keystroke();
         }));
+        let weak_for_vim = cx.weak_entity();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != window_handle {
+                return;
+            }
+            let _ = weak_for_vim.update(cx, |wb, cx| wb.on_vim_keystroke(event, window, cx));
+        }));
 
         window.focus(&focus_handle, cx);
 
@@ -692,6 +708,8 @@ impl Workbench {
             close_confirm: None,
             allow_close_confirmed: false,
             double_shift: DoubleShiftTracker::new(),
+            vim_settings: VimSettings::default(),
+            vim_close_after_save: None,
             _subscriptions: subscriptions,
         };
 
@@ -703,6 +721,7 @@ impl Workbench {
         });
 
         wb.start_vs_discovery(false, cx);
+        wb.load_vim_settings(cx);
         if wb.perf.is_some() {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
@@ -727,6 +746,126 @@ impl Workbench {
         }
 
         wb
+    }
+
+    fn load_vim_settings(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let settings = cx
+                .background_executor()
+                .spawn(async move { VimSettings::load() })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                let enabled = settings.enabled;
+                wb.vim_settings = settings;
+                wb.editor
+                    .update(cx, |ed, cx| ed.set_vim_enabled(enabled, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn vim_enabled(&self) -> bool {
+        self.vim_settings.enabled
+    }
+
+    fn on_toggle_vim_mode(&mut self, _: &ToggleVimMode, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_vim_mode(cx);
+    }
+
+    fn toggle_vim_mode(&mut self, cx: &mut Context<Self>) {
+        self.toolbar_dropdown = None;
+        let enabled = !self.vim_settings.enabled;
+        self.vim_settings.enabled = enabled;
+        self.editor
+            .update(cx, |ed, cx| ed.set_vim_enabled(enabled, cx));
+        self.set_transient_notice(
+            if enabled {
+                "Vim 모드를 켰어요"
+            } else {
+                "Vim 모드를 껐어요"
+            },
+            cx,
+        );
+        let settings = self.vim_settings.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = settings.save();
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn on_vim_keystroke(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vim_settings.enabled || self.close_confirm.is_some() {
+            return;
+        }
+        if !self.editor.read(cx).vim_editor_focused(window, cx) {
+            return;
+        }
+        let Some(key) = vim_ui::vim_key(&event.keystroke) else {
+            return;
+        };
+        let result = self
+            .editor
+            .update(cx, |ed, cx| ed.handle_vim_key(key, window, cx));
+        if result.handled {
+            cx.stop_propagation();
+        }
+        for message in result.messages {
+            self.set_transient_notice(message, cx);
+        }
+        for command in result.commands {
+            self.run_vim_command(command, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn run_vim_command(
+        &mut self,
+        command: IdeCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            IdeCommand::Save => self.on_save_file(&SaveFile, window, cx),
+            IdeCommand::Close => {
+                if self.editor.read(cx).active_tab_dirty() {
+                    self.set_transient_notice(
+                        "저장하지 않은 변경이 있어요. :wq 로 저장하고 닫거나 :q! 로 버리고 닫으세요",
+                        cx,
+                    );
+                } else {
+                    self.on_close_tab(&CloseTab, window, cx);
+                }
+            }
+            IdeCommand::ForceClose => self.on_close_tab(&CloseTab, window, cx),
+            IdeCommand::SaveAndClose => {
+                let editor = self.editor.read(cx);
+                let dirty_path = editor
+                    .active_tab_dirty()
+                    .then(|| editor.active_path().map(Path::to_path_buf))
+                    .flatten();
+                match dirty_path {
+                    Some(path) => {
+                        self.vim_close_after_save = Some(path);
+                        self.on_save_file(&SaveFile, window, cx);
+                    }
+                    None => self.on_close_tab(&CloseTab, window, cx),
+                }
+            }
+            IdeCommand::GoToDefinition => self.trigger_go_to_definition(None, window, cx),
+            IdeCommand::NavigateBack => self.on_navigate_back(&NavigateBack, window, cx),
+            IdeCommand::NavigateForward => {
+                self.on_navigate_forward(&NavigateForward, window, cx);
+            }
+            IdeCommand::NextTab | IdeCommand::PrevTab => {}
+        }
     }
 
     fn is_ime_composing(&self, cx: &App) -> bool {
@@ -5714,6 +5853,9 @@ impl Workbench {
                         QuickCommand::ToggleClangd => {
                             this.toggle_clangd_enabled(cx);
                         }
+                        QuickCommand::ToggleVimMode => {
+                            this.toggle_vim_mode(cx);
+                        }
                         QuickCommand::SetClangdPath => {
                             this.prompt_clangd_binary_path(window, cx);
                         }
@@ -6688,6 +6830,7 @@ impl Workbench {
     fn toolbar_dropdown_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let kind = self.toolbar_dropdown?;
         if kind == ToolbarDropdown::ProjectMenu {
+            let vim_on = self.vim_enabled();
             let current_root = self.project.as_ref().map(|p| p.root().to_path_buf());
             let recent_items = self.recent_items.clone();
             let left_offset = if cfg!(target_os = "macos") {
@@ -6790,6 +6933,42 @@ impl Workbench {
                                             .text_color(rgb(MUTED)),
                                     )
                                     .child("폴더 열기…"),
+                            )
+                            .child(
+                                div()
+                                    .id("project-menu-vim")
+                                    .h(px(28.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .text_size(px(FONT_SMALL))
+                                    .text_color(rgb(TEXT))
+                                    .hover(|s| s.bg(hover_overlay()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_vim_mode(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::SquareTerminal)
+                                                    .size_3p5()
+                                                    .text_color(rgb(MUTED)),
+                                            )
+                                            .child("Vim 모드"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(if vim_on { SUCCESS } else { MUTED }))
+                                            .child(if vim_on { "켜짐" } else { "꺼짐" }),
+                                    ),
                             )
                             .child(div().my_1().h(px(1.)).bg(rgb(SEAM)))
                             .child(
@@ -7656,6 +7835,7 @@ impl Workbench {
         );
         let has_breadcrumbs = !breadcrumbs.is_empty();
         let notice = self.status_notice.clone();
+        let vim_status = self.editor.read(cx).vim_status();
 
         div()
             .flex_shrink_0()
@@ -7667,6 +7847,7 @@ impl Workbench {
             .bg(rgb(CANVAS_BG))
             .text_size(px(FONT_SMALL))
             .text_color(rgb(MUTED))
+            .when_some(vim_status, |d, status| d.child(vim_status_segment(status)))
             .child(
                 div()
                     .flex_1()
@@ -8527,6 +8708,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_locate_current_file))
             .on_action(cx.listener(Self::on_save_file))
+            .on_action(cx.listener(Self::on_toggle_vim_mode))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_focus_editor))
             .on_action(cx.listener(Self::on_go_to_definition))
@@ -9253,6 +9435,38 @@ fn format_unsaved_prompt(dirty_names: &[String]) -> (String, String) {
 }
 
 #[cfg(target_os = "macos")]
+fn vim_status_segment(status: VimStatus) -> impl IntoElement {
+    let (fg, bg) = match status.mode {
+        VimMode::Normal => (TEXT, SELECTED_INACTIVE_BG),
+        VimMode::Insert => (TEXT, ACCENT),
+        VimMode::Visual | VimMode::VisualLine => (EDITOR_BG, BUILD_WARNING),
+    };
+    let typed = status
+        .command_line
+        .or_else(|| (!status.pending.is_empty()).then_some(status.pending));
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .px_1p5()
+                .rounded(px(4.))
+                .bg(rgb(bg))
+                .text_color(rgb(fg))
+                .child(format!("VIM · {}", status.mode.label())),
+        )
+        .when_some(typed, |d, typed| {
+            d.child(
+                div()
+                    .font_family(EDITOR_FONT_FAMILY)
+                    .text_color(rgb(TEXT))
+                    .child(typed),
+            )
+        })
+}
+
 actions!(ide_app_menu, [Quit]);
 
 #[cfg(target_os = "macos")]
@@ -9269,6 +9483,8 @@ fn build_macos_menus() -> Vec<Menu> {
             MenuItem::os_action("복사", Copy, OsAction::Copy),
             MenuItem::os_action("붙여넣기", Paste, OsAction::Paste),
             MenuItem::os_action("모두 선택", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Vim 모드 켜기/끄기", ToggleVimMode),
         ]),
     ]
 }
@@ -9916,6 +10132,8 @@ mod tests {
                     Some(("복사", Some(OsAction::Copy))),
                     Some(("붙여넣기", Some(OsAction::Paste))),
                     Some(("모두 선택", Some(OsAction::SelectAll))),
+                    None,
+                    Some(("Vim 모드 켜기/끄기", None)),
                 ]
         );
     }
