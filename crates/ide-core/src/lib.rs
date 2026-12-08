@@ -8,6 +8,7 @@ pub mod project;
 pub mod recent;
 pub mod review;
 pub mod solution;
+mod symbol_cache;
 pub mod symbols;
 pub mod text;
 pub mod vim;

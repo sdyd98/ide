@@ -9,10 +9,12 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::project::{FileIndex, Project};
+use crate::symbol_cache::{self, CacheKey, FileStamp};
 use crate::text;
 
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MACROS_FILE: &str = "macros.txt";
+const CACHE_FILE: &str = "symbols.cache";
 const HEADER_EXTS: &[&str] = &["h", "hpp", "hxx", "hh", "inl", "ipp"];
 const SOURCE_EXTS: &[&str] = &["c", "cc", "cpp", "cxx"];
 
@@ -165,6 +167,21 @@ impl MacroRules {
             }
         }
         (rules, warnings)
+    }
+
+    fn fingerprint(&self) -> String {
+        let mut names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        let mut calls: Vec<String> = self
+            .calls
+            .iter()
+            .map(|(name, arg)| match arg {
+                None => format!("{name}()"),
+                Some((kind, n)) => format!("{name}({kind:?} {n})"),
+            })
+            .collect();
+        calls.sort_unstable();
+        format!("{}\n{}", names.join(" "), calls.join(" "))
     }
 
     pub fn ensure_file(project: &Project) -> io::Result<PathBuf> {
@@ -373,14 +390,57 @@ struct IndexState {
     version: u64,
     files: HashMap<PathBuf, FileEntry>,
     project_scope: Option<ProjectScope>,
+    cache_dirty: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-struct FileEntry {
-    symbols: Vec<Symbol>,
-    bases: Vec<(String, Vec<String>)>,
-    var_types: Vec<(String, String, String)>,
-    words: HashSet<Box<str>>,
+pub(crate) struct FileEntry {
+    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) bases: Vec<(String, Vec<String>)>,
+    pub(crate) var_types: Vec<(String, String, String)>,
+    pub(crate) words: HashSet<Box<str>>,
+    pub(crate) stamp: Option<FileStamp>,
+}
+
+fn cache_path(root: &Path) -> PathBuf {
+    root.join(".ide").join(CACHE_FILE)
+}
+
+fn cache_key(rules: &MacroRules) -> Option<CacheKey> {
+    Some(CacheKey {
+        build: symbol_cache::current_build_identity()?,
+        rules: rules.fingerprint(),
+    })
+}
+
+fn load_cache(root: &Path, key: &CacheKey) -> Option<HashMap<PathBuf, FileEntry>> {
+    let bytes = std::fs::read(cache_path(root)).ok()?;
+    Some(symbol_cache::decode(&bytes, key)?.into_iter().collect())
+}
+
+fn stamp_all(root: &Path, files: &[PathBuf], workers: usize) -> Vec<Option<FileStamp>> {
+    let chunk = files.len().div_ceil(workers.max(1)).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| {
+                let handle = s.spawn(move || {
+                    part.iter()
+                        .map(|p| {
+                            std::fs::metadata(root.join(p))
+                                .ok()
+                                .and_then(|m| FileStamp::of(&m))
+                        })
+                        .collect::<Vec<_>>()
+                });
+                (part.len(), handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![None; len]))
+            .collect()
+    })
 }
 
 impl SymbolIndex {
@@ -394,6 +454,7 @@ impl SymbolIndex {
                 version: 0,
                 files: HashMap::new(),
                 project_scope: None,
+                cache_dirty: false,
             })),
             relations: Arc::new(Mutex::new(None)),
         }
@@ -441,7 +502,44 @@ impl SymbolIndex {
         r
     }
 
-    pub fn build(&self, mut progress: impl FnMut(usize, usize)) {
+    pub fn build(&self, progress: impl FnMut(usize, usize)) {
+        self.build_from(false, progress);
+    }
+
+    pub fn build_reusing_cache(&self, progress: impl FnMut(usize, usize)) -> usize {
+        self.build_from(true, progress)
+    }
+
+    pub fn save_cache(&self) -> io::Result<bool> {
+        let (path, bytes, version) = {
+            let st = self.read();
+            if !st.ready || !st.cache_dirty {
+                return Ok(false);
+            }
+            let Some(key) = cache_key(&st.rules) else {
+                return Ok(false);
+            };
+            let files: Vec<(&Path, &FileEntry)> =
+                st.files.iter().map(|(p, e)| (p.as_path(), e)).collect();
+            (
+                cache_path(st.project.root()),
+                symbol_cache::encode(&key, &files),
+                st.version,
+            )
+        };
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        io::Write::write_all(&mut tmp, &bytes)?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if st.version == version {
+            st.cache_dirty = false;
+        }
+        Ok(true)
+    }
+
+    fn build_from(&self, reuse_cache: bool, mut progress: impl FnMut(usize, usize)) -> usize {
         let (project, rules, generation) = {
             let mut st = self.write();
             st.generation += 1;
@@ -459,27 +557,68 @@ impl SymbolIndex {
         let total = files.len();
         progress(0, total);
         let root = project.root();
-        let next = AtomicUsize::new(0);
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(1, 8)
             .min(total.max(1));
+
+        let cached = reuse_cache
+            .then(|| cache_key(&rules))
+            .flatten()
+            .and_then(|key| load_cache(root, &key));
+        let mut dirty = cached.is_none();
+        let mut todo: Vec<usize> = Vec::new();
+        let mut reused: Vec<(PathBuf, FileEntry)> = Vec::new();
+        match cached {
+            Some(mut cached) => {
+                let stamps = stamp_all(root, &files, workers);
+                for (i, path) in files.iter().enumerate() {
+                    match cached.remove(path) {
+                        Some(entry) if entry.stamp.is_some() && entry.stamp == stamps[i] => {
+                            reused.push((path.clone(), entry));
+                        }
+                        Some(_) => {
+                            dirty = true;
+                            todo.push(i);
+                        }
+                        None => todo.push(i),
+                    }
+                }
+                dirty |= !cached.is_empty();
+            }
+            None => todo.extend(0..total),
+        }
+        let reused_count = reused.len();
+        {
+            let mut st = self.write();
+            if st.generation != generation {
+                return reused_count;
+            }
+            st.files.extend(reused);
+        }
+        let mut done = reused_count;
+        if done > 0 {
+            progress(done, total);
+        }
+
+        let next = AtomicUsize::new(0);
+        let workers = workers.min(todo.len()).max(1);
         let (tx, rx) = mpsc::channel::<(usize, Option<FileEntry>)>();
         let mut cancelled = false;
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let tx = tx.clone();
-                let (files, next, rules) = (&files, &next, &rules);
+                let (files, todo, next, rules) = (&files, &todo, &next, &rules);
                 s.spawn(move || {
                     let Some(mut parser) = new_parser() else {
                         return;
                     };
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= files.len() {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&i) = todo.get(k) else {
                             break;
-                        }
+                        };
                         let entry = index_file(&mut parser, root, &files[i], rules);
                         if tx.send((i, entry)).is_err() {
                             break;
@@ -488,7 +627,6 @@ impl SymbolIndex {
                 });
             }
             drop(tx);
-            let mut done = 0;
             for (i, entry) in rx {
                 {
                     let mut st = self.write();
@@ -498,6 +636,7 @@ impl SymbolIndex {
                     }
                     if let Some(entry) = entry {
                         st.files.insert(files[i].clone(), entry);
+                        dirty = true;
                     }
                 }
                 done += 1;
@@ -508,8 +647,10 @@ impl SymbolIndex {
             let mut st = self.write();
             if st.generation == generation {
                 st.ready = true;
+                st.cache_dirty = dirty;
             }
         }
+        reused_count
     }
 
     pub fn is_ready(&self) -> bool {
@@ -531,6 +672,7 @@ impl SymbolIndex {
             None
         };
         let mut st = self.write();
+        st.cache_dirty = true;
         match entry {
             Some(e) => {
                 st.files.insert(path.to_path_buf(), e);
@@ -542,7 +684,9 @@ impl SymbolIndex {
     }
 
     pub fn remove_file(&self, path: &Path) {
-        self.write().files.remove(path);
+        let mut st = self.write();
+        st.cache_dirty = true;
+        st.files.remove(path);
     }
 
     pub fn file_count(&self) -> usize {
@@ -1161,6 +1305,7 @@ fn index_file(
     let decoded = text::load(&abs).ok()?;
     let parsed = parse_text(parser, rel, &decoded.text, rules)?;
     Some(FileEntry {
+        stamp: FileStamp::of(&meta),
         symbols: parsed
             .extracted
             .symbols
@@ -2826,6 +2971,103 @@ mod tests {
         assert!(warnings[0].contains("5번째 줄"));
     }
 
+    fn snapshot(index: &SymbolIndex) -> Vec<String> {
+        let st = index.read();
+        let mut out: Vec<String> = st
+            .files
+            .iter()
+            .map(|(p, e)| {
+                let mut words: Vec<&str> = e.words.iter().map(|w| &**w).collect();
+                words.sort_unstable();
+                format!(
+                    "{p:?} {:?} {:?} {:?} {words:?}",
+                    e.symbols, e.bases, e.var_types
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn sample_rules() -> MacroRules {
+        MacroRules::parse("DECLARE_PACKET(struct 1)\nEND_PACKET()\n").0
+    }
+
+    #[test]
+    fn cache_reuses_unchanged_files_and_rereads_the_rest() {
+        let (dir, project, fresh) = setup();
+        assert!(fresh.save_cache().unwrap());
+        assert!(dir.path().join(".ide").join(CACHE_FILE).is_file());
+
+        let again = SymbolIndex::new(&project, sample_rules());
+        let mut last = (0, 0);
+        let reused = again.build_reusing_cache(|d, t| last = (d, t));
+        assert_eq!(reused, fresh.file_count());
+        assert_eq!(last.0, last.1);
+        assert!(again.is_ready());
+        assert_eq!(snapshot(&again), snapshot(&fresh));
+        assert!(!again.save_cache().unwrap());
+
+        let session = dir.path().join(rel("src/net/Session.cpp"));
+        let mut text = std::fs::read_to_string(&session).unwrap();
+        text.push_str("\nvoid CachedProbeFunction() {}\n");
+        std::fs::write(&session, text).unwrap();
+        std::fs::remove_file(dir.path().join(rel("src/legacy/OldItem.cpp"))).unwrap();
+        std::fs::write(
+            dir.path().join(rel("src/game/NewOne.cpp")),
+            "int NewCachedThing() { return 1; }\n",
+        )
+        .unwrap();
+
+        let changed = SymbolIndex::new(&project, sample_rules());
+        let reused = changed.build_reusing_cache(|_, _| {});
+        assert_eq!(reused, fresh.file_count() - 2);
+        let truth = SymbolIndex::new(&project, sample_rules());
+        truth.build(|_, _| {});
+        assert_eq!(snapshot(&changed), snapshot(&truth));
+        let names: Vec<String> = changed
+            .search("Cached", SymbolFilter::All, 50)
+            .into_iter()
+            .map(|m| m.symbol.name)
+            .collect();
+        assert!(
+            names.contains(&"CachedProbeFunction".to_string()),
+            "{names:?}"
+        );
+        assert!(names.contains(&"NewCachedThing".to_string()), "{names:?}");
+        assert!(changed.save_cache().unwrap());
+        let after = SymbolIndex::new(&project, sample_rules());
+        assert_eq!(after.build_reusing_cache(|_, _| {}), truth.file_count());
+    }
+
+    #[test]
+    fn cache_is_dropped_when_macro_rules_change_and_ignored_by_plain_build() {
+        let (_dir, project, fresh) = setup();
+        assert!(fresh.save_cache().unwrap());
+
+        let other_rules = SymbolIndex::new(&project, MacroRules::default());
+        assert_eq!(other_rules.build_reusing_cache(|_, _| {}), 0);
+        let truth = SymbolIndex::new(&project, MacroRules::default());
+        truth.build(|_, _| {});
+        assert_eq!(snapshot(&other_rules), snapshot(&truth));
+
+        let plain = SymbolIndex::new(&project, sample_rules());
+        plain.build(|_, _| {});
+        assert!(plain.save_cache().unwrap());
+    }
+
+    #[test]
+    fn damaged_cache_falls_back_to_a_full_read() {
+        let (dir, project, fresh) = setup();
+        assert!(fresh.save_cache().unwrap());
+        let path = dir.path().join(".ide").join(CACHE_FILE);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        let index = SymbolIndex::new(&project, sample_rules());
+        assert_eq!(index.build_reusing_cache(|_, _| {}), 0);
+        assert_eq!(snapshot(&index), snapshot(&fresh));
+    }
+
     #[test]
     fn ensure_file_creates_template_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -3304,8 +3546,33 @@ mod tests {
                 index.symbol_count()
             );
         }
-        let index = SymbolIndex::new(&project, rules);
+        let cache = cache_path(project.root());
+        let had_cache = cache.exists();
+        let index = SymbolIndex::new(&project, rules.clone());
         index.build(|_, _| {});
+        let t = std::time::Instant::now();
+        index.save_cache().unwrap();
+        println!(
+            "색인 저장: {:?} ({} KB)",
+            t.elapsed(),
+            std::fs::metadata(&cache).map_or(0, |m| m.len() / 1024)
+        );
+        for round in 1..=2 {
+            let reopened = SymbolIndex::new(&project, rules.clone());
+            let t = std::time::Instant::now();
+            let reused = reopened.build_reusing_cache(|_, _| {});
+            println!(
+                "저장한 색인으로 다시 열기 {round}회차: {:?} (재사용 {reused}, 파일 {})",
+                t.elapsed(),
+                reopened.file_count()
+            );
+        }
+        if !had_cache {
+            let _ = std::fs::remove_file(&cache);
+            if let Some(dir) = cache.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
 
         let all = index.search("", SymbolFilter::All, 100_000);
         let mut search_times = Vec::new();
