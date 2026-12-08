@@ -81,6 +81,7 @@ pub enum QuickCommand {
     CleanSolution,
     CancelBuild,
     OpenBuildSettings,
+    ToggleVimMode,
 }
 
 struct CommandSpec {
@@ -195,6 +196,14 @@ const QUICK_COMMANDS: &[CommandSpec] = &[
         detail: "clangd 기반 C/C++ 정밀 탐색을 켜거나 꺼요",
         keywords: "정밀 탐색 켜기 끄기 clangd toggle enable disable",
         icon: IconName::Crosshair,
+        shortcut: None,
+    },
+    CommandSpec {
+        command: QuickCommand::ToggleVimMode,
+        label: "Vim 모드 켜기/끄기",
+        detail: "편집기와 목록 패널을 Vim 키로 다뤄요",
+        keywords: "vim 빔 모드 켜기 끄기 toggle hjkl",
+        icon: IconName::SquareTerminal,
         shortcut: None,
     },
     CommandSpec {

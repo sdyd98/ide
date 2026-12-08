@@ -11,6 +11,7 @@ use ide_core::build::{BuildOutcome, Diagnostic, Severity};
 use crate::changes_panel::normalize_rel_path;
 use crate::editor::file_type_icon;
 use crate::keymap::{self, ShortcutId};
+use crate::list_nav::{self, ListKey};
 use crate::theme::{self, *};
 
 const MAX_OUTPUT_LINES: usize = 30_000;
@@ -1282,24 +1283,21 @@ impl Render for BuildPanel {
                     window.focus(&this.focus_handle, cx);
                 }),
             )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if this.active_tab != BuildTab::Problems
-                    || event.keystroke.modifiers.alt
-                    || event.keystroke.modifiers.control
-                    || event.keystroke.modifiers.platform
-                {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.active_tab != BuildTab::Problems {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "up" => {
+                let vim = list_nav::vim_keys_on(cx) && this.focus_handle.is_focused(window);
+                match list_nav::list_key(&event.keystroke, vim) {
+                    Some(ListKey::Up) => {
                         this.move_problem_selection(-1, cx);
                         cx.stop_propagation();
                     }
-                    "down" => {
+                    Some(ListKey::Down) => {
                         this.move_problem_selection(1, cx);
                         cx.stop_propagation();
                     }
-                    "enter" => {
+                    Some(ListKey::Open) => {
                         if let Some(idx) = this.selected_diag {
                             this.emit_jump_for_index(idx, cx);
                             cx.stop_propagation();

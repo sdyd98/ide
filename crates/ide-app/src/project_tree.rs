@@ -13,6 +13,7 @@ use ide_core::watch::FileEvent;
 use crate::changes_panel::normalize_rel_path;
 use crate::editor::file_type_icon;
 use crate::keymap::{self, ShortcutId};
+use crate::list_nav::{self, ListKey};
 use crate::theme::*;
 
 const SOLUTION_ROOT_KEY: &str = "__solution_root__";
@@ -378,6 +379,120 @@ impl ProjectPanel {
         if self.solution.is_some() {
             cx.emit(ProjectPanelEvent::RequestReloadSolution);
         }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    fn on_list_key(&mut self, key: ListKey, cx: &mut Context<Self>) -> bool {
+        let Some(project) = &self.project else {
+            return false;
+        };
+        let root = project.root().to_path_buf();
+        let handled = match (self.mode, &self.solution) {
+            (ProjectViewMode::Solution, Some(_)) => self.solution_list_key(key, &root, cx),
+            _ => self.files_list_key(key, &root, cx),
+        };
+        if handled {
+            self.scroll_to_selected();
+            cx.notify();
+        }
+        handled
+    }
+
+    fn files_list_key(&mut self, key: ListKey, root: &Path, cx: &mut Context<Self>) -> bool {
+        let rows = flatten_visible_rows(root, &self.entries, &self.expanded, &self.loading);
+        if rows.is_empty() {
+            return false;
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|sel| rows.iter().position(|r| &r.path == sel));
+        let Some(ix) =
+            current.filter(|_| matches!(key, ListKey::Open | ListKey::Expand | ListKey::Collapse))
+        else {
+            let paths: Vec<PathBuf> = rows.iter().map(|r| r.path.clone()).collect();
+            self.selected = list_nav::step(&paths, self.selected.as_ref(), key)
+                .or_else(|| paths.first().cloned());
+            return true;
+        };
+        let row = &rows[ix];
+        match key {
+            ListKey::Open if row.is_dir => self.toggle_dir(row.path.clone(), cx),
+            ListKey::Open => cx.emit(ProjectPanelEvent::OpenFile(row.path.clone())),
+            ListKey::Expand if row.is_dir && !row.expanded => {
+                self.toggle_dir(row.path.clone(), cx);
+            }
+            ListKey::Expand => {
+                if let Some(child) = rows.get(ix + 1).filter(|c| c.depth > row.depth) {
+                    self.selected = Some(child.path.clone());
+                }
+            }
+            ListKey::Collapse if row.is_dir && row.expanded => {
+                self.toggle_dir(row.path.clone(), cx);
+            }
+            _ => {
+                if let Some(parent) = rows[..ix].iter().rev().find(|r| r.depth < row.depth) {
+                    self.selected = Some(parent.path.clone());
+                }
+            }
+        }
+        true
+    }
+
+    fn solution_list_key(&mut self, key: ListKey, root: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(solution) = &self.solution else {
+            return false;
+        };
+        let rows = flatten_solution_rows(
+            solution,
+            &self.solution_nodes,
+            &self.solution_expanded,
+            &self.solution_missing,
+        );
+        if rows.is_empty() {
+            return false;
+        }
+        let current = self
+            .solution_selected
+            .as_ref()
+            .and_then(|sel| rows.iter().position(|r| &r.key == sel));
+        let Some(ix) =
+            current.filter(|_| matches!(key, ListKey::Open | ListKey::Expand | ListKey::Collapse))
+        else {
+            let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+            self.solution_selected = list_nav::step(&keys, self.solution_selected.as_ref(), key)
+                .or_else(|| keys.first().cloned());
+            return true;
+        };
+        let row = &rows[ix];
+        match key {
+            ListKey::Open if row.expandable => self.toggle_solution_node(row.key.clone(), cx),
+            ListKey::Open => {
+                if let SolutionRowKind::File { path, .. } = &row.kind {
+                    cx.emit(ProjectPanelEvent::OpenFile(resolve_path(root, path)));
+                }
+            }
+            ListKey::Expand if row.expandable && !row.expanded => {
+                self.toggle_solution_node(row.key.clone(), cx);
+            }
+            ListKey::Expand => {
+                if let Some(child) = rows.get(ix + 1).filter(|c| c.depth > row.depth) {
+                    self.solution_selected = Some(child.key.clone());
+                }
+            }
+            ListKey::Collapse if row.expandable && row.expanded => {
+                self.toggle_solution_node(row.key.clone(), cx);
+            }
+            _ => {
+                if let Some(parent) = rows[..ix].iter().rev().find(|r| r.depth < row.depth) {
+                    self.solution_selected = Some(parent.key.clone());
+                }
+            }
+        }
+        true
     }
 
     fn toggle_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -1044,6 +1159,18 @@ impl Render for ProjectPanel {
             .flex()
             .flex_col()
             .bg(rgb(ISLAND_BG))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.focus_handle.is_focused(window) {
+                    return;
+                }
+                let Some(key) = list_nav::list_key(&event.keystroke, list_nav::vim_keys_on(cx))
+                else {
+                    return;
+                };
+                if this.on_list_key(key, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.header(cx))
             .child(content);
 

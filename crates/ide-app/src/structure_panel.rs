@@ -7,6 +7,7 @@ use gpui_kit::{prelude::*, *};
 use ide_core::symbols::{OutlineItem, Symbol};
 
 use crate::keymap::{self, ShortcutId};
+use crate::list_nav::{self, ListFocus, ListKey};
 use crate::symbols_ui::{active_outline_index, symbol_kind_visual};
 use crate::theme::*;
 
@@ -34,13 +35,17 @@ pub struct StructurePanel {
     items: Vec<OutlineItem>,
     cursor_line: u32,
     loading: bool,
+    list: ListFocus,
+    selected: Option<usize>,
 }
 
 impl EventEmitter<StructurePanelEvent> for StructurePanel {}
 
 impl StructurePanel {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            list: ListFocus::new(cx),
+            selected: None,
             state: StructureState::NoProject,
             items: Vec::new(),
             cursor_line: 1,
@@ -108,14 +113,62 @@ impl StructurePanel {
         cursor_line: u32,
         cx: &mut Context<Self>,
     ) {
+        let same_file = matches!(
+            &self.state,
+            StructureState::Ready { file_path: old, .. } if *old == file_path
+        );
         self.state = StructureState::Ready {
             file_name,
             file_path,
         };
         self.items = items;
+        self.selected = self
+            .selected
+            .filter(|ix| same_file && *ix < self.items.len());
         self.cursor_line = cursor_line;
         self.loading = false;
         cx.notify();
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.list.focus_handle().clone()
+    }
+
+    fn jump_target(&self, ix: usize) -> Option<(PathBuf, u32, u32)> {
+        let StructureState::Ready { file_path, .. } = &self.state else {
+            return None;
+        };
+        let item = self.items.get(ix)?;
+        let path = if item.symbol.path.as_os_str().is_empty() {
+            file_path.clone()
+        } else {
+            item.symbol.path.clone()
+        };
+        Some((path, item.symbol.line, item.symbol.col))
+    }
+
+    fn on_list_key(&mut self, key: ListKey, cx: &mut Context<Self>) -> bool {
+        if key == ListKey::Open {
+            let Some((path, line, col)) = self.selected.and_then(|ix| self.jump_target(ix)) else {
+                return false;
+            };
+            cx.emit(StructurePanelEvent::JumpTo { path, line, col });
+            return true;
+        }
+        if matches!(key, ListKey::Expand | ListKey::Collapse) {
+            return false;
+        }
+        let indices: Vec<usize> = (0..self.items.len()).collect();
+        let current = self
+            .selected
+            .or_else(|| active_outline_index(&self.items, self.cursor_line));
+        let Some(next) = list_nav::step(&indices, current.as_ref(), key) else {
+            return false;
+        };
+        self.selected = Some(next);
+        self.list.request_reveal();
+        cx.notify();
+        true
     }
 
     pub fn set_cursor_line(&mut self, line: u32, cx: &mut Context<Self>) {
@@ -304,8 +357,10 @@ impl StructurePanel {
                             item.symbol.name.clone()
                         };
 
+                        let is_selected = self.selected == Some(ix);
                         div()
                             .id(("structure-row", ix))
+                            .relative()
                             .h(px(24.))
                             .mx_1()
                             .pl(indent)
@@ -320,9 +375,15 @@ impl StructurePanel {
                                     .border_l_2()
                                     .border_color(rgb(ACCENT))
                             })
-                            .when(!is_active, |d| d.hover(|s| s.bg(rgb(HOVER_BG))))
+                            .when(is_selected, |d| {
+                                d.bg(rgb(SELECTED_BG)).child(self.list.marker())
+                            })
+                            .when(!is_active && !is_selected, |d| {
+                                d.hover(|s| s.bg(rgb(HOVER_BG)))
+                            })
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected = Some(ix);
                                 cx.emit(StructurePanelEvent::JumpTo {
                                     path: path.clone(),
                                     line,
@@ -405,6 +466,14 @@ impl StructurePanel {
 impl Render for StructurePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(self.list.focus_handle())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if let Some(key) = this.list.key(event, window, cx)
+                    && this.on_list_key(key, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -413,6 +482,7 @@ impl Render for StructurePanel {
             .child(
                 div()
                     .id("structure-panel-body")
+                    .track_scroll(self.list.scroll())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
